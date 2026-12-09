@@ -1811,7 +1811,11 @@ class Agent:
                         STATUS.clear()
                         sys.stdout.write("\n")
                     STATUS.clear()
-                    sys.stdout.write(t)
+                    MODEL_TEXT.on = True  # Fernsteuerung: dieser Text ist Markdown des Modells
+                    try:
+                        sys.stdout.write(t)
+                    finally:
+                        MODEL_TEXT.on = False
                     sys.stdout.flush()
                     STATUS.line_start = t.endswith("\n")
                     STATUS.last_text = time.monotonic()
@@ -2093,6 +2097,7 @@ def run_subagent(args: dict, cfg: dict, turn: Turn) -> str:
 # Slash-Befehle: (Name, Argumente, Beschreibung). Quelle fuer /help und das Auswahlmenue.
 # --------------------------------------------------------------------------- Fernsteuerung
 
+MODEL_TEXT = threading.local()  # .on: stdout-Schreiben kommt gerade aus dem Text des Modells
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x01\x02]")
 
 
@@ -2300,7 +2305,10 @@ class Remote:
             return
         text = ANSI.sub("", text)
         if text:
-            self.emit("out", text=text)
+            if getattr(MODEL_TEXT, "on", False):
+                self.emit("out", text=text, md=True)
+            else:
+                self.emit("out", text=text)
 
     def state(self, cfg: dict | None = None, agent=None, **extra) -> None:
         data = {"busy": self.busy, "question": self.open_question, **extra}
@@ -2318,7 +2326,8 @@ class Remote:
                 break
         merged: list = []
         for it in items:
-            if it["kind"] == "out" and merged and merged[-1]["kind"] == "out":
+            if (it["kind"] == "out" and merged and merged[-1]["kind"] == "out"
+                    and it["data"].get("md") == merged[-1]["data"].get("md")):
                 merged[-1]["data"]["text"] += it["data"]["text"]
                 merged[-1]["n"] = merged[-1].get("n", 1) + 1
             else:

@@ -266,6 +266,11 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
   miniCode darunter, Rückfragen als Karte über dem Eingabefeld. Im Menü (☰ oben links) unter
   **Darstellung** lassen sich **Schriftgröße** (12–26 px, am PC auch Strg/Cmd + Plus/Minus/0) und
   **Design** (System, Hell, Dunkel) einstellen; beides merkt sich der Browser.
+- **Markdown:** Text des Modells zeigt das Handy formatiert an (Überschriften, fett/kursiv, Listen
+  mit Aufgaben-Häkchen, Tabellen, Zitate, Links, Codeblöcke mit „Kopieren“), auch schon beim
+  Streamen. Tool-Aufrufe und Befehlsausgaben bleiben Terminaltext. miniCode markiert dazu Text des
+  Modells (`md: true`); der Renderer (`public/markdown.js`) baut DOM-Knoten statt HTML, eingebettetes
+  HTML erscheint als Text, Links nur mit `http`/`https`.
 - **Als App (PWA):** Die Oberfläche lässt sich auf den Startbildschirm legen und läuft dann in einem
   eigenen Fenster ohne Browserleiste. Android/Chrome und PC (Chrome, Edge): Menü → **App** →
   „Als App installieren“ (oder das Installieren-Symbol in der Adressleiste). iPhone/iPad: in Safari

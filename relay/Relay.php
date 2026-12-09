@@ -306,6 +306,7 @@ final class Relay
 <link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="stylesheet" href="/app.css?v=' . $v('app.css') . '">
+<script src="/markdown.js?v=' . $v('markdown.js') . '" defer></script>
 <script src="/app.js?v=' . $v('app.js') . '" defer></script>
 </head>
 <body>

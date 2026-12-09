@@ -13,6 +13,7 @@ const state = {
   asked: {},           // Rückfragen nach qid (für die Anzeige der Antwort)
   poll: null,          // AbortController des laufenden Long-Polls
   outNode: null,       // letzter Textblock, an den weitere Ausgabe angehängt wird
+  md: null,            // laufender Markdown-Block des Modells: {node, src}
   activity: [],        // was in miniCode gerade läuft: [{text, start (ms)}]
 };
 const MAX_LOG_NODES = 1500;
@@ -166,7 +167,7 @@ function selectAgent(id) {
   state.agent = id;
   localStorage.setItem('mc-agent', id);
   stopPolling();
-  Object.assign(state, { after: 0, info: null, question: null, outNode: null, asked: {}, online: true, activity: [] });
+  Object.assign(state, { after: 0, info: null, question: null, outNode: null, md: null, asked: {}, online: true, activity: [] });
   $('log').replaceChildren();
   renderQuestion();
   renderActivity();
@@ -233,6 +234,7 @@ function line(cls, text) {
   div.className = cls;
   div.textContent = text;
   state.outNode = null;
+  state.md = null;
   append(div);
 }
 
@@ -240,6 +242,11 @@ function apply(ev) {
   const d = ev.data || {};
   switch (ev.kind) {
     case 'out': {
+      if (d.md && typeof Markdown !== 'undefined') {
+        appendMarkdown(d.text || '');
+        break;
+      }
+      state.md = null;
       if (!state.outNode) {
         state.outNode = document.createElement('div');
         state.outNode.className = 'out';
@@ -285,6 +292,38 @@ function apply(ev) {
     default:
       break;
   }
+}
+
+/** Text des Modells: als Markdown sammeln und höchstens einmal je Frame neu zeichnen. */
+const MD_MAX = 200000;
+function appendMarkdown(chunk) {
+  state.outNode = null;
+  if (!state.md) {
+    const node = document.createElement('div');
+    node.className = 'md';
+    state.md = { node, src: '', queued: false };
+    append(node);
+  }
+  const md = state.md;
+  md.src += chunk;
+  if (md.queued) return;
+  md.queued = true;
+  requestAnimationFrame(() => {
+    md.queued = false;
+    const stick = nearBottom();
+    if (md.src.length > MD_MAX) {
+      md.node.className = 'out';
+      md.node.textContent = md.src;
+    } else {
+      try {
+        Markdown.render(md.src.replace(/^\n+/, ''), md.node);
+      } catch (_) {
+        md.node.className = 'out';
+        md.node.textContent = md.src;
+      }
+    }
+    if (stick) scrollDown(true);
+  });
 }
 
 /** Kurze Beschreibung einer beantworteten Rückfrage für den Verlauf. */
