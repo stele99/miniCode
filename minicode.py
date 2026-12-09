@@ -482,6 +482,51 @@ def guard_name(cfg: dict) -> str:
     return f"Microsoft Decision ({model})" if provider == "decision" else f"{provider}/{model}"
 
 
+def guard_missing(cfg: dict) -> str | None:
+    """Warum die gewaehlte Pruefung nicht laufen kann (fehlende Zugangsdaten), sonst None."""
+    provider = cfg.get("guard_provider") or "decision"
+    if provider == "decision":
+        creds = cfg.get("credentials", {}).get("azure", {})
+        if ((creds.get("endpoint") or os.environ.get("AZURE_OPENAI_ENDPOINT"))
+                and (creds.get("api_key") or os.environ.get("AZURE_OPENAI_API_KEY"))):
+            return None
+        return "Azure-Zugang für Microsoft Decision fehlt"
+    try:
+        make_backend({**cfg, "provider": provider}, cfg.get("guard_model"), "low")
+    except HarnessError as e:
+        return str(e)
+    return None
+
+
+def ensure_guard(cfg: dict) -> None:
+    """Ohne Key fuer die Pruefung wuerde jeder Befehl nachfragen: beim Start einmal klaeren."""
+    if not cfg.get("guard", True) or cfg.get("guard_setup_skipped") or not sys.stdin.isatty():
+        return
+    why = guard_missing(cfg)
+    if not why:
+        return
+    print(color(f"Die Sicherheitsprüfung für bash-Befehle ist nicht eingerichtet ({why}).", "yellow"))
+    print(f"  1) Mit dem aktuellen Modell prüfen ({cfg['provider']}/{cfg['model']})")
+    print("  2) Prüfung abschalten (Sandbox und Rückfrage bleiben)")
+    print("  3) So lassen: miniCode fragt dann bei jedem Befehl nach")
+    try:
+        ans = input("  Auswahl [1/2/3] (1): ").strip() or "1"
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return
+    if ans == "1":
+        cfg.update(guard_provider=cfg["provider"], guard_model=cfg["model"])
+        save_setting("guard_provider", cfg["guard_provider"])
+        save_setting("guard_model", cfg["guard_model"])
+    elif ans == "2":
+        cfg["guard"] = False
+        save_setting("guard", False)
+    else:
+        cfg["guard_setup_skipped"] = True
+        save_setting("guard_setup_skipped", True)
+    print(color("  Ändern mit /guard (an, aus, decision, <anbieter> <modell>).\n", "dim"))
+
+
 GUARD_MAX_CHARS = 12_000
 GUARD_SAFE: set = set()  # in dieser Sitzung bereits als unkritisch eingestufte Befehle
 
@@ -2046,6 +2091,10 @@ def main():
             sys.exit(f"\n[{describe(e)}]")
         return
 
+    before = (cfg.get("guard", True), cfg.get("guard_provider"))
+    ensure_guard(cfg)
+    if before != (cfg.get("guard", True), cfg.get("guard_provider")):
+        agent.system = system_prompt(False, cfg)  # der Prompt nennt die Pruefung
     session = make_session(cfg)
     if session is not None:
         cached_models(cfg, cfg["provider"])  # im Hintergrund fuer das /model-Menue laden
@@ -2143,6 +2192,9 @@ def main():
                 if arg:
                     for key in ("guard", "guard_provider", "guard_model"):
                         save_setting(key, cfg[key])
+                    why = guard_missing(cfg) if cfg["guard"] else None
+                    if why:
+                        print(color(f"⚠ {why}: miniCode fragt bei jedem Befehl nach.", "yellow"))
                     GUARD_SAFE.clear()
                     agent.system = system_prompt(False, cfg)  # der Prompt nennt die Pruefung
                 state = guard_name(cfg) if cfg.get("guard", True) else "aus"

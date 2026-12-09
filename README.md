@@ -79,6 +79,10 @@ in `settings.json`):
   Prüfung läuft vor jedem neuen Befehl.
 - `/guard aus` und `/guard an` schalten die Prüfung ab und wieder ein, `/guard` zeigt den Stand.
 
+Fehlt der Key für die gewählte Prüfung (z.B. kein Azure-Zugang für Decision-1), fragt miniCode beim
+Start einmal: mit dem aktuellen Modell prüfen, abschalten oder so lassen. Die Antwort wird
+gespeichert; „so lassen" merkt sich `"guard_setup_skipped": true`.
+
 Das Sprachmodell bekommt dieselben Kriterien wie Decision-1 und antwortet mit ja/nein und Kategorie;
 `guard_threshold` gilt nur für Decision-1. Kritische Befehle (Löschen nicht temporärer Daten,
 Sicherheitsrelevantes, schwer Umkehrbares wie Force-Push, Deploy oder Datenbankänderungen) muss der
