@@ -266,6 +266,14 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
   miniCode darunter, Rückfragen als Karte über dem Eingabefeld. Im Menü (☰ oben links) unter
   **Darstellung** lassen sich **Schriftgröße** (12–26 px, am PC auch Strg/Cmd + Plus/Minus/0) und
   **Design** (System, Hell, Dunkel) einstellen; beides merkt sich der Browser.
+- **Als App (PWA):** Die Oberfläche lässt sich auf den Startbildschirm legen und läuft dann in einem
+  eigenen Fenster ohne Browserleiste. Android/Chrome und PC (Chrome, Edge): Menü → **App** →
+  „Als App installieren“ (oder das Installieren-Symbol in der Adressleiste). iPhone/iPad: in Safari
+  „Teilen“ → „Zum Home-Bildschirm“; das Menü zeigt den Hinweis. Ein Service Worker (`public/sw.js`)
+  hält nur die Oberfläche vor, nie `/api` oder `/auth`; ohne Netz startet die App mit Hinweis und
+  verbindet sich wieder, sobald das Netz da ist. Die Anmeldung bleibt über den dauerhaften Cookie
+  erhalten. In der iPhone-App geht die Spracherkennung des Browsers nicht; das Diktieren nimmt dort
+  automatisch den Server-Weg, wenn `TRANSCRIBE_API_KEY` gesetzt ist.
 - Am PC sendet **Enter**, **Shift+Enter** oder **Strg+Enter** macht eine neue Zeile. Am Handy ist
   Enter der Zeilenumbruch, gesendet wird mit dem Knopf.
 - Ausgaben und Eingaben kommen nach Bruchteilen einer Sekunde an. Das Relay antwortet auf jede

@@ -71,16 +71,26 @@ async function logout() {
 $('logout').addEventListener('click', () => { if (confirm('Abmelden?')) logout(); });
 $('pending-logout').addEventListener('click', logout);
 
+let bootRetry = null;
+window.addEventListener('online', () => { if (!state.me) boot(); });
+
 async function boot() {
   let me;
   try {
     me = await api('GET', '/me');
   } catch (e) {
+    // Kein Netz oder Relay weg (z.B. App offline gestartet): Hinweis zeigen, von selbst neu versuchen
     show('login');
-    $('login-error').textContent = 'Relay nicht erreichbar.';
+    $('google').hidden = true;
+    $('login-error').textContent = navigator.onLine === false
+      ? 'Keine Internetverbindung. miniCode verbindet sich wieder, sobald das Netz da ist.'
+      : 'Relay nicht erreichbar. Neuer Versuch läuft …';
     $('login-error').hidden = false;
+    clearTimeout(bootRetry);
+    bootRetry = setTimeout(boot, 5000);
     return;
   }
+  clearTimeout(bootRetry);
   state.me = me;
   const u = me.user;
   if (!u) {
@@ -802,3 +812,48 @@ document.addEventListener('visibilitychange', () => {
 });
 
 boot();
+
+// ------------------------------------------------------------------ Als App (PWA)
+
+const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const ios = /iPhone|iPad|iPod/.test(navigator.userAgent)
+  || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+let installPrompt = null;
+
+if ('serviceWorker' in navigator && window.isSecureContext) {
+  navigator.serviceWorker.register('/sw.js').catch(() => { /* ohne SW läuft alles wie im Browser */ });
+}
+
+function renderInstall() {
+  const section = $('install-section');
+  if (standalone) { section.hidden = true; return; }
+  if (installPrompt) {
+    section.hidden = false;
+    $('install').hidden = false;
+    $('install-text').textContent = 'miniCode als App auf dem Startbildschirm: eigenes Fenster, ohne Browserleiste.';
+  } else if (ios) {
+    section.hidden = false;
+    $('install').hidden = true;
+    $('install-text').textContent = 'In Safari unten auf „Teilen“ (□↑) tippen, dann „Zum Home-Bildschirm“.';
+  } else {
+    section.hidden = true;
+  }
+}
+
+window.addEventListener('beforeinstallprompt', (ev) => {
+  ev.preventDefault();
+  installPrompt = ev;
+  renderInstall();
+});
+window.addEventListener('appinstalled', () => {
+  installPrompt = null;
+  $('install-section').hidden = true;
+});
+$('install').addEventListener('click', async () => {
+  if (!installPrompt) return;
+  installPrompt.prompt();
+  await installPrompt.userChoice.catch(() => null);
+  installPrompt = null;
+  renderInstall();
+});
+renderInstall();

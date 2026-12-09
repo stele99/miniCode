@@ -294,12 +294,17 @@ final class Relay
 <meta name="theme-color" content="#faf9f5" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#262624" media="(prefers-color-scheme: dark)">
 <script src="/boot.js?v=' . $v('boot.js') . '"></script>
+<meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="miniCode">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="application-name" content="miniCode">
+<meta name="description" content="Fernsteuerung für deine miniCode-Instanzen">
 <title>miniCode</title>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
-<link rel="apple-touch-icon" href="/icon.svg">
+<link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="stylesheet" href="/app.css?v=' . $v('app.css') . '">
 <script src="/app.js?v=' . $v('app.js') . '" defer></script>
 </head>
@@ -369,6 +374,11 @@ final class Relay
         <button type="button" data-theme="dark">Dunkel</button>
       </div>
     </div>
+  </section>
+  <section id="install-section" hidden>
+    <h2>App</h2>
+    <p id="install-text" class="dim">miniCode als App auf dem Startbildschirm: eigenes Fenster, ohne Browserleiste.</p>
+    <button id="install" type="button" class="ok" hidden>Als App installieren</button>
   </section>
   <section>
     <h2>Gerät verknüpfen</h2>
