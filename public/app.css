@@ -140,6 +140,17 @@ header select { flex: 1; min-width: 0; }
 .log .notice { color: var(--dim); font-style: italic; }
 .log .answer { color: var(--accent); margin-bottom: 4px; }
 
+.activity {
+  font: 12px/1.4 var(--mono);
+  color: var(--warn);
+  padding: 4px 10px;
+  border-top: 1px solid var(--line);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-sent { color: var(--accent); font-size: 13px; }
+
 .question {
   border-top: 1px solid var(--line);
   background: var(--panel);

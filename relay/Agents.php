@@ -15,7 +15,7 @@ use Throwable;
 final class Agents
 {
     public const KEEP_DAYS = 7;            // getrennte Instanzen werden danach gelöscht
-    private const AGENT_KINDS = ['out', 'prompt', 'question', 'answered', 'state', 'notice'];
+    private const AGENT_KINDS = ['out', 'prompt', 'question', 'answered', 'state', 'notice', 'activity'];
     private const COMMAND_KINDS = ['prompt', 'answer', 'interrupt'];
     private const POLL_SECONDS = 20;       // so lange hält ein Long-Poll höchstens offen
     private const ONLINE_SECONDS = 60;     // ohne Lebenszeichen gilt eine Instanz als getrennt

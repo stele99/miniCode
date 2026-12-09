@@ -240,6 +240,8 @@ class _Task:
 
     def __enter__(self):
         st = self.status
+        if REMOTE is not None and not self.turn.cancel.is_set():
+            REMOTE.task_start(id(self), self.text)
         # abgebrochene Zuege zeigen nichts mehr an
         if st.enabled and not self.turn.cancel.is_set():
             with PRINT_LOCK:
@@ -252,6 +254,8 @@ class _Task:
 
     def __exit__(self, *exc):
         st = self.status
+        if REMOTE is not None:
+            REMOTE.task_end(id(self))
         if st.enabled:
             with PRINT_LOCK:
                 st.tasks.pop(id(self), None)
@@ -2012,7 +2016,9 @@ def choose_session(found: list[dict], arg: str | None = None) -> dict | None:
             prompts = session_prompts(data)
             last = cut(" ".join(prompts[-1].split()), 50) if prompts else ""
             print(f"  {i}) {session_line(data)}" + color(f"  {last}", "dim"))
-        arg = input("Sitzung [Nummer] (1): ").strip() or "1"
+        labels = [session_line(data) for data in found]
+        arg = ask_line("Sitzung [Nummer] (1): ", {"type": "ask", "title": "Sitzung fortsetzen",
+                                                   "options": labels}) or "1"
     arg = arg or "1"
     return found[int(arg) - 1] if arg.isdigit() and 1 <= int(arg) <= len(found) else None
 
@@ -2102,6 +2108,8 @@ class Remote:
         self.answers: dict = {}                  # Frage-id -> Antwort vom Handy
         self.open_question = None
         self.busy = False
+        self.from_phone = False                  # kam die letzte Eingabe vom Handy?
+        self.tasks: dict = {}                    # laufende Arbeitsschritte: key -> (Text, Startzeit)
         self.online = False
         self.error = ""
         self.stopped = threading.Event()
@@ -2164,6 +2172,24 @@ class Remote:
     def emit(self, kind: str, **data) -> None:
         if not self.stopped.is_set():
             self.events.put({"kind": kind, "data": data})
+
+    def task_start(self, key: int, text: str) -> None:
+        with self.lock:
+            self.tasks[key] = (text, time.monotonic())
+        self.activity()
+
+    def task_end(self, key: int) -> None:
+        with self.lock:
+            found = self.tasks.pop(key, None)
+        if found:
+            self.activity()
+
+    def activity(self) -> None:
+        """Was gerade laeuft (wie die Statuszeile im Terminal); das Handy zaehlt die Sekunden selbst."""
+        now = time.monotonic()
+        with self.lock:
+            items = [{"text": t, "secs": int(now - t0)} for t, t0 in self.tasks.values()]
+        self.emit("activity", items=items)
 
     def output(self, text: str) -> None:
         if text.startswith("\r"):  # Statuszeile mit Spinner: nur im Terminal
@@ -2256,9 +2282,6 @@ class Remote:
             text = str(data.get("text") or "").strip()
             if not text:
                 return
-            if text.startswith("/"):
-                self.emit("notice", text="Slash-Befehle gehen nur am Terminal.")
-                return
             self.inbox.put(text)
             if self.busy:
                 self.emit("notice", text="Kommt nach dem laufenden Zug dran.")
@@ -2269,6 +2292,9 @@ class Remote:
                 if q and q["qid"] == data.get("qid"):
                     self.answers[q["qid"]] = str(data.get("text") or "")
         elif kind == "interrupt" and self.busy:
+            with PRINT_LOCK:
+                STATUS.clear()
+                print("\n" + color("■ Stopp   ← Handy", "cyan"), file=self.real_stdout, flush=True)
             os.kill(os.getpid(), signal.SIGINT)  # wie Ctrl+C, unterbricht auch wartende Systemaufrufe
 
     def wake(self) -> None:
@@ -2353,6 +2379,27 @@ def _drop_typed() -> None:
         pass
 
 
+def answer_label(question: dict, ans: str) -> str:
+    """Antwort vom Handy so, wie der Knopf hiess (fuers Terminal)."""
+    t = ans.strip()
+    kind = question.get("type")
+    yes, no = {"j", "ja", "y", "yes"}, {"n", "nein", "no"}
+    if kind == "confirm":
+        if t == "" or t.lower() in yes:
+            return "Ausführen"
+        if t.lower() in {"a", "immer", "always"}:
+            return "Immer ausführen"
+        return "Ablehnen" if t.lower() in no else f"Ablehnen: {t}"
+    if kind == "critical":
+        if t.lower() in yes:
+            return "Ja, ausführen"
+        return "Ablehnen" if t == "" or t.lower() in no else f"Ablehnen: {t}"
+    options = question.get("options") or []
+    if t.isdigit() and 1 <= int(t) <= len(options):
+        return f"{t}) {options[int(t) - 1]}"
+    return t or "(leer)"
+
+
 def ask_line(prompt: str, question: dict, multi: bool = False) -> str:
     """Rueckfrage an den Nutzer: Tastatur oder, bei aktiver Fernsteuerung, das Handy.
 
@@ -2371,7 +2418,7 @@ def ask_line(prompt: str, question: dict, multi: bool = False) -> str:
             ans = r.take_answer(qid)
             if ans is not None:
                 _drop_typed()
-                print(color(f"{ans or '(Enter)'}   ← Handy", "cyan"), file=term)
+                print(color(f"{answer_label(question, ans)}   ← Handy", "cyan"), file=term)
                 r.resolve(qid, "handy", ans)
                 return ans.strip()
             if not stdin_open:
@@ -2462,6 +2509,10 @@ def remote_line(cfg: dict) -> str:
     state = "verbunden" if r.online else f"keine Verbindung ({r.error[:80]})"
     return f"Fernsteuerung an · {r.url} · {state}"
 
+
+# Slash-Befehle, die vom Handy aus nicht gehen: Zugangsdaten eingeben, die Verbindung selbst
+# trennen oder miniCode beenden (vom Handy aus liesse es sich nicht wieder starten)
+TERMINAL_ONLY = {"/connect", "/remote", "/exit", "/quit"}
 
 COMMANDS = [
     ("/model", "[name]", "Modell wechseln, Verlauf bleibt; ohne Name: Liste des Anbieters"),
@@ -2627,14 +2678,16 @@ def choose_model(cfg: dict, provider: str, default: str = "") -> str:
     what = "Deployment-Name" if provider == "azure" else "Modell"
     models = fetch_models(cfg, provider)
     if not models:
-        return input(f"{what}{f' [{default}]' if default else ''}: ").strip() or default
+        return ask_line(f"{what}{f' [{default}]' if default else ''}: ",
+                        {"type": "ask", "title": what, "options": []}) or default
     if default not in models:
         default = ""
     width = len(str(len(models)))
     for i, name in enumerate(models, 1):
         print(f"  {i:>{width}}) {name}" + (color("  ← Enter", "dim") if name == default else ""))
     while True:
-        ans = input(f"{what} [Nummer oder Name]{f' ({default})' if default else ''}: ").strip()
+        ans = ask_line(f"{what} [Nummer oder Name]{f' ({default})' if default else ''}: ",
+                       {"type": "ask", "title": f"{what} wählen", "options": models})
         if ans.isdigit() and 1 <= int(ans) <= len(models):
             return models[int(ans) - 1]
         if not ans.isdigit():
@@ -2751,6 +2804,7 @@ def remote_prompt() -> str | None:
         return None
     # nur im Terminal: aufs Handy geht der Prompt als eigenes Ereignis (wie bei getippten)
     print("\n" + color("❯ ", "cyan") + text + color("   ← Handy", "cyan"), file=REMOTE.real_stdout)
+    REMOTE.from_phone = True
     return text
 
 
@@ -2895,6 +2949,11 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
         more = f" (+{len(sessions) - 1} ältere)" if len(sessions) > 1 else ""
         print(color(f"↻ Letzte Sitzung: {session_line(saved)}{more} · /resume setzt fort", "dim"))
     while True:
+        if REMOTE is not None:
+            if REMOTE.busy:  # nach einem Slash-Befehl: Modell, Einstellungen usw. aufs Handy
+                REMOTE.busy = False
+                REMOTE.state(cfg, agent)
+            REMOTE.from_phone = False
         try:
             line = read_prompt(session, status(cfg, agent))
         except (EOFError, KeyboardInterrupt):
@@ -2909,6 +2968,13 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                 hits = [n for n in names if n.startswith(cmd)]
                 cmd = hits[0] if len(hits) == 1 else cmd
             arg = rest[0] if rest else None
+            if REMOTE is not None:
+                if REMOTE.from_phone and cmd in TERMINAL_ONLY:
+                    print(color(f"{cmd} geht nur am Terminal.", "yellow"))
+                    continue
+                REMOTE.emit("prompt", text=line)
+                REMOTE.busy = True
+                REMOTE.state(cfg, agent)
             if cmd in ("/exit", "/quit"):
                 return
             elif cmd == "/model":
@@ -3093,6 +3159,9 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
         finally:
             if REMOTE is not None:
                 REMOTE.busy = False
+                with REMOTE.lock:
+                    REMOTE.tasks.clear()  # auch abgebrochene Subagenten
+                REMOTE.activity()
                 REMOTE.state(cfg, agent)
 
 

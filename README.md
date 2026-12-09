@@ -242,7 +242,15 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
 - Rückfragen lassen sich am Terminal **oder** auf dem Handy beantworten, was zuerst kommt, gilt.
   Ein Prompt vom Handy unterbricht die Eingabezeile, angefangener Text bleibt erhalten.
 - Laufen mehrere miniCode-Instanzen, wählt man sie oben in der Oberfläche aus (Verzeichnis · Host).
-- Slash-Befehle (`/model`, `/clear` …) gehen nur am Terminal.
+- Slash-Befehle gehen auch vom Handy (`/model`, `/effort high`, `/clear`, `/compact`, `/resume` …);
+  Auswahllisten wie bei `/model` oder `/resume` erscheinen dort als Knöpfe. Nur am Terminal gehen
+  `/connect` (Zugangsdaten), `/remote` und `/exit`. Am Terminal getippte Slash-Befehle erscheinen
+  auch auf dem Handy.
+- Über der Eingabe zeigt eine Zeile wie im Terminal, was gerade läuft (z.B. `⠼ bash sleep 30 3s`).
+- Am PC sendet **Enter**, **Shift+Enter** oder **Strg+Enter** macht eine neue Zeile. Am Handy ist
+  Enter der Zeilenumbruch, gesendet wird mit dem Knopf.
+- Ausgaben kommen nach etwa einer halben Sekunde an (miniCode bündelt 0,25 s, das Relay prüft alle
+  0,4 s auf Neues).
 - Prompts, die während eines Zugs kommen, laufen danach der Reihe nach.
 - **Mehrere Nutzer:** Anmeldung mit Google. Jeder sieht und steuert nur die miniCode-Instanzen der
   Geräte, die er selbst verknüpft hat.

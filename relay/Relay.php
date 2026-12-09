@@ -326,6 +326,7 @@ final class Relay
   </header>
   <div id="status" class="status"></div>
   <div id="log" class="log" aria-live="polite"></div>
+  <div id="activity" class="activity" hidden></div>
   <section id="question" class="question" hidden></section>
   <form id="send" class="send">
     <textarea id="text" rows="1" placeholder="Anweisung an miniCode …" enterkeyhint="enter"></textarea>

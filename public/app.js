@@ -13,6 +13,7 @@ const state = {
   asked: {},           // Rückfragen nach qid (für die Anzeige der Antwort)
   poll: null,          // AbortController des laufenden Long-Polls
   outNode: null,       // letzter Textblock, an den weitere Ausgabe angehängt wird
+  activity: [],        // was in miniCode gerade läuft: [{text, start (ms)}]
 };
 const MAX_LOG_NODES = 1500;
 
@@ -154,9 +155,10 @@ function selectAgent(id) {
   state.agent = id;
   localStorage.setItem('mc-agent', id);
   stopPolling();
-  Object.assign(state, { after: 0, info: null, question: null, outNode: null, asked: {}, online: true });
+  Object.assign(state, { after: 0, info: null, question: null, outNode: null, asked: {}, online: true, activity: [] });
   $('log').replaceChildren();
   renderQuestion();
+  renderActivity();
   if (id) pollEvents();
 }
 
@@ -253,8 +255,16 @@ function apply(ev) {
         renderQuestion();
       }
       break;
+    case 'activity': {
+      // Startzeit aus der Serverzeit des Ereignisses, damit die Sekunden auch nach dem Neuladen stimmen
+      const at = ev.at ? Math.min(ev.at * 1000, Date.now()) : Date.now();
+      state.activity = (d.items || []).map((it) => ({ text: it.text || '', start: at - (it.secs || 0) * 1000 }));
+      renderActivity();
+      break;
+    }
     case 'state':
       state.info = { ...(state.info || {}), ...d };
+      if (!d.busy) state.activity = [];
       state.question = d.question || null;
       renderQuestion();
       renderState();
@@ -306,6 +316,7 @@ function renderState() {
   else setBadge('bereit', 'ok');
   $('status').textContent = info.status || '';
   $('stop').hidden = !(info.busy && state.online);
+  renderActivity();
   const opt = [...$('agent').options].find((o) => o.value === state.agent);
   const a = state.agents.find((x) => x.id === state.agent);
   if (opt && a) opt.textContent = agentLabel({ ...a, online: state.online, state: info });
@@ -328,12 +339,44 @@ async function answer(text) {
   const box = $('question');
   const controls = box.querySelectorAll('button, input');
   controls.forEach((el) => { el.disabled = true; });
+  const note = document.createElement('div');
+  note.className = 'q-sent';
+  note.textContent = 'Wird gesendet …';
+  box.append(note);
   try {
     await api('POST', '/command', { agent: state.agent, kind: 'answer', qid: q.qid, text });
+    note.textContent = `${answerLabel(q, { text, by: 'handy' })} · gesendet, wartet auf miniCode …`;
   } catch (e) {
+    note.remove();
     if (!handleError(e)) alert(e.message);
     controls.forEach((el) => { el.disabled = false; });
   }
+}
+
+// ------------------------------------------------------------------ Was gerade läuft
+
+const SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
+let activityTimer = null;
+
+/** Zeile über der Eingabe, wie die Statuszeile im Terminal: Spinner, Arbeitsschritte, Sekunden. */
+function renderActivity() {
+  const el = $('activity');
+  const busy = !!(state.info && state.info.busy) && state.online;
+  if (!busy) {
+    el.hidden = true;
+    clearInterval(activityTimer);
+    activityTimer = null;
+    return;
+  }
+  const draw = () => {
+    const now = Date.now();
+    const frame = SPINNER[Math.floor(now / 120) % SPINNER.length];
+    const parts = state.activity.map((a) => `${a.text} ${Math.max(0, Math.floor((now - a.start) / 1000))}s`);
+    el.textContent = `${frame} ${parts.length ? parts.join(' · ') : 'arbeitet …'}`;
+  };
+  el.hidden = false;
+  draw();
+  if (!activityTimer) activityTimer = setInterval(draw, 120);
 }
 
 function renderQuestion() {
@@ -392,9 +435,26 @@ function resize() {
   text.style.height = Math.min(text.scrollHeight, 200) + 'px';
 }
 text.addEventListener('input', resize);
+// Am PC (Maus, echte Tastatur): Enter sendet, Shift+Enter oder Strg+Enter macht eine neue Zeile.
+// Am Handy bleibt Enter der Zeilenumbruch, gesendet wird mit dem Knopf (oder Strg+Enter an einer Tastatur).
+const desktop = matchMedia('(hover: hover) and (pointer: fine)').matches;
+if (desktop) text.placeholder = 'Anweisung an miniCode … (Enter senden · Shift+Enter neue Zeile)';
 text.addEventListener('keydown', (ev) => {
-  if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
-    ev.preventDefault();
+  if (ev.key !== 'Enter' || ev.isComposing || ev.keyCode === 229) return;
+  const mod = ev.ctrlKey || ev.metaKey;
+  if (!desktop) {
+    if (mod) {
+      ev.preventDefault();
+      $('send').requestSubmit();
+    }
+    return;
+  }
+  if (ev.shiftKey || ev.altKey) return;     // Standard: neue Zeile
+  ev.preventDefault();
+  if (mod) {                                 // Strg+Enter fügt selbst keinen Umbruch ein
+    text.setRangeText('\n', text.selectionStart, text.selectionEnd, 'end');
+    resize();
+  } else {
     $('send').requestSubmit();
   }
 });
