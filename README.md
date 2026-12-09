@@ -65,6 +65,38 @@ angenommen), kürzt miniCode alte Tool-Ausgaben, fasst zusammen und wiederholt d
 Bei Modellen mit sehr großem Fenster lohnt ein kleinerer Wert über `/context`, weil jeder Schritt
 den ganzen Verlauf als Eingabe kostet.
 
+## Sitzung fortsetzen
+
+Sobald ein Prompt fertig gelaufen ist, legt miniCode das Gespräch im Projektverzeichnis unter
+`.minicode/sessions/` ab: eine Datei je Gespräch, nur für dich lesbar, eine `.gitignore` im selben
+Ordner hält sie aus dem Repository. Es bleiben die letzten 5 Gespräche (`"session_keep"`), das
+älteste fällt weg. Beim nächsten Start zeigt eine Zeile die letzte Sitzung:
+
+- `minicode -c` (oder `--continue`) macht mit der letzten weiter, auch mit einmaligem Prompt:
+  `minicode -c "weiter"`
+- `/resume` zeigt bei mehreren eine Liste zur Auswahl (Enter = die letzte), `/resume 2` nimmt direkt
+  die zweitletzte
+- `"session_resume": true` in `settings.json` setzt beim interaktiven Start immer die letzte fort
+- `"session_save": false` schaltet das Speichern ab
+
+Ein abgebrochener Zug wird nicht gespeichert, der Stand davor bleibt. `/clear` beginnt ein neues
+Gespräch in einer neuen Datei. Zwei Terminals im selben Verzeichnis schreiben in getrennte Dateien.
+Fortgesetzt wird mit Anbieter und Modell der Sitzung; `-p`/`-m` legen etwas anderes fest, solange das
+Verlaufsformat passt (Claude-Anbieter untereinander, Azure und OpenAI-kompatible untereinander). Bei
+Claude gelten die Denk-Blöcke nur für den unveränderten System-Prompt; hat er sich seit dem Speichern
+geändert (Memory, Datum, Einstellungen), setzt miniCode ohne sie fort, Text und Tool-Aufrufe bleiben.
+
+### Plan je Sitzung
+
+Bei umfangreichen Aufgaben (mehrere Dateien, viele abhängige Schritte) legt der Agent zuerst eine
+Aufgabenliste an, hakt Schritte ab und passt sie an, wenn sich unterwegs etwas ändert; bei einfachen
+Aufgaben nicht. Die Liste liegt neben der Sitzungsdatei (`.minicode/sessions/<sitzung>.plan.md`) und
+gehört zu genau diesem Gespräch: `/clear` und ein zweites Terminal bekommen eine eigene, `-c` und
+`/resume` arbeiten mit der Liste der fortgesetzten Sitzung weiter. Sie übersteht auch das
+Zusammenfassen des Verlaufs. Ist alles erledigt, löscht der Agent sie; fällt eine Sitzung aus den
+letzten 5, wird ihr Plan mit entfernt. Das ist eine Anweisung im System-Prompt und kein eigenes Tool,
+die Datei schreibt der Agent per bash.
+
 ## Sicherheitsprüfung
 
 Jeder Shell-Befehl wird vor der Ausführung eingestuft. Wer prüft, ist wählbar (`/guard`, gespeichert
@@ -178,6 +210,7 @@ Befehle:
 - `/sub <modell|-> [effort]`: Modell und Effort der Subagenten
 - `/timeout <sek>`: Zeitlimit je bash-Befehl
 - `/context [tokens]`, `/compact`: Kontextfenster zeigen oder je Modell festlegen, Verlauf zusammenfassen
+- `/resume [nr]`: gespeicherte Sitzung dieses Verzeichnisses fortsetzen
 - `/yolo`, `/memory`, `/save` (Einstellungen als Default), `/clear`, `/exit`
 
 Jeder Tool-Aufruf erscheint als eine Zeile (`● bash  befehl`), darunter die ersten Zeilen der

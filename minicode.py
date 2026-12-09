@@ -11,6 +11,8 @@ import argparse
 import concurrent.futures as cf
 import datetime
 import getpass
+import hashlib
+import itertools
 import json
 import os
 import queue
@@ -60,6 +62,9 @@ DEFAULTS = {
     "context_window": 200_000,
     "context_windows": {},        # {"modellname": tokens}
     "compact_at": 0.75,
+    "session_save": True,         # Gespraech nach jedem Zug in ./.minicode/sessions/ ablegen
+    "session_keep": 5,            # so viele Gespraeche bleiben je Verzeichnis, das aelteste faellt weg
+    "session_resume": False,      # beim Start ohne Nachfrage dort weitermachen (sonst -c / /resume)
     "env_keep": [],               # Umgebungsvariablen, die trotz Geheimnis-Namen an bash gehen
     "confirm_bash": True,         # vor jedem bash-Befehl nachfragen (--yolo schaltet ab)
     "credentials": {},            # je Provider, gepflegt ueber /connect
@@ -626,8 +631,10 @@ def sandbox_prefix(cfg: dict) -> list[str]:
     for p in [cwd, *map(real, cfg.get("sandbox_write") or [])]:
         if os.path.isdir(p):
             argv += ["--bind", p, p]
-    # Zugangsdaten ausblenden; ~/.minicode (API-Keys im Klartext) immer
-    for p in map(real, [str(CONFIG_PATH.parent), *(cfg.get("sandbox_hide") or [])]):
+    # Zugangsdaten ausblenden. Immer: ~/.minicode (API-Keys im Klartext) und die Browser-Anmeldung
+    # der Claude-API (ant auth login)
+    always = [str(CONFIG_PATH.parent), "~/.config/anthropic"]
+    for p in map(real, [*always, *(cfg.get("sandbox_hide") or [])]):
         if os.path.isdir(p):
             argv += ["--tmpfs", p]
         elif os.path.exists(p):
@@ -967,7 +974,7 @@ mitzuändern.
 konntest oder was fehlschlägt, sagst du offen; der Nutzer verlässt sich auf deinen Bericht.
 - Arbeite eine Aufgabe zu Ende, statt nach jedem Schritt um Erlaubnis zu fragen. Commits, Pushes \
 und Änderungen außerhalb des Projektverzeichnisses machst du nur, wenn der Nutzer es verlangt.
-
+{plan}
 {bash}
 
 # Rückfragen (ask_user)
@@ -1078,7 +1085,19 @@ def project_instructions() -> tuple[str, str] | None:
     return None
 
 
-def system_prompt(is_sub: bool, cfg: dict) -> str:
+PROMPT_PLAN = """
+# Plan
+Bei umfangreichen Aufgaben (mehrere Dateien oder viele voneinander abhängige Schritte) legst du \
+zuerst eine knappe Aufgabenliste in `{file}` an (Markdown, `- [ ]` je Schritt; diese Datei gehört \
+zu diesem Gespräch) und nennst dem Nutzer den Plan in wenigen Zeilen. Hake erledigte Schritte ab \
+(`- [x]`) und passe die Liste an, sobald du unterwegs etwas Neues lernst: Sie ist dein Arbeitsstand \
+und keine Vorgabe, an der du festhältst. Bei einfachen Aufgaben legst du keine Liste an. Steht am \
+Anfang des Verlaufs eine Zusammenfassung oder wirkt die Aufgabe wie eine Fortsetzung, sieh zuerst \
+nach, ob die Datei existiert, und mach dort weiter. Ist alles erledigt, lösche sie.
+"""
+
+
+def system_prompt(is_sub: bool, cfg: dict, plan: str = "") -> str:
     environment = (f"# Umgebung\n"
                    f"Arbeitsverzeichnis: {os.getcwd()}\n"
                    f"Plattform: {sys.platform}, Shell: bash\n"
@@ -1110,6 +1129,7 @@ def system_prompt(is_sub: bool, cfg: dict) -> str:
                               guard=PROMPT_GUARD_BASH if guard else "")
     prompt = (PROMPT_SUB if is_sub else PROMPT_MAIN).format(
         environment=environment, bash=bash, memory=memory,
+        **({} if is_sub else {"plan": PROMPT_PLAN.format(file=plan) if plan else ""}),
         critical=PROMPT_CRITICAL_GUARD if guard else PROMPT_CRITICAL_NO_GUARD)
     found = project_instructions()
     if found:
@@ -1178,8 +1198,7 @@ class AnthropicBackend:
     def add_user(self, text: str):
         self.messages.append({"role": "user", "content": text})
 
-    def step(self, system: str, tools: list[dict], on_text) -> list[tuple[str, str, dict]]:
-        """Ein Modellaufruf. Gibt Tool-Calls als (id, name, input) zurueck; [] = fertig."""
+    def request(self, system: str, tools: list[dict], on_text):
         kwargs = dict(
             model=self.model, max_tokens=self.max_tokens,
             system=system,
@@ -1200,7 +1219,20 @@ class AnthropicBackend:
             for event in stream:
                 if event.type == "content_block_delta" and event.delta.type == "text_delta":
                     on_text(event.delta.text)
-            msg = stream.get_final_message()
+            return stream.get_final_message()
+
+    def step(self, system: str, tools: list[dict], on_text) -> list[tuple[str, str, dict]]:
+        """Ein Modellaufruf. Gibt Tool-Calls als (id, name, input) zurueck; [] = fertig."""
+        import anthropic
+        try:
+            msg = self.request(system, tools, on_text)
+        except anthropic.BadRequestError as e:
+            # Thinking-Bloecke gelten nur fuer den Verlauf, in dem sie entstanden sind (gleicher
+            # System-Prompt, gleiche Tools). Passt das nicht mehr: einmal ohne sie wiederholen.
+            text = str(e).lower()
+            if "thinking" not in text or "signature" not in text or not strip_thinking(self.messages):
+                raise
+            msg = self.request(system, tools, on_text)
         u = msg.usage
         self.used = ((u.input_tokens or 0) + (getattr(u, "cache_read_input_tokens", 0) or 0)
                      + (getattr(u, "cache_creation_input_tokens", 0) or 0) + (u.output_tokens or 0))
@@ -1222,6 +1254,21 @@ class AnthropicBackend:
     def add_tool_results(self, results: list[tuple[str, str]]):
         self.messages.append({"role": "user", "content": [
             {"type": "tool_result", "tool_use_id": i, "content": r} for i, r in results]})
+
+
+def strip_thinking(messages: list) -> bool:
+    """Entfernt Thinking-Bloecke aus einem Claude-Verlauf; Text und Tool-Aufrufe bleiben."""
+    changed = False
+    for m in messages:
+        content = m.get("content")
+        if m.get("role") != "assistant" or not isinstance(content, list):
+            continue
+        kind = lambda b: b.get("type") if isinstance(b, dict) else getattr(b, "type", None)
+        kept = [b for b in content if kind(b) not in ("thinking", "redacted_thinking")]
+        if len(kept) != len(content):
+            m["content"] = kept or [{"type": "text", "text": "(kein Text)"}]
+            changed = True
+    return changed
 
 
 def items_to_chat(items: list, keep_reasoning: bool = False) -> list:
@@ -1353,7 +1400,8 @@ class AzureOpenAIBackend:
         with CONFIG_LOCK:
             if self.model not in self.cfg.setdefault("azure_chat_only", []):
                 self.cfg["azure_chat_only"].append(self.model)
-                save_config(self.cfg)
+                # nur diesen Wert: Modell, Effort usw. der Sitzung duerfen nicht zum Default werden
+                save_setting("azure_chat_only", self.cfg["azure_chat_only"])
                 with PRINT_LOCK:
                     STATUS.clear()
                     print(color(f"  [azure] Responses-API fuer '{self.model}' nicht verfuegbar "
@@ -1586,6 +1634,9 @@ def make_backend(cfg: dict, model: str, effort: str):
 
 # --------------------------------------------------------------------------- Agent-Loop
 
+_SESSION_SEQ = itertools.count()
+
+
 class Agent:
     def __init__(self, cfg: dict, is_sub: bool = False, label: str = "main"):
         self.cfg, self.is_sub, self.label = cfg, is_sub, label
@@ -1596,8 +1647,17 @@ class Agent:
         # Subagenten duerfen weder weitere Subagenten starten noch den Nutzer fragen
         self.tools = [BASH_TOOL, MEMORY_TOOL] + ([] if is_sub else [SUBAGENT_TOOL, ASK_TOOL])
         # System-Prompt einmal pro Sitzung bauen (stabil -> Prompt-Caching greift)
-        self.system = system_prompt(is_sub, cfg)
+        # Ein Gespraech = eine Datei, daneben sein Plan; die PID trennt parallele Terminals
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        n = next(_SESSION_SEQ)
+        self.session_file = session_dir() / f"{stamp}-{os.getpid()}{f'-{n}' if n else ''}.json"
+        self.system = self.build_system()
         self.turn_start = 0
+
+    def build_system(self) -> str:
+        """Der Prompt nennt die Plan-Datei des Gespraechs (Subagenten fuehren keinen Plan)."""
+        plan = "" if self.is_sub else os.path.relpath(self.session_file.with_suffix(".plan.md"))
+        return system_prompt(self.is_sub, self.cfg, plan)
 
     def window(self) -> tuple[int, str]:
         return context_window(self.cfg, self.backend)
@@ -1637,6 +1697,8 @@ class Agent:
     def run(self, user_text: str, turn: Turn | None = None) -> str:
         turn = turn or Turn()
         self.turn_start = len(self.backend.messages)  # bis hierher bleibt der Verlauf bei Abbruch
+        if not self.is_sub:
+            ensure_session_dir()  # dort legt das Modell seinen Plan ab
         self.maybe_compact(turn, False)
         self.backend.add_user(user_text)
         final_text = []
@@ -1755,6 +1817,171 @@ class Agent:
             pool.shutdown(wait=False, cancel_futures=True)
 
 
+# --------------------------------------------------------------------------- Sitzung
+
+def session_dir() -> Path:
+    return Path.cwd() / ".minicode" / "sessions"
+
+
+def family(provider: str) -> str:
+    """Verlaufsformat: Claude-Messages oder Responses-Items (azure und OpenAI-kompatible)."""
+    return "anthropic" if provider in ("anthropic", "foundry") else "openai"
+
+
+def fingerprint(agent: "Agent") -> str:
+    """Kennung von System-Prompt und Tools: daran haengen die Thinking-Bloecke von Claude."""
+    raw = agent.system + json.dumps(agent.tools, sort_keys=True)
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def _plain(obj):
+    # SDK-Objekte (Antwortbloecke von Claude) so ablegen, wie das SDK sie an die API schickt
+    if hasattr(obj, "model_dump"):
+        return obj.model_dump(exclude_unset=True, mode="json", by_alias=True,
+                              exclude=getattr(obj, "__api_exclude__", None))
+    return str(obj)
+
+
+_SESSION_WARNED = [False]
+
+
+def save_session(cfg: dict, agent: "Agent") -> None:
+    """Legt das Gespraech im Projektverzeichnis ab (nur zwischen Zuegen: der Verlauf ist dann gueltig)."""
+    b = agent.backend
+    if not cfg.get("session_save", True) or not b.messages:
+        return
+    data = {"version": 1, "saved": datetime.datetime.now().isoformat(timespec="minutes"),
+            "provider": cfg["provider"], "model": b.model, "fingerprint": fingerprint(agent),
+            "used": b.used, "exact": b.exact, "messages": b.messages}
+    try:
+        ensure_session_dir(strict=True)
+        path = agent.session_file
+        tmp = path.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, default=_plain)
+        os.replace(tmp, path)
+        keep = max(1, int(cfg.get("session_keep", 5)))
+        for old in session_files()[keep:]:
+            if old != path:
+                old.unlink(missing_ok=True)
+                old.with_suffix(".plan.md").unlink(missing_ok=True)
+    except (OSError, TypeError, ValueError) as e:
+        if not _SESSION_WARNED[0]:
+            _SESSION_WARNED[0] = True
+            print(color(f"⚠ Sitzung nicht gespeichert ({describe(e)})", "yellow"))
+
+
+def ensure_session_dir(strict: bool = False) -> None:
+    try:
+        folder = session_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        ignore = folder / ".gitignore"
+        if not ignore.exists():
+            ignore.write_text("*\n")  # Gespraeche und Plaene gehoeren nicht ins Repository
+    except OSError:
+        if strict:
+            raise
+
+
+def session_files() -> list[Path]:
+    """Gespeicherte Gespraeche dieses Verzeichnisses, das zuletzt gespeicherte zuerst."""
+    def age(f: Path) -> float:
+        try:
+            return f.stat().st_mtime
+        except OSError:
+            return 0
+    try:
+        return sorted(session_dir().glob("*.json"), key=age, reverse=True)
+    except OSError:
+        return []
+
+
+def load_sessions() -> list[dict]:
+    found = []
+    for f in session_files():
+        try:
+            data = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if (isinstance(data, dict) and data.get("version") == 1 and data.get("provider")
+                and isinstance(data.get("messages"), list) and data["messages"]):
+            data["_file"] = f
+            found.append(data)
+    return found
+
+
+def session_prompts(data: dict) -> list[str]:
+    return [m["content"] for m in data["messages"]
+            if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)]
+
+
+def session_line(data: dict) -> str:
+    try:
+        when = datetime.datetime.fromisoformat(data.get("saved", "")).strftime("%d.%m. %H:%M")
+    except ValueError:
+        when = "?"
+    n = len(session_prompts(data))
+    return f"{when} · {data.get('model', '?')} · {n} {'Eingabe' if n == 1 else 'Eingaben'}"
+
+
+def choose_session(found: list[dict], arg: str | None = None) -> dict | None:
+    """Gespraech waehlen: bei mehreren per Nummer (Enter = das letzte). None = ungueltig."""
+    if arg is None and len(found) > 1:
+        for i, data in enumerate(found, 1):
+            prompts = session_prompts(data)
+            last = cut(" ".join(prompts[-1].split()), 50) if prompts else ""
+            print(f"  {i}) {session_line(data)}" + color(f"  {last}", "dim"))
+        arg = input("Sitzung [Nummer] (1): ").strip() or "1"
+    arg = arg or "1"
+    return found[int(arg) - 1] if arg.isdigit() and 1 <= int(arg) <= len(found) else None
+
+
+def resume_session(cfg: dict, data: dict, keep: tuple = ()) -> "Agent":
+    """Neuer Agent mit dem gespeicherten Verlauf. keep: Einstellungen, die der Aufruf festlegt."""
+    provider = cfg["provider"] if "provider" in keep else data["provider"]
+    if family(provider) != family(data["provider"]):
+        raise HarnessError(f"Die Sitzung stammt von {data['provider']}; ihr Verlauf passt nicht zu "
+                           f"{provider}.")
+    same = provider == data["provider"]
+    model = cfg["model"] if "model" in keep or not same else data.get("model") or cfg["model"]
+    agent = Agent({**cfg, "provider": provider, "model": model})
+    cfg.update(provider=provider, model=model)
+    agent.cfg = cfg
+    if hasattr(agent.backend, "cfg"):
+        agent.backend.cfg = cfg
+    if data.get("_file"):  # dieselbe Datei weiterschreiben, derselbe Plan (steht im Prompt)
+        agent.session_file = data["_file"]
+        agent.system = agent.build_system()
+    b, messages = agent.backend, data["messages"]
+    changed = False
+    if family(provider) == "anthropic":
+        if data.get("fingerprint") != fingerprint(agent):  # z.B. Memory oder Datum im Prompt neu
+            changed = strip_thinking(messages)
+    elif not same or model != data.get("model"):
+        # verschluesseltes Reasoning gehoert zum Modell, reasoning_content zum Anbieter
+        kept = [m for m in messages if m.get("type") != "reasoning"]
+        changed = len(kept) != len(messages)
+        messages = kept
+        if not same:
+            for m in messages:
+                changed = m.pop("reasoning_content", None) is not None or changed
+    b.messages[:] = messages
+    agent.turn_start = len(messages)
+    if data.get("used") and not changed:
+        b.used, b.exact = data["used"], bool(data.get("exact"))
+    else:
+        b.used, b.exact = estimate_tokens(agent.system, messages), False
+    return agent
+
+
+def show_resumed(data: dict, agent: "Agent") -> None:
+    prompts = session_prompts(data)
+    last = f" · zuletzt: {cut(' '.join(prompts[-1].split()), 60)}" if prompts else ""
+    print(color(f"↻ Sitzung fortgesetzt ({session_line(data)}){last}", "dim"))
+    print(color(context_line(agent), "dim"))
+
+
 def run_subagent(args: dict, cfg: dict, turn: Turn) -> str:
     label = f"sub:{args.get('name', 'agent')}"
     with PRINT_LOCK:
@@ -1778,6 +2005,7 @@ COMMANDS = [
     ("/context", "[tokens]", "Kontextfenster zeigen oder für das Modell festlegen (200k, 1m)"),
     ("/compact", "", "Verlauf jetzt zusammenfassen"),
     ("/clear", "", "neues Gespräch beginnen"),
+    ("/resume", "[nr]", "gespeicherte Sitzung dieses Verzeichnisses fortsetzen"),
     ("/timeout", "<sek>", "Zeitlimit je bash-Befehl"),
     ("/yolo", "", "Rückfrage vor bash-Befehlen an/aus"),
     ("/guard", "[an|aus|decision|anbieter] [modell]", "Sicherheitsprüfung: wer kritische Befehle erkennt"),
@@ -1871,10 +2099,14 @@ def connect(cfg: dict, provider: str | None = None) -> None:
         creds.setdefault("base_url", COMPAT.get(provider, {}).get("base_url"))
     for key, label, secret in CONNECT_FIELDS.get(provider, COMPAT_FIELDS):
         have = creds.get(key)
-        hint = " (Enter = behalten)" if have else ""
+        hint = " (Enter = behalten, - = entfernen)" if have else ""
+        if provider == "anthropic" and not have:
+            hint = " (leer = Browser-Anmeldung per `ant auth login`)"
         shown = "" if secret or not have else f" [{have}]"
         ans = (getpass.getpass if secret else input)(f"{label}{shown}{hint}: ").strip()
-        if ans:
+        if ans == "-":
+            creds.pop(key, None)
+        elif ans:
             creds[key] = ans
     if provider not in PROVIDERS and not creds.get("base_url"):
         raise HarnessError("Keine Base-URL angegeben.")
@@ -2053,6 +2285,8 @@ def main():
     ap.add_argument("-e", "--effort", choices=EFFORTS)
     ap.add_argument("--yolo", action="store_true", help="bash ohne Rueckfrage ausfuehren")
     ap.add_argument("--timeout", type=float, metavar="SEK", help="Zeitlimit je bash-Befehl")
+    ap.add_argument("-c", "--continue", dest="resume", action="store_true",
+                    help="letzte Sitzung dieses Verzeichnisses fortsetzen")
     ap.add_argument("prompt", nargs="*", help="einmaliger Prompt (ohne: interaktiv)")
     a = ap.parse_args()
 
@@ -2064,6 +2298,7 @@ def main():
     for k in ("provider", "model", "effort"):
         if getattr(a, k):
             cfg[k] = getattr(a, k)
+    given = tuple(k for k in ("provider", "model") if getattr(a, k))
     if a.yolo:
         cfg["confirm_bash"] = False
     if a.timeout:
@@ -2072,8 +2307,21 @@ def main():
         cfg["bash_timeout"] = a.timeout
     ensure_sandbox(cfg)  # vor dem Agenten: der System-Prompt haengt vom Sandbox-Zustand ab
 
+    sessions = load_sessions()
+    saved = sessions[0] if sessions else None
+    resumed = None
+    if a.resume and not saved:
+        print(color("Keine gespeicherte Sitzung in diesem Verzeichnis, neues Gespräch.", "yellow"))
     try:
-        agent = Agent(cfg)
+        if saved and (a.resume or cfg.get("session_resume") and not a.prompt):
+            try:
+                agent = resumed = resume_session(cfg, saved, given)
+            except HarnessError as e:
+                if a.resume:
+                    sys.exit(f"Sitzung lässt sich nicht fortsetzen: {e}")
+                agent = Agent(cfg)
+        else:
+            agent = Agent(cfg)
     except HarnessError as e:
         if a.prompt or not sys.stdin.isatty():
             sys.exit(f"{e} Einmal `minicode` interaktiv starten und /connect ausfuehren.")
@@ -2089,16 +2337,22 @@ def main():
             agent.run(" ".join(a.prompt))
         except (KeyboardInterrupt, Exception) as e:
             sys.exit(f"\n[{describe(e)}]")
+        save_session(cfg, agent)
         return
 
     before = (cfg.get("guard", True), cfg.get("guard_provider"))
     ensure_guard(cfg)
     if before != (cfg.get("guard", True), cfg.get("guard_provider")):
-        agent.system = system_prompt(False, cfg)  # der Prompt nennt die Pruefung
+        agent.system = agent.build_system()  # der Prompt nennt die Pruefung
     session = make_session(cfg)
     if session is not None:
         cached_models(cfg, cfg["provider"])  # im Hintergrund fuer das /model-Menue laden
     banner(cfg, menu=session is not None)
+    if resumed:
+        show_resumed(saved, agent)
+    elif saved:
+        more = f" (+{len(sessions) - 1} ältere)" if len(sessions) > 1 else ""
+        print(color(f"↻ Letzte Sitzung: {session_line(saved)}{more} · /resume setzt fort", "dim"))
     while True:
         try:
             line = read_prompt(session, status(cfg, agent))
@@ -2196,13 +2450,13 @@ def main():
                     if why:
                         print(color(f"⚠ {why}: miniCode fragt bei jedem Befehl nach.", "yellow"))
                     GUARD_SAFE.clear()
-                    agent.system = system_prompt(False, cfg)  # der Prompt nennt die Pruefung
+                    agent.system = agent.build_system()  # der Prompt nennt die Pruefung
                 state = guard_name(cfg) if cfg.get("guard", True) else "aus"
                 print(color(f"Sicherheitsprüfung: {state}", "dim"))
                 continue
             elif cmd == "/timeout" and arg and arg.replace(".", "", 1).isdigit() and float(arg) > 0:
                 cfg["bash_timeout"] = float(arg)
-                agent.system = system_prompt(False, cfg)  # das Limit steht im System-Prompt
+                agent.system = agent.build_system()  # das Limit steht im System-Prompt
             elif cmd == "/context":
                 tokens = parse_tokens(arg) if arg else None
                 if arg and tokens is None:
@@ -2237,6 +2491,26 @@ def main():
             elif cmd == "/clear":
                 agent = Agent(cfg)
                 print(color("(neues Gespraech)", "dim"))
+            elif cmd == "/resume":
+                found = load_sessions()
+                if not found:
+                    print(color("Keine gespeicherte Sitzung in diesem Verzeichnis.", "yellow"))
+                    continue
+                try:
+                    data = choose_session(found, arg)
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    continue
+                if not data:
+                    print(color(f"/resume [1-{len(found)}]", "red"))
+                    continue
+                try:
+                    agent = resume_session(cfg, data)
+                except HarnessError as e:
+                    print(color(f"✗ {e}", "red"))
+                    continue
+                show_resumed(data, agent)
+                continue
             else:
                 print(HELP)
                 continue
@@ -2245,6 +2519,7 @@ def main():
             continue
         try:
             agent.run(line)
+            save_session(cfg, agent)  # nur nach einem abgeschlossenen Zug: der Verlauf ist dann gueltig
             if agent.backend.used and session is None:
                 print(color(context_line(agent), "dim"))
         except (KeyboardInterrupt, Exception) as e:
