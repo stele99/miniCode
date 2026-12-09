@@ -98,7 +98,9 @@ async function boot() {
       : 'Dein Zugang wartet auf die Freigabe durch einen Admin. Lade die Seite danach neu.';
     return;
   }
-  $('me').textContent = u.name ? `${u.name} · ${u.email}` : u.email;
+  $('me').textContent = u.name || u.email;
+  $('me').title = u.email;
+  $('avatar').textContent = (u.name || u.email || '?').trim().charAt(0).toUpperCase();
   $('menu-dot').hidden = !(u.is_admin && u.pending_users > 0);
   $('admin').hidden = !u.is_admin;
   setupDictation();
@@ -116,8 +118,7 @@ async function boot() {
 
 function agentLabel(a) {
   const dir = a.cwd.split('/').filter(Boolean).pop() || a.cwd || '/';
-  const mark = !a.online ? '○' : (a.state && a.state.busy ? '◐' : '●');
-  return `${mark} ${dir} · ${a.host}`;
+  return `${dir} · ${a.host}${a.online ? '' : ' (getrennt)'}`;
 }
 
 async function loadAgents() {
@@ -159,6 +160,7 @@ function selectAgent(id) {
   $('log').replaceChildren();
   renderQuestion();
   renderActivity();
+  updateSend();
   if (id) pollEvents();
 }
 
@@ -433,13 +435,17 @@ function renderQuestion() {
 const text = $('text');
 function resize() {
   text.style.height = 'auto';
-  text.style.height = Math.min(text.scrollHeight, 200) + 'px';
+  text.style.height = text.scrollHeight + 'px';
+  if (typeof updateSend === 'function') updateSend();
 }
-text.addEventListener('input', resize);
+function updateSend() {
+  $('submit').disabled = !text.value.trim() || !state.agent;
+}
+text.addEventListener('input', () => { resize(); updateSend(); });
 // Am PC (Maus, echte Tastatur): Enter sendet, Shift+Enter oder Strg+Enter macht eine neue Zeile.
 // Am Handy bleibt Enter der Zeilenumbruch, gesendet wird mit dem Knopf (oder Strg+Enter an einer Tastatur).
 const desktop = matchMedia('(hover: hover) and (pointer: fine)').matches;
-if (desktop) text.placeholder = 'Anweisung an miniCode … (Enter senden · Shift+Enter neue Zeile)';
+if (desktop) $('hint').textContent = 'Enter senden · Shift+Enter neue Zeile';
 text.addEventListener('keydown', (ev) => {
   if (ev.key !== 'Enter' || ev.isComposing || ev.keyCode === 229) return;
   const mod = ev.ctrlKey || ev.metaKey;
@@ -473,7 +479,7 @@ $('send').addEventListener('submit', async (ev) => {
   } catch (e) {
     if (!handleError(e)) alert(e.message);
   } finally {
-    $('submit').disabled = false;
+    updateSend();
   }
 });
 
@@ -499,6 +505,7 @@ function setupDictation() {
   const browser = !!Recognition;
   const server = serverRecording();
   $('mic').hidden = !browser && !server;
+  if (!dict.active) micState(false);
   $('dictation-section').hidden = !(browser && server);
   const saved = localStorage.getItem('mc-dictation');
   dict.mode = browser && server ? (saved === 'server' ? 'server' : 'browser') : (browser ? 'browser' : 'server');
@@ -508,9 +515,13 @@ function setupDictation() {
   });
 }
 
+const ICON_MIC = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>';
+
 function micState(on, label) {
-  $('mic').classList.toggle('recording', on);
-  $('mic').textContent = on ? (label || '■') : '🎤';
+  const mic = $('mic');
+  mic.classList.toggle('recording', on);
+  if (on) mic.textContent = label || '■';
+  else mic.innerHTML = ICON_MIC;
 }
 
 /** Text an der Cursorposition einfügen (mit Leerzeichen dazwischen). */
@@ -631,7 +642,54 @@ function openMenu() {
   if (state.me.user.is_admin) loadUsers();
 }
 $('menu-open').addEventListener('click', openMenu);
-$('menu-close').addEventListener('click', () => { $('menu').hidden = true; });
+function closeMenu() { $('menu').hidden = true; }
+$('menu-close').addEventListener('click', closeMenu);
+$('menu').addEventListener('click', (ev) => { if (ev.target === $('menu')) closeMenu(); });
+document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && !$('menu').hidden) closeMenu(); });
+
+// ------------------------------------------------------------------ Darstellung: Schriftgröße, Design
+
+const FONT_MIN = 12, FONT_MAX = 26, FONT_DEFAULT = 16;
+function fontSize() {
+  const f = Number(localStorage.getItem('mc-font'));
+  return f >= FONT_MIN && f <= FONT_MAX ? f : FONT_DEFAULT;
+}
+function setFont(px) {
+  const f = Math.max(FONT_MIN, Math.min(FONT_MAX, Math.round(px)));
+  const stick = nearBottom();
+  localStorage.setItem('mc-font', String(f));
+  document.documentElement.style.setProperty('--fs', f + 'px');
+  $('font-value').textContent = f;
+  $('font-range').value = f;
+  $('font-down').disabled = f <= FONT_MIN;
+  $('font-up').disabled = f >= FONT_MAX;
+  resize();
+  if (stick) scrollDown(true);
+}
+$('font-down').addEventListener('click', () => setFont(fontSize() - 1));
+$('font-up').addEventListener('click', () => setFont(fontSize() + 1));
+$('font-range').addEventListener('input', (ev) => setFont(Number(ev.target.value)));
+// Am PC: Strg/Cmd + Plus/Minus/0 ändert nur die Schrift der Oberfläche
+document.addEventListener('keydown', (ev) => {
+  if (!(ev.ctrlKey || ev.metaKey) || ev.altKey) return;
+  if (ev.key === '+' || ev.key === '=') { ev.preventDefault(); setFont(fontSize() + 1); }
+  else if (ev.key === '-') { ev.preventDefault(); setFont(fontSize() - 1); }
+  else if (ev.key === '0') { ev.preventDefault(); setFont(FONT_DEFAULT); }
+});
+
+function setTheme(t) {
+  const theme = t === 'light' || t === 'dark' ? t : 'system';
+  localStorage.setItem('mc-theme', theme);
+  if (theme === 'system') delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = theme;
+  document.querySelectorAll('#theme button').forEach((b) => b.classList.toggle('active', b.dataset.theme === theme));
+  const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
+  document.querySelectorAll('meta[name=theme-color]').forEach((m) => { m.content = bg; m.removeAttribute('media'); });
+}
+document.querySelectorAll('#theme button').forEach((b) => b.addEventListener('click', () => setTheme(b.dataset.theme)));
+setFont(fontSize());
+setTheme(localStorage.getItem('mc-theme'));
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => setTheme(localStorage.getItem('mc-theme')));
 
 function fmtDate(ts) {
   return ts ? new Date(ts * 1000).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' }) : '–';

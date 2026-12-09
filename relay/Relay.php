@@ -291,7 +291,9 @@ final class Relay
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
-<meta name="theme-color" content="#14161a">
+<meta name="theme-color" content="#faf9f5" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#262624" media="(prefers-color-scheme: dark)">
+<script src="/boot.js?v=' . $v('boot.js') . '"></script>
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>miniCode</title>
@@ -319,27 +321,55 @@ final class Relay
   </div>
 </main>
 <main id="app" hidden>
-  <header>
-    <select id="agent" aria-label="miniCode-Instanz"></select>
-    <span id="badge" class="badge"></span>
-    <button id="menu-open" type="button" class="icon" aria-label="Menü">☰<span id="menu-dot" class="dot" hidden></span></button>
+  <header class="top">
+    <button id="menu-open" type="button" class="icon" aria-label="Menü"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/></svg><span id="menu-dot" class="dot" hidden></span></button>
+    <div class="title">
+      <label class="agent-pick"><select id="agent" aria-label="miniCode-Instanz"></select><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></label>
+      <div class="sub"><span id="badge" class="badge"></span><span id="status" class="status"></span></div>
+    </div>
+    <span class="icon-spacer"></span>
   </header>
-  <div id="status" class="status"></div>
   <div id="log" class="log" aria-live="polite"></div>
-  <div id="activity" class="activity" hidden></div>
-  <section id="question" class="question" hidden></section>
-  <form id="send" class="send">
-    <textarea id="text" rows="1" placeholder="Anweisung an miniCode …" enterkeyhint="enter"></textarea>
-    <button id="mic" type="button" class="icon mic" aria-label="Diktieren" hidden>🎤</button>
-    <button id="stop" type="button" class="danger" hidden>Stopp</button>
-    <button id="submit" type="submit">Senden</button>
-  </form>
+  <div class="dock">
+    <div id="activity" class="activity" hidden></div>
+    <section id="question" class="question" hidden></section>
+    <form id="send" class="composer">
+      <textarea id="text" rows="1" placeholder="Anweisung an miniCode …" enterkeyhint="enter"></textarea>
+      <div class="composer-row">
+        <span class="hint" id="hint"></span>
+        <button id="mic" type="button" class="icon mic" aria-label="Diktieren" hidden></button>
+        <button id="stop" type="button" class="round stop" aria-label="Stopp" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg></button>
+        <button id="submit" type="submit" class="round send" aria-label="Senden" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
+      </div>
+    </form>
+  </div>
 </main>
 <aside id="menu" class="menu" hidden>
+  <div class="drawer">
   <div class="menu-head">
-    <b id="me"></b>
-    <button id="menu-close" type="button" class="icon" aria-label="Schließen">✕</button>
+    <div class="me"><span class="avatar" id="avatar"></span><b id="me"></b></div>
+    <button id="menu-close" type="button" class="icon" aria-label="Schließen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
   </div>
+  <section>
+    <h2>Darstellung</h2>
+    <div class="setting">
+      <span>Schriftgröße</span>
+      <div class="stepper">
+        <button id="font-down" type="button" aria-label="Kleiner">A−</button>
+        <output id="font-value">16</output>
+        <button id="font-up" type="button" aria-label="Größer">A+</button>
+      </div>
+    </div>
+    <input id="font-range" type="range" min="12" max="26" step="1" aria-label="Schriftgröße">
+    <div class="setting">
+      <span>Design</span>
+      <div class="segmented" id="theme">
+        <button type="button" data-theme="system">System</button>
+        <button type="button" data-theme="light">Hell</button>
+        <button type="button" data-theme="dark">Dunkel</button>
+      </div>
+    </div>
+  </section>
   <section>
     <h2>Gerät verknüpfen</h2>
     <p class="dim">In miniCode <code>/remote setup</code> ausführen und den angezeigten Code hier eingeben.
@@ -366,6 +396,7 @@ final class Relay
   <section>
     <button id="logout" type="button">Abmelden</button>
   </section>
+  </div>
 </aside>
 </body>
 </html>

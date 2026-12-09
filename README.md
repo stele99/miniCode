@@ -262,6 +262,10 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
   `/connect` (Zugangsdaten), `/remote` und `/exit`. Am Terminal getippte Slash-Befehle erscheinen
   auch auf dem Handy.
 - Über der Eingabe zeigt eine Zeile wie im Terminal, was gerade läuft (z.B. `⠼ bash sleep 30 3s`).
+- Die Oberfläche ist wie eine Chat-App aufgebaut: eigene Anweisungen als Blasen rechts, Ausgabe von
+  miniCode darunter, Rückfragen als Karte über dem Eingabefeld. Im Menü (☰ oben links) unter
+  **Darstellung** lassen sich **Schriftgröße** (12–26 px, am PC auch Strg/Cmd + Plus/Minus/0) und
+  **Design** (System, Hell, Dunkel) einstellen; beides merkt sich der Browser.
 - Am PC sendet **Enter**, **Shift+Enter** oder **Strg+Enter** macht eine neue Zeile. Am Handy ist
   Enter der Zeilenumbruch, gesendet wird mit dem Knopf.
 - Ausgaben und Eingaben kommen nach Bruchteilen einer Sekunde an. Das Relay antwortet auf jede
@@ -282,7 +286,7 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
 
 - Angemeldet wird mit Google. Wer in `ADMIN_EMAILS` steht, ist sofort freigeschaltet.
 - Alle anderen landen nach der ersten Anmeldung auf einer Warteseite. Ein Admin sieht sie im Menü
-  (☰, roter Punkt bei Wartenden) unter **Nutzer** und kann sie **freigeben** oder **sperren**.
+  (☰ oben links, Punkt bei Wartenden) unter **Nutzer** und kann sie **freigeben** oder **sperren**.
 - Sperren beendet die Sitzungen des Nutzers und hebt alle seine Geräte-Verknüpfungen auf.
   Admins aus `ADMIN_EMAILS` lassen sich in der Oberfläche nicht ändern.
 
