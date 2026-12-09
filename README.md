@@ -67,16 +67,28 @@ den ganzen Verlauf als Eingabe kostet.
 
 ## Sicherheitsprüfung
 
-Jeder Shell-Befehl wird vor der Ausführung vom Azure-Deployment `decision-1` (Microsoft-Decision-1,
-Antwort in ca. 0,4 s) eingestuft. Kritische Befehle (Löschen nicht temporärer Daten,
+Jeder Shell-Befehl wird vor der Ausführung eingestuft. Wer prüft, ist wählbar (`/guard`, gespeichert
+in `settings.json`):
+
+- `/guard decision [deployment]`: Microsoft-Decision-1 auf dem Azure-Endpunkt (Default, Deployment
+  `decision-1`, Antwort in ca. 0,4 s). Braucht die Azure-Zugangsdaten, auch wenn ein anderer Provider
+  aktiv ist.
+- `/guard <anbieter> [modell]`: ein Sprachmodell eines eingerichteten Anbieters, z.B.
+  `/guard anthropic claude-haiku-5-5` oder `/guard deepseek deepseek-flash`. Ohne Modellangabe gilt
+  das laufende Modell, wenn es zum selben Anbieter gehört. Ein kleines, schnelles Modell genügt; die
+  Prüfung läuft vor jedem neuen Befehl.
+- `/guard aus` und `/guard an` schalten die Prüfung ab und wieder ein, `/guard` zeigt den Stand.
+
+Das Sprachmodell bekommt dieselben Kriterien wie Decision-1 und antwortet mit ja/nein und Kategorie;
+`guard_threshold` gilt nur für Decision-1. Kritische Befehle (Löschen nicht temporärer Daten,
 Sicherheitsrelevantes, schwer Umkehrbares wie Force-Push, Deploy oder Datenbankänderungen) muss der
 Nutzer immer bestätigen, auch mit `--yolo` oder nach „immer akzeptieren". Dort gilt Enter als Nein,
 und „immer" wird nicht angeboten. Ist die Prüfung nicht erreichbar oder nicht eingerichtet, wird
 ebenfalls gefragt.
 
-Einstellungen in `settings.json`: `"guard": false` schaltet die Prüfung ab, `"guard_model"` nennt
-das Deployment, `"guard_threshold"` (Default 0.3) die Wahrscheinlichkeit, ab der gefragt wird. Die
-Prüfung nutzt die Azure-Zugangsdaten, auch wenn ein anderer Provider aktiv ist. Sie ergänzt die
+Einstellungen in `settings.json`: `"guard"` (an/aus), `"guard_provider"` (`"decision"` oder ein
+Anbietername), `"guard_model"` (Deployment bzw. Modell) und `"guard_threshold"` (Default 0.3, die
+Wahrscheinlichkeit, ab der bei Decision-1 gefragt wird). Die Prüfung ergänzt die
 Sandbox um das, was diese nicht abdeckt (Löschen im Projekt, Netzwerk, Push, Deploy). Das
 Überschreiben von Dateien im Projekt gilt als normale Bearbeitung und wird nicht nachgefragt.
 
@@ -109,6 +121,15 @@ und Modell mit Enter übernehmen). Für alle anderen legt `/connect <name>` eine
 fragt Base-URL (bis vor `/chat/completions`), API-Key und Modell, z.B. `/connect openrouter` mit
 `https://openrouter.ai/api/v1`. Danach wechselt man mit `/provider <name>` oder `-p <name>`.
 
+- Die Modelle fragt miniCode beim Anbieter ab (`<Base-URL>/models`, bei DeepSeek also
+  `https://api.deepseek.com/models`) und bietet sie zur Auswahl an: in `/connect` als nummerierte
+  Liste, bei `/model` ohne Name ebenso, im Menü hinter `/model ` als Vorschläge, und nach
+  `/provider <name>`, wenn es das bisherige Modell dort nicht gibt. Dasselbe gilt für `anthropic`
+  (Models-API). Azure und Foundry liefern keine brauchbare Liste; dort tippt man den Namen. Ein Name
+  lässt sich immer auch direkt eingeben.
+- Z.ai dokumentiert keinen Endpunkt für die Modellliste. miniCode versucht die Abfrage trotzdem und
+  nimmt sonst die Modelle aus der Z.ai-Doku (`glm-5.4`, `glm-5.3`, `glm-5.3-flash`, ... Stand
+  12/2026). Für `glm-5.4` ist das Kontextfenster laut Doku (1M) hinterlegt.
 - Das Reasoning dieser Modelle (`reasoning_content`) wird im Verlauf unverändert zurückgegeben,
   damit sie zwischen Tool-Aufrufen weiterdenken können.
 - `/effort` geht bei `deepseek` und `zai` als `reasoning_effort` mit. Bei eigenen Anbietern wird es
@@ -118,8 +139,8 @@ fragt Base-URL (bis vor `/chat/completions`), API-Key und Modell, z.B. `/connect
   Abfrage ein, wenn der Anbieter sie unterstützt.
 - Z.ai: Der GLM Coding Plan hat eine eigene Base-URL (`https://api.z.ai/api/coding/paas/v4`) und
   eigene Keys; laut Z.ai ist er auf offiziell unterstützte Tools beschränkt.
-- Die Sicherheitsprüfung braucht weiterhin Azure-Zugangsdaten. Ohne sie fragt miniCode bei jedem
-  Befehl nach; `"guard": false` schaltet sie ab.
+- Die Sicherheitsprüfung nutzt als Default Microsoft Decision auf Azure. Ohne Azure-Zugang stellt
+  man sie mit `/guard <anbieter> <modell>` auf ein Modell des eigenen Anbieters um.
 
 ### Azure-Schnittstelle
 
