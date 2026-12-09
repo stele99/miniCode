@@ -160,7 +160,7 @@ final class Agents
                 self::touch($id);
                 $touched = time();
             }
-            usleep(400_000);
+            usleep(150_000);
         } while (microtime(true) < $end && !connection_aborted());
         self::touch($id);
         Relay::json(['commands' => []]);
@@ -312,7 +312,7 @@ final class Agents
             if ($rows || !$wait) {
                 break;
             }
-            usleep(400_000);
+            usleep(150_000);
         } while (microtime(true) < $end && !connection_aborted());
         Relay::json([
             'agent' => self::row(self::userAgent($user, $id)),

@@ -249,8 +249,11 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
 - Über der Eingabe zeigt eine Zeile wie im Terminal, was gerade läuft (z.B. `⠼ bash sleep 30 3s`).
 - Am PC sendet **Enter**, **Shift+Enter** oder **Strg+Enter** macht eine neue Zeile. Am Handy ist
   Enter der Zeilenumbruch, gesendet wird mit dem Knopf.
-- Ausgaben kommen nach etwa einer halben Sekunde an (miniCode bündelt 0,25 s, das Relay prüft alle
-  0,4 s auf Neues).
+- Ausgaben und Eingaben kommen nach Bruchteilen einer Sekunde an: miniCode bündelt 0,1 s, das Relay
+  prüft alle 0,15 s auf Neues, dazu kommt die Laufzeit im Netz. miniCode hält dafür dauerhafte
+  Verbindungen zum Relay offen (DNS und TLS nur einmal) und probiert beim Verbinden IPv6 und IPv4 mit
+  kurzem Zeitlimit durch. `/remote` zeigt, wie lange eine Anfrage ans Relay im Mittel dauert; mehr als
+  ein paar hundert Millisekunden deuten auf ein Netzproblem zwischen miniCode und dem Server hin.
 - Prompts, die während eines Zugs kommen, laufen danach der Reihe nach.
 - **Mehrere Nutzer:** Anmeldung mit Google. Jeder sieht und steuert nur die miniCode-Instanzen der
   Geräte, die er selbst verknüpft hat.

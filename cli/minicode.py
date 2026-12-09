@@ -9,10 +9,13 @@ OpenAI-kompatible Anbieter (deepseek, zai, gemini, eigene).
 from __future__ import annotations
 
 import argparse
+import collections
 import concurrent.futures as cf
 import datetime
 import getpass
 import hashlib
+import http.client
+import io
 import itertools
 import json
 import os
@@ -25,9 +28,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import ssl
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -2118,16 +2123,103 @@ class Remote:
         self.real_stdout = sys.stdout
         self.lock = threading.Lock()
         self.seq = itertools.count(1)
+        self._local = threading.local()          # dauerhafte Verbindung je Thread
+        self.timings: collections.deque = collections.deque(maxlen=30)
+        u = urllib.parse.urlsplit(url)
+        self.prefix = u.path.rstrip("/")         # Relay unter einem Unterpfad
+        proxies = urllib.request.getproxies()
+        self.proxied = bool(proxies.get(u.scheme)) and not urllib.request.proxy_bypass(u.hostname or "")
 
     # -- HTTP
+    # Jeder Thread (Senden, Long-Poll) haelt eine eigene dauerhafte Verbindung zum Relay offen:
+    # DNS, TCP und TLS nur einmal statt bei jedem Ereignis. Hinter einem Proxy (HTTPS_PROXY)
+    # geht es wie gewohnt ueber urllib.
     def call(self, method: str, path: str, body: dict | None = None, timeout: float = 15):
-        req = urllib.request.Request(
-            self.url + path, method=method,
-            data=json.dumps(body).encode() if body is not None else None,
-            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json",
-                     "User-Agent": "miniCode-remote/1"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.load(r)
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json",
+                   "User-Agent": "miniCode-remote/1"}
+        t0 = time.monotonic()
+        if self.proxied:
+            req = urllib.request.Request(self.url + path, method=method, data=data, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                result = json.load(r)
+        else:
+            status, reason, hdrs, raw = self._request(method, path, data, headers, timeout)
+            if status >= 400:
+                raise urllib.error.HTTPError(self.url + path, status, reason, hdrs, io.BytesIO(raw))
+            result = json.loads(raw or b"{}")
+        if "/agent/poll" not in path:  # Long-Polls warten absichtlich
+            self.timings.append(time.monotonic() - t0)
+        return result
+
+    def _request(self, method: str, path: str, data, headers: dict, timeout: float):
+        local = self._local
+        for attempt in (1, 2):
+            conn = getattr(local, "conn", None)
+            fresh = conn is None
+            if fresh:
+                conn = local.conn = self._open(timeout)
+            try:
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(timeout)
+                conn.request(method, self.prefix + path, body=data, headers=headers)
+                r = conn.getresponse()
+                raw = r.read()
+                if r.getheader("Connection", "").lower() == "close":
+                    self._drop()
+                return r.status, r.reason, r.headers, raw
+            except (http.client.HTTPException, OSError):
+                self._drop()
+                # eine schon offene Verbindung kann der Server inzwischen geschlossen haben: neu versuchen
+                if fresh or attempt == 2:
+                    raise
+        raise OSError("keine Verbindung")
+
+    def _open(self, timeout: float):
+        u = urllib.parse.urlsplit(self.url)
+        if u.scheme == "https":
+            conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=timeout,
+                                               context=ssl.create_default_context())
+        else:
+            conn = http.client.HTTPConnection(u.hostname, u.port, timeout=timeout)
+        conn._create_connection = self._connect
+        return conn
+
+    def _connect(self, address, timeout=None, source_address=None):
+        """Alle Adressen (IPv6 und IPv4) mit kurzem Zeitlimit durchprobieren: ein kaputtes IPv6
+        im Heimnetz kostet so hoechstens 3 s, und nur beim Aufbau, nicht bei jeder Anfrage."""
+        host, port = address
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        error: OSError = OSError(f"{host} nicht erreichbar")
+        for family, kind, proto, _, addr in infos:
+            sock = socket.socket(family, kind, proto)
+            try:
+                sock.settimeout(min(3.0, timeout or 3.0))
+                sock.connect(addr)
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock.settimeout(timeout)
+                return sock
+            except OSError as e:
+                error = e
+                sock.close()
+        raise error
+
+    def _drop(self) -> None:
+        conn = getattr(self._local, "conn", None)
+        self._local.conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def latency(self) -> str:
+        """Mittlere Dauer der letzten Anfragen (ohne Long-Polls), fuer /remote."""
+        recent = list(self.timings)
+        if not recent:
+            return ""
+        return f"{sorted(recent)[len(recent) // 2] * 1000:.0f} ms je Anfrage"
 
     def start(self, cfg: dict) -> None:
         info = {"id": self.id, "host": socket.gethostname(), "cwd": os.getcwd(),
@@ -2206,7 +2298,7 @@ class Remote:
 
     def batch(self, first: dict) -> list:
         """Sammelt Ereignisse kurz und fasst aufeinanderfolgende Textstuecke zusammen."""
-        items, end = [first], time.monotonic() + 0.25
+        items, end = [first], time.monotonic() + 0.1
         while len(items) < 500:
             try:
                 items.append(self.events.get(timeout=max(end - time.monotonic(), 0)))
@@ -2507,7 +2599,8 @@ def remote_line(cfg: dict) -> str:
         where = cfg.get("remote_url") or "nicht eingerichtet (/remote setup)"
         return f"Fernsteuerung aus · {where}"
     state = "verbunden" if r.online else f"keine Verbindung ({r.error[:80]})"
-    return f"Fernsteuerung an · {r.url} · {state}"
+    speed = r.latency()
+    return f"Fernsteuerung an · {r.url} · {state}" + (f" · {speed}" if speed else "")
 
 
 # Slash-Befehle, die vom Handy aus nicht gehen: Zugangsdaten eingeben, die Verbindung selbst
