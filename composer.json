@@ -1,0 +1,23 @@
+{
+    "name": "minicode/remote-relay",
+    "description": "Relay für die Fernsteuerung von miniCode (PHP + SQLite)",
+    "type": "project",
+    "license": "proprietary",
+    "require": {
+        "php": ">=8.2",
+        "ext-json": "*",
+        "ext-pdo_sqlite": "*"
+    },
+    "autoload": {
+        "psr-4": {
+            "MiniCode\\Relay\\": "relay/"
+        }
+    },
+    "config": {
+        "platform": {
+            "php": "8.2"
+        },
+        "optimize-autoloader": true,
+        "sort-packages": true
+    }
+}

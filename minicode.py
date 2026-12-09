@@ -20,6 +20,7 @@ import queue
 import re
 import readline  # noqa: F401  (Zeilen-Editing / History fuer input())
 import select
+import socket
 import shutil
 import signal
 import subprocess
@@ -28,6 +29,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 # --------------------------------------------------------------------------- Konfiguration
@@ -78,6 +80,10 @@ DEFAULTS = {
     "guard_provider": "decision",
     "guard_model": "decision-1",  # Deployment (decision) bzw. Modellname des Providers
     "guard_threshold": 0.3,       # ab dieser Wahrscheinlichkeit "gefaehrlich" wird gefragt
+    # Fernsteuerung (/remote): Relay auf dem eigenen Webserver, nur ausgehende Verbindungen
+    "remote": False,              # beim Start verbinden (sonst --remote oder /remote an)
+    "remote_url": "",             # z.B. https://code.example.de
+    "remote_token": "",           # REMOTE_AGENT_TOKEN des Relays
 }
 
 # Felder, die /connect je Provider abfragt: (Schluessel, Beschriftung, geheim?)
@@ -347,7 +353,9 @@ def confirm(turn: Turn, label: str, command: str, cfg: dict) -> str | None:
             if not cfg["confirm_bash"]:  # inzwischen "immer" gewaehlt (wartende Rueckfrage)
                 return None
             try:
-                ans = input("  Ausführen? [Enter=ja · n=nein · a=immer · Text=ablehnen mit Grund] ").strip()
+                ans = ask_line("  Ausführen? [Enter=ja · n=nein · a=immer · Text=ablehnen mit Grund] ",
+                               {"type": "confirm", "title": f"bash{'' if label == 'main' else f' ({label})'}",
+                                "command": command})
             except EOFError:
                 return "Abgelehnt: keine Eingabe moeglich (stdin geschlossen). Mit --yolo starten."
             if ans.lower() in ("a", "always", "immer"):
@@ -383,7 +391,8 @@ def run_ask(args: dict, turn: Turn) -> str:
             hint = "Nummer oder direkt eigener Text" if options else "Antwort"
             try:
                 while True:
-                    ans = read_lines(f"  {hint}: ")
+                    ans = ask_line(f"  {hint}: ", {"type": "ask", "title": question,
+                                                    "options": options}, multi=True)
                     if options and ans == str(own):
                         ans = ""
                         while not ans:
@@ -606,7 +615,9 @@ def confirm_critical(turn: Turn, label: str, tool: str, command: str, reason: st
             show_call(label, tool, command, full=True)
             print(color(f"  ⚠ {reason}", "red"))
             try:
-                ans = input("  Wirklich ausführen? [j=ja · Enter=nein · Text=ablehnen mit Grund] ").strip()
+                ans = ask_line("  Wirklich ausführen? [j=ja · Enter=nein · Text=ablehnen mit Grund] ",
+                               {"type": "critical", "title": tool, "command": command,
+                                "reason": reason})
             except EOFError:
                 return ("Abgelehnt: Der Befehl braucht eine Bestaetigung des Nutzers, aber es ist "
                         "keine Eingabe moeglich.")
@@ -2065,6 +2076,364 @@ def run_subagent(args: dict, cfg: dict, turn: Turn) -> str:
 # --------------------------------------------------------------------------- REPL
 
 # Slash-Befehle: (Name, Argumente, Beschreibung). Quelle fuer /help und das Auswahlmenue.
+# --------------------------------------------------------------------------- Fernsteuerung
+
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x01\x02]")
+
+
+class Remote:
+    """Fernsteuerung ueber ein Relay (remote/ im Repo, PHP + SQLite) auf dem eigenen Webserver.
+
+    miniCode baut nur ausgehende HTTPS-Verbindungen auf: Ausgaben und Rueckfragen gehen gebuendelt
+    per POST ans Relay, Prompts, Antworten und Abbrueche holt ein Long-Poll ab. Eingehend muss
+    nichts offen sein. Was im Terminal erscheint, erscheint auch auf dem Handy (Tee auf stdout).
+    """
+    MAX_BACKLOG = 5000  # Ereignisse, die bei fehlender Verbindung gepuffert werden
+
+    def __init__(self, cfg: dict):
+        url = (cfg.get("remote_url") or "").rstrip("/")
+        token = cfg.get("remote_token") or os.environ.get("MINICODE_REMOTE_TOKEN", "")
+        if not url.startswith(("https://", "http://")) or not token:
+            raise HarnessError("Fernsteuerung nicht eingerichtet: /remote setup")
+        self.url, self.token = url, token
+        self.id = uuid.uuid4().hex
+        self.events: queue.Queue = queue.Queue()
+        self.inbox: queue.Queue = queue.Queue()  # Prompts vom Handy
+        self.answers: dict = {}                  # Frage-id -> Antwort vom Handy
+        self.open_question = None
+        self.busy = False
+        self.online = False
+        self.error = ""
+        self.stopped = threading.Event()
+        self.session = None                      # prompt_toolkit-Sitzung (zum Aufwecken)
+        self.draft = ""                          # angefangene Eingabe, wenn das Handy dazwischenkam
+        self.real_stdout = sys.stdout
+        self.lock = threading.Lock()
+        self.seq = itertools.count(1)
+
+    # -- HTTP
+    def call(self, method: str, path: str, body: dict | None = None, timeout: float = 15):
+        req = urllib.request.Request(
+            self.url + path, method=method,
+            data=json.dumps(body).encode() if body is not None else None,
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json",
+                     "User-Agent": "miniCode-remote/1"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r)
+
+    def start(self, cfg: dict) -> None:
+        info = {"id": self.id, "host": socket.gethostname(), "cwd": os.getcwd(),
+                "pid": os.getpid(), "provider": cfg["provider"], "model": cfg["model"]}
+        try:
+            self.call("POST", "/api/agent/hello", info)
+        except urllib.error.HTTPError as e:
+            raise HarnessError(f"Relay lehnt ab: HTTP {e.code} {self.reason(e)}") from e
+        except (OSError, ValueError) as e:
+            raise HarnessError(f"Relay nicht erreichbar: {e}") from e
+        self.online = True
+        # Abbruch vom Handy kommt als SIGINT. Im Hintergrund gestartet (nohup, &) ist SIGINT oft
+        # ignoriert geerbt; dann den normalen Ctrl+C-Handler setzen.
+        if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+        threading.Thread(target=self.send_loop, daemon=True).start()
+        threading.Thread(target=self.poll_loop, daemon=True).start()
+        sys.stdout = _Tee(self.real_stdout, self)
+
+    def stop(self) -> None:
+        if self.stopped.is_set():
+            return
+        self.stopped.set()
+        if isinstance(sys.stdout, _Tee):
+            sys.stdout = self.real_stdout
+        self.flush(timeout=3)
+        try:
+            self.call("POST", "/api/agent/bye", {"id": self.id}, timeout=3)
+        except Exception:
+            pass
+
+    @staticmethod
+    def reason(e: urllib.error.HTTPError) -> str:
+        try:
+            return json.loads(e.read() or b"{}").get("error", "")
+        except Exception:
+            return ""
+
+    # -- Ausgehend
+    def emit(self, kind: str, **data) -> None:
+        if not self.stopped.is_set():
+            self.events.put({"kind": kind, "data": data})
+
+    def output(self, text: str) -> None:
+        if text.startswith("\r"):  # Statuszeile mit Spinner: nur im Terminal
+            return
+        text = ANSI.sub("", text)
+        if text:
+            self.emit("out", text=text)
+
+    def state(self, cfg: dict | None = None, agent=None, **extra) -> None:
+        data = {"busy": self.busy, "question": self.open_question, **extra}
+        if cfg is not None:
+            data["status"] = status(cfg, agent)
+        self.emit("state", **data)
+
+    def batch(self, first: dict) -> list:
+        """Sammelt Ereignisse kurz und fasst aufeinanderfolgende Textstuecke zusammen."""
+        items, end = [first], time.monotonic() + 0.25
+        while len(items) < 500:
+            try:
+                items.append(self.events.get(timeout=max(end - time.monotonic(), 0)))
+            except queue.Empty:
+                break
+        merged: list = []
+        for it in items:
+            if it["kind"] == "out" and merged and merged[-1]["kind"] == "out":
+                merged[-1]["data"]["text"] += it["data"]["text"]
+            else:
+                merged.append(it)
+        return merged
+
+    def send_loop(self) -> None:
+        backlog: list = []
+        delay = 1.0
+        while True:
+            if not backlog:
+                backlog = self.batch(self.events.get())
+            try:
+                self.call("POST", "/api/agent/events", {"id": self.id, "events": backlog[:500]})
+                del backlog[:500]
+                self.online, self.error, delay = True, "", 1.0
+            except Exception as e:
+                self.online, self.error = False, str(e)
+                time.sleep(delay)
+                delay = min(delay * 2, 30)
+                while len(backlog) < self.MAX_BACKLOG:
+                    try:
+                        backlog.append(self.events.get_nowait())
+                    except queue.Empty:
+                        break
+                del backlog[:-self.MAX_BACKLOG]
+
+    def flush(self, timeout: float) -> None:
+        end = time.monotonic() + timeout
+        while not self.events.empty() and time.monotonic() < end:
+            time.sleep(0.05)
+
+    # -- Eingehend
+    def poll_loop(self) -> None:
+        after, delay = 0, 1.0
+        while not self.stopped.is_set():
+            try:
+                res = self.call("GET", f"/api/agent/poll?id={self.id}&after={after}", timeout=40)
+                self.online, delay = True, 1.0
+            except urllib.error.HTTPError as e:
+                if e.code == 404:  # Relay kennt diese Instanz nicht mehr (z.B. aufgeraeumt)
+                    try:
+                        self.call("POST", "/api/agent/hello", {"id": self.id, "host": socket.gethostname(),
+                                                               "cwd": os.getcwd(), "pid": os.getpid()})
+                    except Exception:
+                        pass
+                self.online, self.error = False, f"HTTP {e.code}"
+                time.sleep(delay)
+                delay = min(delay * 2, 30)
+                continue
+            except Exception as e:
+                self.online, self.error = False, str(e)
+                time.sleep(delay)
+                delay = min(delay * 2, 30)
+                continue
+            for cmd in res.get("commands", []):
+                after = max(after, int(cmd["id"]))
+                self.handle(cmd.get("kind"), cmd.get("data") or {})
+
+    def handle(self, kind: str, data: dict) -> None:
+        if kind == "prompt":
+            text = str(data.get("text") or "").strip()
+            if not text:
+                return
+            if text.startswith("/"):
+                self.emit("notice", text="Slash-Befehle gehen nur am Terminal.")
+                return
+            self.inbox.put(text)
+            if self.busy:
+                self.emit("notice", text="Kommt nach dem laufenden Zug dran.")
+            self.wake()
+        elif kind == "answer":
+            with self.lock:
+                q = self.open_question
+                if q and q["qid"] == data.get("qid"):
+                    self.answers[q["qid"]] = str(data.get("text") or "")
+        elif kind == "interrupt" and self.busy:
+            os.kill(os.getpid(), signal.SIGINT)  # wie Ctrl+C, unterbricht auch wartende Systemaufrufe
+
+    def wake(self) -> None:
+        """Beendet eine wartende prompt_toolkit-Eingabe, damit der Prompt vom Handy drankommt."""
+        app = getattr(self.session, "app", None)
+        if app is None or not app.is_running or app.loop is None:
+            return
+
+        def stop():
+            if app.is_running and not app.future.done():
+                self.draft = app.current_buffer.text
+                app.exit(result=REMOTE_WAKE)
+        app.loop.call_soon_threadsafe(stop)
+
+    # -- Rueckfragen
+    def ask(self, question: dict) -> str:
+        qid = f"{self.id[:8]}-{next(self.seq)}"
+        with self.lock:
+            self.open_question = {"qid": qid, **question}
+        self.emit("question", **self.open_question)
+        self.state()
+        return qid
+
+    def take_answer(self, qid: str):
+        with self.lock:
+            return self.answers.pop(qid, None)
+
+    def resolve(self, qid: str, by: str, text: str) -> None:
+        with self.lock:
+            if self.open_question and self.open_question["qid"] == qid:
+                self.open_question = None
+            self.answers.pop(qid, None)
+        self.emit("answered", qid=qid, by=by, text=text)
+        self.state()
+
+
+class _Tee:
+    """stdout, das alles zusaetzlich ans Relay schickt (Statuszeile ausgenommen)."""
+
+    def __init__(self, inner, remote: Remote):
+        self.inner, self.remote = inner, remote
+
+    def write(self, text: str) -> int:
+        n = self.inner.write(text)
+        try:
+            self.remote.output(text)
+        except Exception:
+            pass
+        return n
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+REMOTE: Remote | None = None
+REMOTE_WAKE = "\x00remote"
+
+
+def _stdin_lines(multi: bool):
+    """Liest eine Zeile (bei multi auch direkt nachfolgend eingefuegte), wenn welche bereitliegt."""
+    if not select.select([sys.stdin], [], [], 0.2)[0]:
+        return None
+    line = sys.stdin.readline()
+    if not line:
+        raise EOFError
+    lines = [line.rstrip("\n")]
+    while multi and select.select([sys.stdin], [], [], 0.05)[0]:
+        more = sys.stdin.readline()
+        if not more:
+            break
+        lines.append(more.rstrip("\n"))
+    return "\n".join(lines)
+
+
+def _drop_typed() -> None:
+    """Angefangene Tastatureingabe verwerfen, wenn das Handy schneller war."""
+    try:
+        import termios
+        if sys.stdin.isatty():
+            termios.tcflush(sys.stdin, termios.TCIFLUSH)
+    except Exception:
+        pass
+
+
+def ask_line(prompt: str, question: dict, multi: bool = False) -> str:
+    """Rueckfrage an den Nutzer: Tastatur oder, bei aktiver Fernsteuerung, das Handy.
+
+    Was zuerst kommt, gilt. Ohne Terminal-Eingabe (stdin geschlossen) wartet sie aufs Handy.
+    """
+    r = REMOTE
+    if r is None or r.stopped.is_set():
+        return (read_lines(prompt) if multi else input(prompt)).strip()
+    qid = r.ask(question)
+    term = r.real_stdout  # Aufforderung und Echo nur im Terminal: das Handy zeigt eine Karte
+    term.write(prompt)
+    term.flush()
+    stdin_open = True
+    try:
+        while True:
+            ans = r.take_answer(qid)
+            if ans is not None:
+                _drop_typed()
+                print(color(f"{ans or '(Enter)'}   ← Handy", "cyan"), file=term)
+                r.resolve(qid, "handy", ans)
+                return ans.strip()
+            if not stdin_open:
+                time.sleep(0.2)
+                continue
+            try:
+                line = _stdin_lines(multi)
+            except EOFError:
+                stdin_open = False
+                continue
+            if line is not None:
+                r.resolve(qid, "terminal", line)
+                return line.strip()
+    except BaseException:
+        r.resolve(qid, "abbruch", "")
+        raise
+
+
+def remote_start(cfg: dict, session=None) -> bool:
+    global REMOTE
+    if REMOTE and not REMOTE.stopped.is_set():
+        return True
+    try:
+        REMOTE = Remote(cfg)
+        REMOTE.session = session
+        REMOTE.start(cfg)
+    except HarnessError as e:
+        REMOTE = None
+        print(color(f"✗ {e}", "red"))
+        return False
+    print(color(f"📱 Fernsteuerung an · {cfg['remote_url']}", "dim"))
+    return True
+
+
+def remote_stop() -> None:
+    global REMOTE
+    if REMOTE:
+        REMOTE.stop()
+        REMOTE = None
+
+
+def remote_setup(cfg: dict) -> None:
+    shown = f" [{cfg['remote_url']}]" if cfg.get("remote_url") else ""
+    url = input(f"Relay-URL{shown}: ").strip()
+    url = (url or cfg.get("remote_url") or "").rstrip("/")
+    if not url.startswith(("https://", "http://")):
+        raise HarnessError("Die URL muss mit https:// beginnen.")
+    hint = " (Enter = behalten)" if cfg.get("remote_token") else ""
+    token = getpass.getpass(f"Agent-Token (REMOTE_AGENT_TOKEN){hint}: ").strip()
+    cfg["remote_url"] = url
+    if token:
+        cfg["remote_token"] = token
+    if not cfg.get("remote_token"):
+        raise HarnessError("Kein Token angegeben.")
+    save_setting("remote_url", cfg["remote_url"])
+    save_setting("remote_token", cfg["remote_token"])
+    print(color(f"gespeichert: {CONFIG_PATH}", "dim"))
+
+
+def remote_line(cfg: dict) -> str:
+    r = REMOTE
+    if r is None:
+        where = cfg.get("remote_url") or "nicht eingerichtet (/remote setup)"
+        return f"Fernsteuerung aus · {where}"
+    state = "verbunden" if r.online else f"keine Verbindung ({r.error[:80]})"
+    return f"Fernsteuerung an · {r.url} · {state}"
+
+
 COMMANDS = [
     ("/model", "[name]", "Modell wechseln, Verlauf bleibt; ohne Name: Liste des Anbieters"),
     ("/effort", "<level>", "Denkaufwand: low, medium, high, xhigh, max"),
@@ -2078,6 +2447,7 @@ COMMANDS = [
     ("/timeout", "<sek>", "Zeitlimit je bash-Befehl"),
     ("/yolo", "", "Rückfrage vor bash-Befehlen an/aus"),
     ("/guard", "[an|aus|decision|anbieter] [modell]", "Sicherheitsprüfung: wer kritische Befehle erkennt"),
+    ("/remote", "[an|aus|setup]", "Fernsteuerung übers Handy (Relay auf dem eigenen Server)"),
     ("/memory", "", "Memory anzeigen"),
     ("/save", "", "aktuelle Einstellungen als Default speichern"),
     ("/status", "", "alle Einstellungen zeigen"),
@@ -2112,6 +2482,8 @@ def status(cfg: dict, agent: "Agent | None" = None, full: bool = False) -> str:
         parts.append(f"Timeout {cfg['bash_timeout']:g}s")
     if full or cfg["subagent_model"] or cfg["subagent_effort"] != DEFAULTS["subagent_effort"]:
         parts.append(f"Sub {cfg['subagent_model'] or '='}/{cfg['subagent_effort']}")
+    if REMOTE is not None:
+        parts.append("📱" if REMOTE.online else "📱 getrennt")
     found = project_instructions()
     if found:
         parts.append(found[0])
@@ -2265,6 +2637,8 @@ def arg_options(cfg: dict, cmd: str, index: int, words: list[str] = ()) -> list[
         return (["-"] if cmd == "/sub" else []) + known_models(cfg)
     if cmd == "/guard" and index == 0:
         return ["an", "aus", "decision", *provider_names(cfg)]
+    if cmd == "/remote" and index == 0:
+        return ["an", "aus", "setup"]
     return []
 
 
@@ -2338,13 +2712,65 @@ def make_session(cfg: dict):
                          style=style, history=history, reserve_space_for_menu=len(COMMANDS) + 1)
 
 
+def remote_prompt() -> str | None:
+    """Naechster Prompt vom Handy, falls einer wartet (wird wie getippt angezeigt)."""
+    if REMOTE is None:
+        return None
+    try:
+        text = REMOTE.inbox.get_nowait()
+    except queue.Empty:
+        return None
+    # nur im Terminal: aufs Handy geht der Prompt als eigenes Ereignis (wie bei getippten)
+    print("\n" + color("❯ ", "cyan") + text + color("   ← Handy", "cyan"), file=REMOTE.real_stdout)
+    return text
+
+
 def read_prompt(session=None, toolbar: str = "") -> str:
+    text = remote_prompt()
+    if text is not None:
+        return text
+    if REMOTE is not None:
+        return read_prompt_remote(session, toolbar)
     if session is not None:
         print()
         return session.prompt([("class:prompt", "❯ ")], bottom_toolbar=" " + toolbar).strip()
     # \001/\002 markieren die Escape-Sequenzen als nicht druckbar, sonst verrechnet sich readline
     prompt = "\n\001\033[1;36m\002❯ \001\033[0m\002" if sys.stdout.isatty() else "\n> "
     return read_lines(prompt)
+
+
+def read_prompt_remote(session, toolbar: str) -> str:
+    """Eingabe, waehrend die Fernsteuerung an ist: Tastatur oder Handy, was zuerst kommt."""
+    r = REMOTE
+    if session is not None:
+        print()
+        draft, r.draft = r.draft, ""
+        line = session.prompt([("class:prompt", "❯ ")], bottom_toolbar=" " + toolbar,
+                              default=draft)
+        if line == REMOTE_WAKE:
+            sys.stdout.write("\033[F\033[K")  # leere Eingabezeile wieder entfernen
+            return remote_prompt() or ""
+        return line.strip()
+    out = r.real_stdout  # die Eingabezeile selbst nicht aufs Handy spiegeln
+    out.write("\n\033[1;36m❯ \033[0m" if out.isatty() else "\n> ")
+    out.flush()
+    stdin_open = True
+    while True:
+        text = remote_prompt()
+        if text is not None:
+            return text
+        if not stdin_open:  # ohne Terminal (z.B. als Dienst): nur das Handy gibt Prompts
+            time.sleep(0.2)
+            continue
+        try:
+            line = _stdin_lines(True)
+        except EOFError:
+            if sys.stdin.isatty():
+                raise  # Ctrl+D im Terminal beendet wie gewohnt
+            stdin_open = False
+            continue
+        if line is not None:
+            return line.strip()
 
 
 def main():
@@ -2357,6 +2783,8 @@ def main():
     ap.add_argument("--timeout", type=float, metavar="SEK", help="Zeitlimit je bash-Befehl")
     ap.add_argument("-c", "--continue", dest="resume", action="store_true",
                     help="letzte Sitzung dieses Verzeichnisses fortsetzen")
+    ap.add_argument("--remote", action="store_true",
+                    help="Fernsteuerung uebers Handy einschalten (siehe /remote setup)")
     ap.add_argument("prompt", nargs="*", help="einmaliger Prompt (ohne: interaktiv)")
     a = ap.parse_args()
 
@@ -2418,6 +2846,20 @@ def main():
     if session is not None:
         cached_models(cfg, cfg["provider"])  # im Hintergrund fuer das /model-Menue laden
     banner(cfg, menu=session is not None)
+    # systemctl stop / kill: wie Ctrl+D beenden, damit das Relay die Instanz abmeldet
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    if a.remote or cfg.get("remote"):
+        if remote_start(cfg, session):  # nach make_session: prompt_toolkit schreibt am Tee vorbei
+            REMOTE.state(cfg, agent)
+        elif a.remote and not sys.stdin.isatty():
+            sys.exit(1)
+    try:
+        loop(cfg, agent, session, resumed, saved, sessions)
+    finally:
+        remote_stop()
+
+
+def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
     if resumed:
         show_resumed(saved, agent)
     elif saved:
@@ -2524,6 +2966,24 @@ def main():
                 state = guard_name(cfg) if cfg.get("guard", True) else "aus"
                 print(color(f"Sicherheitsprüfung: {state}", "dim"))
                 continue
+            elif cmd == "/remote":
+                try:
+                    if arg == "setup":
+                        remote_stop()
+                        remote_setup(cfg)
+                        arg = "an"
+                    if arg == "an" and remote_start(cfg, session):
+                        REMOTE.state(cfg, agent)
+                    elif arg == "aus":
+                        remote_stop()
+                    elif arg not in (None, "an"):
+                        print(color("/remote [an | aus | setup]", "red"))
+                        continue
+                except (HarnessError, EOFError, KeyboardInterrupt) as e:
+                    print(color(f"\n✗ {'abgebrochen' if not isinstance(e, HarnessError) else e}", "red"))
+                    continue
+                print(color(remote_line(cfg), "dim"))
+                continue
             elif cmd == "/timeout" and arg and arg.replace(".", "", 1).isdigit() and float(arg) > 0:
                 cfg["bash_timeout"] = float(arg)
                 agent.system = agent.build_system()  # das Limit steht im System-Prompt
@@ -2587,6 +3047,10 @@ def main():
             if session is None or cmd == "/status":  # sonst zeigt es die Fusszeile der Eingabe
                 print(color(status(cfg, agent, full=cmd == "/status"), "dim"))
             continue
+        if REMOTE is not None:
+            REMOTE.emit("prompt", text=line)
+            REMOTE.busy = True
+            REMOTE.state(cfg, agent)
         try:
             agent.run(line)
             save_session(cfg, agent)  # nur nach einem abgeschlossenen Zug: der Verlauf ist dann gueltig
@@ -2597,6 +3061,10 @@ def main():
             # Zusammenfassung mitten im Zug bleibt diese stehen (sie enthaelt die Aufgabe).
             del agent.backend.messages[agent.turn_start:]
             print(color(f"\n✗ {describe(e)} · Zug verworfen, Verlauf davor bleibt erhalten", "red"))
+        finally:
+            if REMOTE is not None:
+                REMOTE.busy = False
+                REMOTE.state(cfg, agent)
 
 
 if __name__ == "__main__":

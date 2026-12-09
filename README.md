@@ -207,6 +207,83 @@ Deployment in `azure_chat_only`. Erzwingen lässt sich das in `settings.json` mi
 `"azure_api": "responses"` oder `"chat"` (Default `"auto"`). Um Responses erneut zu probieren, den
 Eintrag aus `azure_chat_only` löschen.
 
+## Fernsteuerung (Handy)
+
+miniCode lässt sich vom Handy aus bedienen, ohne am Home-Server eine Firewall zu öffnen. Dazwischen
+sitzt ein kleines Relay (PHP + SQLite) auf dem eigenen Webserver; miniCode baut nur **ausgehende**
+HTTPS-Verbindungen dorthin auf.
+
+```
+Handy (Browser) ──HTTPS──> Relay (VPS, /data/minicode-relay.sqlite) <──HTTPS, nur ausgehend── miniCode (LXC)
+```
+
+- Was im Terminal erscheint, erscheint auch auf dem Handy (Text des Modells, Tool-Aufrufe, Ergebnisse).
+- Vom Handy kommen Anweisungen, Antworten auf Rückfragen (bash bestätigen/ablehnen, „immer“,
+  kritische Befehle, `ask_user`) und **Stopp** (wie Ctrl+C).
+- Rückfragen lassen sich am Terminal **oder** auf dem Handy beantworten, was zuerst kommt, gilt.
+  Ein Prompt vom Handy unterbricht die Eingabezeile, angefangener Text bleibt erhalten.
+- Laufen mehrere miniCode-Instanzen, wählt man sie oben in der Oberfläche aus (Verzeichnis · Host).
+- Slash-Befehle (`/model`, `/clear` …) gehen nur am Terminal.
+- Prompts, die während eines Zugs kommen, laufen danach der Reihe nach.
+
+### Relay einrichten (VPS, wie officeManager)
+
+Das Repo ist zugleich die App für die Plattform auf dem VPS: Document-Root `public/`, Code in
+`relay/`, Migrationen in `migrations/`, Health-Check `GET /health`, Deploy über
+`.github/workflows/deploy.yml` bei jedem Push auf `main` (der Workflow ist derselbe wie bei
+officeManager; Python-Dateien stören den Container nicht).
+
+1. Auf dem VPS: `sudo app new` (z.B. App `minicode`, Domain `code.<domain>`), die ausgegebenen
+   Secrets `DEPLOY_HOST`, `DEPLOY_KNOWN_HOSTS`, `DEPLOY_SSH_KEY` im GitHub-Repo eintragen und den
+   Lese-Schlüssel unter *Deploy keys* hinterlegen.
+2. `.env` der App nach [`docker/env.example`](docker/env.example) füllen:
+   - `APP_DATA_DIR=/data`, `APP_URL=https://code.<domain>`, `PHP_INI_SCAN_DIR=:/app/docker/php`
+   - `REMOTE_AGENT_TOKEN`: mindestens 32 Zeichen, z.B. `php -r "echo bin2hex(random_bytes(24)), PHP_EOL;"`
+   - `REMOTE_PASSWORD`: Passwort für das Handy, mindestens 12 Zeichen
+3. Push auf `main` (oder `sudo app deploy minicode`). Die Tabellen legt `php bin/migrate.php` an;
+   fehlen sie, legt das Relay sie beim ersten Aufruf selbst an.
+
+Ohne die Deploy-Secrets schlägt der Deploy-Schritt des Workflows bei jedem Push fehl; die Prüfungen
+laufen trotzdem.
+
+Lokal testen:
+
+```bash
+composer install
+APP_DATA_DIR=$PWD/storage REMOTE_AGENT_TOKEN=$(php -r 'echo bin2hex(random_bytes(24));') \
+  REMOTE_PASSWORD=lokal-test-1234 php -S localhost:8080 -t public public/index.php
+```
+
+### miniCode verbinden
+
+```bash
+minicode            # dann: /remote setup  (fragt Relay-URL und REMOTE_AGENT_TOKEN, speichert beides)
+minicode --remote   # beim Start verbinden
+```
+
+- `/remote` zeigt den Zustand, `/remote an` / `/remote aus` schalten um, `/remote setup` richtet ein.
+- `"remote": true` in `settings.json` verbindet bei jedem interaktiven Start.
+- Die Fußzeile zeigt 📱 (verbunden) bzw. „📱 getrennt“. Bricht die Verbindung ab, puffert miniCode
+  die Ausgaben und verbindet sich selbst neu.
+
+Im LXC am besten in `tmux` starten (`tmux new -s code`, dann `minicode --remote`): Man kann am
+Terminal und am Handy arbeiten. Ohne Terminal geht es auch, z.B. als systemd-Dienst
+(`StandardInput=null`, `WorkingDirectory=` auf das Projekt, `ExecStart=… minicode --remote`): Dann
+kommen Prompts und Antworten nur vom Handy; `systemctl stop` meldet die Instanz sauber ab.
+
+### Sicherheit
+
+- miniCode meldet sich mit `REMOTE_AGENT_TOKEN` an (Bearer), das Handy mit `REMOTE_PASSWORD`
+  (Cookie `HttpOnly`, `Secure`, `SameSite=Strict`, 30 Tage, `SESSION_DAYS`). Schreibende Aufrufe
+  brauchen zusätzlich einen eigenen Header (kein CSRF). Nach 5 Fehlversuchen je IP (30 insgesamt)
+  ist die Anmeldung 15 Minuten gesperrt.
+- Wer das Passwort hat, kann über miniCode Befehle auf dem Home-Server ausführen lassen. Die
+  Rückfragen vor bash-Befehlen und die Sicherheitsprüfung gelten weiter; „Immer“ auf dem Handy
+  schaltet die Rückfragen wie `a` am Terminal für die Sitzung ab.
+- Der Token liegt im Klartext in `~/.minicode/settings.json` (Modus 600, in der Sandbox ausgeblendet).
+- Cloudflare sieht den Verkehr im Klartext (wie bei allen Apps hinter dem Tunnel).
+- Jeder offene Long-Poll (miniCode und Handy) belegt bis zu 20 s einen PHP-Thread des Containers.
+
 ## Nutzung
 
 ```bash
@@ -231,6 +308,7 @@ Befehle:
 - `/timeout <sek>`: Zeitlimit je bash-Befehl
 - `/context [tokens]`, `/compact`: Kontextfenster zeigen oder je Modell festlegen, Verlauf zusammenfassen
 - `/resume [nr]`: gespeicherte Sitzung dieses Verzeichnisses fortsetzen
+- `/remote [an|aus|setup]`: Fernsteuerung übers Handy (siehe oben)
 - `/yolo`, `/memory`, `/save` (Einstellungen als Default), `/clear`, `/exit`
 
 Jeder Tool-Aufruf erscheint als eine Zeile (`● bash  befehl`), darunter die ersten Zeilen der
