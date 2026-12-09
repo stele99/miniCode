@@ -89,6 +89,10 @@ DEFAULTS = {
     "remote": False,              # beim Start verbinden (sonst --remote oder /remote an)
     "remote_url": "",             # z.B. https://code.example.de
     "remote_token": "",           # Geraete-Token, kommt aus /remote setup (Verknuepfen per Code)
+    # Selbst-Update (nur bei Installation per install.sh / uv tool install aus Git): neue Version
+    # im Hintergrund erkennen, sobald miniCode wartet installieren und mit derselben Sitzung neu starten
+    "auto_update": True,
+    "update_check_hours": 6,
 }
 
 # Felder, die /connect je Provider abfragt: (Schluessel, Beschriftung, geheim?)
@@ -2107,13 +2111,18 @@ class Remote:
         if not url.startswith(("https://", "http://")) or not token:
             raise HarnessError("Fernsteuerung nicht eingerichtet: /remote setup")
         self.url, self.token = url, token
-        self.id = uuid.uuid4().hex
+        # nach einem Selbst-Update dieselbe Instanz weiterfuehren (Handy bleibt drauf)
+        reuse = os.environ.pop("MINICODE_REMOTE_ID", "")
+        self.id = reuse if re.fullmatch(r"[0-9a-f]{32}", reuse) else uuid.uuid4().hex
+        self.cmd_after = 0                       # letzter schon zugestellter Befehl (vom Relay)
         self.events: queue.Queue = queue.Queue()
         self.inbox: queue.Queue = queue.Queue()  # Prompts vom Handy
         self.answers: dict = {}                  # Frage-id -> Antwort vom Handy
         self.open_question = None
         self.busy = False
         self.from_phone = False                  # kam die letzte Eingabe vom Handy?
+        self.emitted = 0                         # gemeldete Ereignisse
+        self.delivered = 0                       # davon beim Relay angekommen
         self.tasks: dict = {}                    # laufende Arbeitsschritte: key -> (Text, Startzeit)
         self.online = False
         self.error = ""
@@ -2225,7 +2234,8 @@ class Remote:
         info = {"id": self.id, "host": socket.gethostname(), "cwd": os.getcwd(),
                 "pid": os.getpid(), "provider": cfg["provider"], "model": cfg["model"]}
         try:
-            self.call("POST", "/api/agent/hello", info)
+            res = self.call("POST", "/api/agent/hello", info)
+            self.cmd_after = int(res.get("after") or 0)
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 raise HarnessError("Dieses Gerät ist nicht (mehr) verknüpft: /remote setup") from e
@@ -2263,6 +2273,8 @@ class Remote:
     # -- Ausgehend
     def emit(self, kind: str, **data) -> None:
         if not self.stopped.is_set():
+            with self.lock:
+                self.emitted += 1
             self.events.put({"kind": kind, "data": data})
 
     def task_start(self, key: int, text: str) -> None:
@@ -2308,6 +2320,7 @@ class Remote:
         for it in items:
             if it["kind"] == "out" and merged and merged[-1]["kind"] == "out":
                 merged[-1]["data"]["text"] += it["data"]["text"]
+                merged[-1]["n"] = merged[-1].get("n", 1) + 1
             else:
                 merged.append(it)
         return merged
@@ -2320,6 +2333,8 @@ class Remote:
                 backlog = self.batch(self.events.get())
             try:
                 self.call("POST", "/api/agent/events", {"id": self.id, "events": backlog[:500]})
+                with self.lock:
+                    self.delivered += sum(it.get("n", 1) for it in backlog[:500])
                 del backlog[:500]
                 self.online, self.error, delay = True, "", 1.0
             except Exception as e:
@@ -2335,12 +2350,14 @@ class Remote:
 
     def flush(self, timeout: float) -> None:
         end = time.monotonic() + timeout
-        while not self.events.empty() and time.monotonic() < end:
+        with self.lock:
+            target = self.emitted
+        while self.delivered < target and time.monotonic() < end:
             time.sleep(0.05)
 
     # -- Eingehend
     def poll_loop(self) -> None:
-        after, delay = 0, 1.0
+        after, delay = self.cmd_after, 1.0
         while not self.stopped.is_set():
             try:
                 res = self.call("GET", f"/api/agent/poll?id={self.id}&after={after}", timeout=40)
@@ -2603,6 +2620,172 @@ def remote_line(cfg: dict) -> str:
     return f"Fernsteuerung an · {r.url} · {state}" + (f" · {speed}" if speed else "")
 
 
+# ------------------------------------------------------------------ Selbst-Update
+
+class Updater:
+    """Erkennt neue Versionen einer Installation aus Git (install.sh / uv tool install git+...).
+
+    Geprueft wird im Hintergrund beim Start und dann alle update_check_hours Stunden. Bei GitHub
+    zaehlen nur Commits, die den Ordner der CLI aendern. Installiert wird erst, wenn miniCode an der
+    Eingabe wartet (kein Zug, keine Rueckfrage): uv tool install, dann ersetzt sich der Prozess
+    selbst (exec) und setzt dieselbe Sitzung und dieselbe Instanz der Fernsteuerung fort.
+    """
+
+    def __init__(self):
+        self.ready = False          # neue Version gefunden, wartet auf eine ruhige Gelegenheit
+        self.current = ""           # installierter Commit
+        self.latest = ""            # neuer Commit
+        self.failed = ""            # Commit, dessen Installation scheiterte (nicht erneut versuchen)
+        self.session = None         # prompt_toolkit-Sitzung zum Aufwecken
+        self.thread = None
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def source() -> dict | None:
+        """Wie miniCode installiert ist (PEP 610, direct_url.json); None = nicht aus Git."""
+        try:
+            from importlib import metadata
+            info = json.loads(metadata.distribution("minicode").read_text("direct_url.json") or "{}")
+        except Exception:
+            return None
+        vcs = info.get("vcs_info") or {}
+        if vcs.get("vcs") != "git" or not vcs.get("commit_id") or not info.get("url"):
+            return None
+        return {"url": info["url"], "commit": vcs["commit_id"], "rev": vcs.get("requested_revision") or "",
+                "subdir": info.get("subdirectory") or ""}
+
+    @staticmethod
+    def _github(url: str, path: str):
+        req = urllib.request.Request(f"https://api.github.com/repos/{path}", headers={
+            "Accept": "application/vnd.github+json", "User-Agent": "miniCode-update"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.load(r)
+
+    def newer(self, src: dict) -> str:
+        """Neuester Commit, der fuer die CLI zaehlt, oder '' wenn nichts Neues da ist."""
+        m = re.match(r"https://github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$", src["url"])
+        if m:
+            repo = f"{m.group(1)}/{m.group(2)}"
+            rev = src["rev"] or self._github(src["url"], repo)["default_branch"]
+            cmp = self._github(src["url"], f"{repo}/compare/{src['commit']}...{urllib.parse.quote(rev, safe='')}")
+            if cmp.get("status") not in ("ahead", "diverged") or not cmp.get("commits"):
+                return ""
+            prefix = src["subdir"].rstrip("/") + "/" if src["subdir"] else ""
+            if prefix and not any(f.get("filename", "").startswith(prefix) for f in cmp.get("files", [])):
+                return ""  # nur Server o.ae. geaendert
+            return cmp["commits"][-1]["sha"]
+        # anderes Git (eigener Server, lokal): neuester Commit des Zweigs
+        out = subprocess.run(["git", "ls-remote", src["url"], src["rev"] or "HEAD"], capture_output=True,
+                             text=True, timeout=30)
+        sha = out.stdout.split()[0] if out.returncode == 0 and out.stdout.split() else ""
+        return sha if sha and sha != src["commit"] else ""
+
+    def check(self, cfg: dict, force: bool = False) -> str:
+        """Prueft einmal; gibt eine Meldung fuer /update zurueck."""
+        src = self.source()
+        if src is None:
+            return "Kein Selbst-Update: miniCode ist nicht aus Git installiert (install.sh benutzen)."
+        self.current = src["commit"]
+        try:
+            sha = self.newer(src)
+        except Exception as e:
+            return f"Update-Prüfung fehlgeschlagen: {describe(e) if isinstance(e, HarnessError) else e}"
+        if not sha or (sha == self.failed and not force):
+            return f"miniCode ist aktuell ({self.current[:7]})."
+        with self.lock:
+            self.latest, self.ready = sha, True
+        return f"Neue Version {sha[:7]} (installiert: {self.current[:7]})."
+
+    def start(self, cfg: dict) -> None:
+        if not cfg.get("auto_update", True) or self.thread is not None or self.source() is None:
+            return
+        self.thread = threading.Thread(target=self.run, args=(cfg,), daemon=True)
+        self.thread.start()
+
+    def run(self, cfg: dict) -> None:
+        time.sleep(5)  # Start nicht ausbremsen
+        while cfg.get("auto_update", True):
+            if not self.ready:
+                self.check(cfg)
+                if self.ready:
+                    with PRINT_LOCK:
+                        STATUS.clear()
+                        print(color(f"\n⟳ Neue miniCode-Version {self.latest[:7]}: wird installiert, "
+                                    "sobald miniCode wartet.", "cyan"), flush=True)
+            if self.ready:
+                self.wake()
+                time.sleep(30)  # wird gerade getippt: spaeter nochmal versuchen
+            else:
+                time.sleep(max(float(cfg.get("update_check_hours") or 6), 0.25) * 3600)
+
+    def wake(self) -> None:
+        """Beendet eine leere, wartende Eingabezeile, damit das Update drankommt."""
+        app = getattr(self.session, "app", None)
+        if app is None or not app.is_running or app.loop is None:
+            return
+
+        def stop():
+            if app.is_running and not app.future.done() and not app.current_buffer.text:
+                app.exit(result=REMOTE_WAKE)
+        app.loop.call_soon_threadsafe(stop)
+
+
+UPDATE = Updater()
+
+
+def apply_update(cfg: dict, agent: "Agent") -> None:
+    """Neue Version installieren und miniCode an Ort und Stelle neu starten (gleiche Sitzung)."""
+    src = Updater.source()
+    uv = shutil.which("uv") or next((str(c) for c in (Path.home() / ".local/bin/uv", Path.home() / ".cargo/bin/uv")
+                                     if c.exists()), "")
+    UPDATE.ready = False
+    if src is None or not uv:
+        UPDATE.failed = UPDATE.latest  # nicht alle 30 s erneut versuchen
+        print(color("✗ Update nicht möglich: uv nicht gefunden (install.sh installiert es).", "red"))
+        return
+    spec = f"git+{src['url']}" + (f"@{src['rev']}" if src["rev"] else "") + \
+        (f"#subdirectory={src['subdir']}" if src["subdir"] else "")
+    print(color(f"⟳ Installiere miniCode {UPDATE.latest[:7]} …", "cyan"), flush=True)
+    if REMOTE is not None:
+        REMOTE.busy = True
+        REMOTE.state(cfg, agent)
+    try:
+        r = subprocess.run([uv, "tool", "install", "--force", spec], capture_output=True, text=True,
+                           timeout=600)
+        ok = r.returncode == 0
+        why = (r.stderr or r.stdout).strip().splitlines()[-1:] if not ok else []
+    except (OSError, subprocess.TimeoutExpired) as e:
+        ok, why = False, [str(e)]
+    if REMOTE is not None:
+        REMOTE.busy = False
+        REMOTE.state(cfg, agent)
+    if not ok:
+        UPDATE.failed = UPDATE.latest
+        print(color(f"✗ Update fehlgeschlagen: {' '.join(why)[:300]}", "red"))
+        return
+    new = (Updater.source() or {}).get("commit", UPDATE.latest)
+    exe = sys.argv[0] if os.path.isabs(sys.argv[0]) and os.path.exists(sys.argv[0]) else shutil.which("minicode")
+    if not exe:
+        print(color("✓ Installiert. Bitte miniCode neu starten.", "green"))
+        return
+    if agent.backend.messages:
+        save_session(cfg, agent)
+    env = dict(os.environ, MINICODE_UPDATED=f"{UPDATE.current[:7]} → {new[:7]}",
+               MINICODE_RESUME=str(agent.session_file) if agent.backend.messages else "")
+    argv = [exe, "-p", cfg["provider"], "-m", cfg["model"], "-e", cfg["effort"],
+            "--timeout", str(cfg["bash_timeout"])]
+    if not cfg["confirm_bash"]:
+        argv.append("--yolo")
+    if REMOTE is not None and not REMOTE.stopped.is_set():
+        argv.append("--remote")
+        env["MINICODE_REMOTE_ID"] = REMOTE.id
+        REMOTE.emit("notice", text=f"miniCode startet neu ({new[:7]}) …")
+        REMOTE.flush(timeout=3)
+    print(color("⟳ Starte neu …", "cyan"), flush=True)
+    sys.stdout.flush()
+    os.execve(exe, argv, env)
+
+
 # Slash-Befehle, die vom Handy aus nicht gehen: Zugangsdaten eingeben, die Verbindung selbst
 # trennen oder miniCode beenden (vom Handy aus liesse es sich nicht wieder starten)
 TERMINAL_ONLY = {"/connect", "/remote", "/exit", "/quit"}
@@ -2621,6 +2804,7 @@ COMMANDS = [
     ("/yolo", "", "Rückfrage vor bash-Befehlen an/aus"),
     ("/guard", "[an|aus|decision|anbieter] [modell]", "Sicherheitsprüfung: wer kritische Befehle erkennt"),
     ("/remote", "[an|aus|setup]", "Fernsteuerung übers Handy (Relay auf dem eigenen Server)"),
+    ("/update", "[an|aus]", "nach neuer Version suchen und aktualisieren; an/aus: automatisch"),
     ("/memory", "", "Memory anzeigen"),
     ("/save", "", "aktuelle Einstellungen als Default speichern"),
     ("/status", "", "alle Einstellungen zeigen"),
@@ -2909,7 +3093,11 @@ def read_prompt(session=None, toolbar: str = "") -> str:
         return read_prompt_remote(session, toolbar)
     if session is not None:
         print()
-        return session.prompt([("class:prompt", "❯ ")], bottom_toolbar=" " + toolbar).strip()
+        line = session.prompt([("class:prompt", "❯ ")], bottom_toolbar=" " + toolbar)
+        if line == REMOTE_WAKE:  # geweckt (Selbst-Update)
+            sys.stdout.write("\033[F\033[K")
+            return ""
+        return line.strip()
     # \001/\002 markieren die Escape-Sequenzen als nicht druckbar, sonst verrechnet sich readline
     prompt = "\n\001\033[1;36m\002❯ \001\033[0m\002" if sys.stdout.isatty() else "\n> "
     return read_lines(prompt)
@@ -2935,6 +3123,8 @@ def read_prompt_remote(session, toolbar: str) -> str:
         text = remote_prompt()
         if text is not None:
             return text
+        if UPDATE.ready:  # Selbst-Update wartet
+            return ""
         if not stdin_open:  # ohne Terminal (z.B. als Dienst): nur das Handy gibt Prompts
             time.sleep(0.2)
             continue
@@ -2984,6 +3174,10 @@ def main():
     sessions = load_sessions()
     saved = sessions[0] if sessions else None
     resumed = None
+    restarted = os.environ.pop("MINICODE_RESUME", None)  # Neustart nach Selbst-Update
+    if restarted is not None:
+        same = [d for d in sessions if str(d["_file"]) == restarted]
+        saved, a.resume = (same[0], True) if same else (None, False)
     if a.resume and not saved:
         print(color("Keine gespeicherte Sitzung in diesem Verzeichnis, neues Gespräch.", "yellow"))
     try:
@@ -3019,9 +3213,14 @@ def main():
     if before != (cfg.get("guard", True), cfg.get("guard_provider")):
         agent.system = agent.build_system()  # der Prompt nennt die Pruefung
     session = make_session(cfg)
+    UPDATE.session = session
     if session is not None:
         cached_models(cfg, cfg["provider"])  # im Hintergrund fuer das /model-Menue laden
     banner(cfg, menu=session is not None)
+    updated = os.environ.pop("MINICODE_UPDATED", "")
+    if updated:
+        print(color(f"✓ miniCode aktualisiert: {updated}", "green"))
+    UPDATE.start(cfg)
     # systemctl stop / kill: wie Ctrl+D beenden, damit das Relay die Instanz abmeldet
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     if a.remote or cfg.get("remote"):
@@ -3042,6 +3241,8 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
         more = f" (+{len(sessions) - 1} ältere)" if len(sessions) > 1 else ""
         print(color(f"↻ Letzte Sitzung: {session_line(saved)}{more} · /resume setzt fort", "dim"))
     while True:
+        if UPDATE.ready:
+            apply_update(cfg, agent)
         if REMOTE is not None:
             if REMOTE.busy:  # nach einem Slash-Befehl: Modell, Einstellungen usw. aufs Handy
                 REMOTE.busy = False
@@ -3153,6 +3354,21 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                     agent.system = agent.build_system()  # der Prompt nennt die Pruefung
                 state = guard_name(cfg) if cfg.get("guard", True) else "aus"
                 print(color(f"Sicherheitsprüfung: {state}", "dim"))
+                continue
+            elif cmd == "/update":
+                if arg in ("an", "aus"):
+                    cfg["auto_update"] = arg == "an"
+                    save_setting("auto_update", cfg["auto_update"])
+                    print(color(f"Automatische Updates: {arg}", "dim"))
+                    if arg == "an":
+                        UPDATE.start(cfg)
+                    continue
+                if arg:
+                    print(color("/update [an | aus]", "red"))
+                    continue
+                print(color(UPDATE.check(cfg, force=True), "dim"))
+                if UPDATE.ready:
+                    apply_update(cfg, agent)
                 continue
             elif cmd == "/remote":
                 try:

@@ -78,14 +78,17 @@ final class Agents
         $now = time();
         Relay::exec('INSERT INTO agents (id, device_id, user_id, host, cwd, pid, provider, model, started_at, last_seen, online)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-                     ON CONFLICT(id) DO UPDATE SET last_seen = excluded.last_seen, online = 1',
+                     ON CONFLICT(id) DO UPDATE SET last_seen = excluded.last_seen, online = 1, pid = excluded.pid,
+                         provider = excluded.provider, model = excluded.model',
             [$id, $device['id'], $device['user_id'], Relay::text($b['host'] ?? '', 200), Relay::text($b['cwd'] ?? '', 500),
                 is_int($b['pid'] ?? null) ? $b['pid'] : null, Relay::text($b['provider'] ?? '', 100),
                 Relay::text($b['model'] ?? '', 200), $now, $now]);
         if (random_int(1, 10) === 1) {
             Relay::cleanup();
         }
-        Relay::json(['ok' => true]);
+        // Gleiche Instanz nach einem Neustart (Selbst-Update): schon zugestellte Befehle nicht erneut
+        $after = Relay::one('SELECT MAX(id) AS id FROM commands WHERE agent_id = ? AND delivered_at IS NOT NULL', [$id]);
+        Relay::json(['ok' => true, 'after' => (int) ($after['id'] ?? 0)]);
     }
 
     public static function events(): void

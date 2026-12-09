@@ -25,6 +25,21 @@ damit miniCode als Befehl `minicode` nach `~/.local/bin` (trägt den Ordner bei 
 ein). Nochmal ausführen aktualisiert auf den neuesten Stand; eine andere Version mit
 `… | MINICODE_REF=<branch|tag> bash`. Voraussetzungen: Linux oder macOS, `git`, `curl`.
 
+### Automatische Updates
+
+Ist miniCode mit `install.sh` (bzw. `uv tool install git+…`) installiert, sucht es beim Start und
+dann alle 6 Stunden (`update_check_hours`) nach einer neuen Version; bei GitHub zählen nur Commits,
+die `cli/` ändern. Gefunden wird sie im Hintergrund, installiert erst, wenn miniCode an der Eingabe
+wartet (kein laufender Zug, keine offene Rückfrage). Danach startet miniCode sich selbst neu:
+
+- dieselbe Sitzung geht weiter (Verlauf, Modell, Denkaufwand, Zeitlimit, „immer ausführen“),
+- die Fernsteuerung verbindet sich sofort wieder, **als dieselbe Instanz**: das Handy bleibt
+  verbunden, schon zugestellte Befehle laufen nicht doppelt.
+
+`/update` sucht sofort (geht auch vom Handy), `/update aus` / `/update an` schaltet das
+automatische Update ab bzw. an (`"auto_update"` in `settings.json`). Mit `--editable` installiert
+gibt es kein Selbst-Update.
+
 Von Hand:
 
 ```bash
