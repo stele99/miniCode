@@ -67,7 +67,7 @@ final class Relay
     public static function db(): PDO
     {
         if (self::$db === null) {
-            $path = self::dataDir() . '/minicode-relay.sqlite';
+            $path = self::dataDir() . '/database.sqlite';
             $pdo = new PDO('sqlite:' . $path, null, null, [
                 PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
                 PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,

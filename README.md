@@ -7,10 +7,19 @@ Minimales Coding-Harness für die Kommandozeile. Das Modell hat genau vier Tools
 - **subagent**: Subagent mit frischem Kontext, genau eine Ebene (Subagenten haben nur bash und memory). Mehrere Subagenten in einem Zug laufen parallel.
 - **ask_user**: Rückfrage an den Nutzer, optional mit Auswahl per Nummer. Eine eigene Antwort ist immer möglich: als letzte Nummer „Eigene Antwort eingeben" oder direkt als Text (nur der Hauptagent)
 
+## Aufbau des Repos
+
+| Ordner | Inhalt |
+|---|---|
+| `cli/` | die Kommandozeile (`minicode.py`, `pyproject.toml`) |
+| `public/`, `relay/`, `migrations/`, `bin/`, `docker/` | Relay für die Fernsteuerung (PHP + SQLite), wird wie die anderen Apps auf den VPS deployt |
+
 ## Installation
 
 ```bash
-uv tool install --editable .      # danach global als `minicode` verfügbar
+uv tool install --editable ./cli      # aus dem geklonten Repo, danach global als `minicode` verfügbar
+# oder direkt von GitHub:
+uv tool install "git+https://github.com/stele99/miniCode#subdirectory=cli"
 ```
 
 ## Sandbox
@@ -214,7 +223,7 @@ sitzt ein kleines Relay (PHP + SQLite) auf dem eigenen Webserver; miniCode baut 
 HTTPS-Verbindungen dorthin auf.
 
 ```
-Handy (Browser) ──HTTPS──> Relay (VPS, /data/minicode-relay.sqlite) <──HTTPS, nur ausgehend── miniCode (LXC)
+Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTTPS, nur ausgehend── miniCode (LXC)
 ```
 
 - Was im Terminal erscheint, erscheint auch auf dem Handy (Text des Modells, Tool-Aufrufe, Ergebnisse).
@@ -239,10 +248,13 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/minicode-relay.sqlite) <─
 
 ### Relay einrichten (VPS, wie officeManager)
 
-Das Repo ist zugleich die App für die Plattform auf dem VPS: Document-Root `public/`, Code in
-`relay/`, Migrationen in `migrations/`, Health-Check `GET /health`, Deploy über
-`.github/workflows/deploy.yml` bei jedem Push auf `main` (der Workflow ist derselbe wie bei
-officeManager; Python-Dateien stören den Container nicht).
+Das Repo ist zugleich die App für die Plattform auf dem VPS, aufgebaut wie officeManager:
+Document-Root `public/`, Code in `relay/`, Migrationen in `migrations/` (`NNN_name.sql`, Tabelle
+`schema_migrations`, `php bin/migrate.php`), Daten nur in `APP_DATA_DIR` (`/data/database.sqlite`),
+Health-Check `GET /health` (200, wenn die Datenbank antwortet), Deploy über
+`.github/workflows/deploy.yml` bei jedem Push auf `main` (derselbe Workflow wie bei officeManager).
+Die Kommandozeile liegt getrennt in `cli/` und landet zwar im Container, wird dort aber nie
+ausgeführt oder ausgeliefert.
 
 1. Auf dem VPS: `sudo app new` (z.B. App `minicode`, Domain `code.<domain>`), die ausgegebenen
    Secrets `DEPLOY_HOST`, `DEPLOY_KNOWN_HOSTS`, `DEPLOY_SSH_KEY` im GitHub-Repo eintragen und den
@@ -261,9 +273,25 @@ officeManager; Python-Dateien stören den Container nicht).
    fehlen sie, legt das Relay sie beim ersten Aufruf selbst an.
 
 Ohne die Deploy-Secrets schlägt der Deploy-Schritt des Workflows bei jedem Push fehl; die Prüfungen
-laufen trotzdem.
+laufen trotzdem. Deshalb Schritt 1 erledigen, **bevor** das erste Mal auf `main` gepusht wird.
 
-Lokal testen (Google braucht dafür einen OAuth-Client mit `http://localhost:8080/auth/callback`):
+Jeder offene Long-Poll (miniCode und Handy, je bis 20 s) belegt einen PHP-Thread. FrankenPHP startet
+standardmäßig 2 Threads je CPU, auf dem VPS also 4. Für mehr als ein, zwei gleichzeitige Nutzer in
+der `.env` mehr Threads geben (siehe `FRANKENPHP_CONFIG` in `docker/env.example`) und danach prüfen,
+ob der Container sauber startet (`sudo app errors minicode`).
+
+Lokal testen wie auf dem Server:
+
+```bash
+composer install --no-dev
+docker run --rm -p 8080:8080 -e SERVER_NAME=:8080 -e APP_DATA_DIR=/data -e APP_URL=http://localhost:8080 \
+  -e PHP_INI_SCAN_DIR=:/app/docker/php -e ADMIN_EMAILS=ich@gmail.com \
+  -e GOOGLE_CLIENT_ID=… -e GOOGLE_CLIENT_SECRET=… \
+  -v "$PWD":/app:ro -v "$PWD/.localdata":/data dunglas/frankenphp:1-php8.4
+# Migrationen im laufenden Container: docker exec <container> php /app/bin/migrate.php
+```
+
+Ohne Docker (Google braucht in beiden Fällen einen OAuth-Client mit `http://localhost:8080/auth/callback`):
 
 ```bash
 composer install
