@@ -17,7 +17,16 @@ final class Agents
     public const KEEP_DAYS = 7;            // getrennte Instanzen werden danach gelöscht
     private const AGENT_KINDS = ['out', 'prompt', 'question', 'answered', 'state', 'notice', 'activity'];
     private const COMMAND_KINDS = ['prompt', 'answer', 'interrupt'];
-    private const POLL_SECONDS = 20;       // so lange hält ein Long-Poll höchstens offen
+    // Wie lange eine Abfrage auf Neues wartet. Jede wartende Abfrage belegt einen PHP-Thread; hat der
+    // Container nur wenige (FrankenPHP: 2 je CPU), stehen alle anderen Anfragen sonst Sekunden an.
+    // Standard 0: sofort antworten, die Clients fragen nach RETRY_MS wieder. Mit genug Threads
+    // (FRANKENPHP_CONFIG=num_threads …) kann RELAY_WAIT_SECONDS z.B. 20 sein (Long-Polling).
+    private const RETRY_MS = 400;
+
+    private static function waitSeconds(): float
+    {
+        return max(0.0, min(25.0, (float) (Relay::env('RELAY_WAIT_SECONDS', '0') ?: 0)));
+    }
     private const ONLINE_SECONDS = 60;     // ohne Lebenszeichen gilt eine Instanz als getrennt
     private const KEEP_EVENTS = 20000;     // Ereignisse je Instanz, ältere fallen weg
     private const PAIR_SECONDS = 600;      // so lange gilt ein Verknüpfungscode
@@ -63,7 +72,8 @@ final class Agents
     /** Lebenszeichen; eine abgemeldete Instanz (bye) bleibt abgemeldet, auch wenn ein Poll noch läuft. */
     private static function touch(string $id): void
     {
-        Relay::exec('UPDATE agents SET last_seen = ? WHERE id = ? AND online = 1', [time(), $id]);
+        // bei schnellem Nachfragen nicht jedes Mal schreiben
+        Relay::exec('UPDATE agents SET last_seen = ? WHERE id = ? AND online = 1 AND last_seen < ?', [time(), $id, time() - 5]);
     }
 
     public static function hello(): void
@@ -145,7 +155,7 @@ final class Agents
         self::touch($id);
         $db = Relay::db();
         $stmt = $db->prepare('SELECT id, kind, data FROM commands WHERE agent_id = ? AND id > ? ORDER BY id LIMIT 50');
-        $end = microtime(true) + self::POLL_SECONDS;
+        $end = microtime(true) + self::waitSeconds();
         $touched = time();
         do {
             $stmt->execute([$id, $after]);
@@ -159,6 +169,9 @@ final class Agents
                 ], $rows)]);
                 return;
             }
+            if (microtime(true) >= $end) {
+                break;
+            }
             if (time() - $touched >= 10) {
                 self::touch($id);
                 $touched = time();
@@ -166,7 +179,7 @@ final class Agents
             usleep(150_000);
         } while (microtime(true) < $end && !connection_aborted());
         self::touch($id);
-        Relay::json(['commands' => []]);
+        Relay::json(['commands' => [], 'retry' => self::waitSeconds() > 0 ? 0 : self::RETRY_MS]);
     }
 
     public static function bye(): void
@@ -309,15 +322,16 @@ final class Agents
             return Relay::all('SELECT id, created_at, kind, data FROM events
                                WHERE agent_id = ? AND id > ? ORDER BY id LIMIT 1000', [$id, $after]);
         };
-        $end = microtime(true) + self::POLL_SECONDS;
+        $end = microtime(true) + ($wait ? self::waitSeconds() : 0);
         do {
             $rows = $load();
-            if ($rows || !$wait) {
+            if ($rows || !$wait || microtime(true) >= $end) {
                 break;
             }
             usleep(150_000);
         } while (microtime(true) < $end && !connection_aborted());
         Relay::json([
+            'retry' => $rows || self::waitSeconds() > 0 ? 0 : self::RETRY_MS,
             'agent' => self::row(self::userAgent($user, $id)),
             'events' => array_map(static fn (array $r) => [
                 'id' => (int) $r['id'], 'at' => (int) $r['created_at'], 'kind' => $r['kind'],

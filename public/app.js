@@ -186,7 +186,8 @@ async function pollEvents() {
       updateAgent(data.agent);
       if (initial) scrollDown(true);
       delay = 1000;
-      if (initial && !data.events.length) await sleep(1500);
+      // Das Relay antwortet sofort (keine PHP-Threads blockieren) und nennt den Abstand bis zur nächsten Frage
+      if (!data.events.length) await sleep(data.retry || (initial ? 1500 : 0));
     } catch (e) {
       if (ctrl.signal.aborted) return;
       if (handleError(e)) return;
@@ -726,8 +727,16 @@ async function start() {
 }
 
 document.addEventListener('visibilitychange', () => {
-  // Nach dem Aufwachen des Handys sofort neu verbinden statt auf den Timeout zu warten
-  if (!document.hidden && !$('app').hidden && state.agent) {
+  // Im Hintergrund nicht nachfragen; beim Zurückkommen sofort alles Verpasste holen
+  if (document.hidden) {
+    stopPolling();
+    clearInterval(agentTimer);
+    agentTimer = null;
+    return;
+  }
+  if (!$('app').hidden && state.agent) {
+    clearInterval(agentTimer);
+    agentTimer = setInterval(loadAgents, 10000);
     stopPolling();
     pollEvents();
     loadAgents();

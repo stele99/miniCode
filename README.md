@@ -264,11 +264,15 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
 - Über der Eingabe zeigt eine Zeile wie im Terminal, was gerade läuft (z.B. `⠼ bash sleep 30 3s`).
 - Am PC sendet **Enter**, **Shift+Enter** oder **Strg+Enter** macht eine neue Zeile. Am Handy ist
   Enter der Zeilenumbruch, gesendet wird mit dem Knopf.
-- Ausgaben und Eingaben kommen nach Bruchteilen einer Sekunde an: miniCode bündelt 0,1 s, das Relay
-  prüft alle 0,15 s auf Neues, dazu kommt die Laufzeit im Netz. miniCode hält dafür dauerhafte
-  Verbindungen zum Relay offen (DNS und TLS nur einmal) und probiert beim Verbinden IPv6 und IPv4 mit
-  kurzem Zeitlimit durch. `/remote` zeigt, wie lange eine Anfrage ans Relay im Mittel dauert; mehr als
-  ein paar hundert Millisekunden deuten auf ein Netzproblem zwischen miniCode und dem Server hin.
+- Ausgaben und Eingaben kommen nach Bruchteilen einer Sekunde an. Das Relay antwortet auf jede
+  Abfrage sofort, Browser und miniCode fragen alle 0,4 s nach. So belegt keine Anfrage länger als
+  ein paar Millisekunden einen PHP-Thread; mit Long-Polling (eine Anfrage wartet bis zu 20 s auf
+  Neues) standen bei wenigen Threads alle anderen Anfragen sekundenlang an. Wer dem Container
+  genug Threads gibt (`FRANKENPHP_CONFIG=num_threads 32`), kann mit `RELAY_WAIT_SECONDS=20` wieder
+  Long-Polling einschalten. Tabs im Hintergrund fragen nicht nach.
+- miniCode hält dauerhafte Verbindungen zum Relay offen (DNS und TLS nur einmal) und probiert beim
+  Verbinden IPv6 und IPv4 mit kurzem Zeitlimit durch. `/remote` zeigt, wie lange eine Anfrage ans
+  Relay im Mittel dauert.
 - Prompts, die während eines Zugs kommen, laufen danach der Reihe nach.
 - **Mehrere Nutzer:** Anmeldung mit Google. Jeder sieht und steuert nur die miniCode-Instanzen der
   Geräte, die er selbst verknüpft hat.
@@ -311,10 +315,10 @@ ausgeführt oder ausgeliefert.
 Ohne die Deploy-Secrets schlägt der Deploy-Schritt des Workflows bei jedem Push fehl; die Prüfungen
 laufen trotzdem. Deshalb Schritt 1 erledigen, **bevor** das erste Mal auf `main` gepusht wird.
 
-Jeder offene Long-Poll (miniCode und Handy, je bis 20 s) belegt einen PHP-Thread. FrankenPHP startet
-standardmäßig 2 Threads je CPU, auf dem VPS also 4. Für mehr als ein, zwei gleichzeitige Nutzer in
-der `.env` mehr Threads geben (siehe `FRANKENPHP_CONFIG` in `docker/env.example`) und danach prüfen,
-ob der Container sauber startet (`sudo app errors minicode`).
+Das Relay antwortet auf Abfragen sofort (Kurz-Polling, alle 0,4 s); keine Anfrage hält einen
+PHP-Thread fest. Long-Polling lässt sich mit `RELAY_WAIT_SECONDS` einschalten, braucht dann aber
+deutlich mehr Threads (`FRANKENPHP_CONFIG`, siehe `docker/env.example`), sonst stauen sich Anfragen.
+Danach prüfen, ob der Container sauber startet (`sudo app errors minicode`).
 
 Lokal testen wie auf dem Server:
 
@@ -392,7 +396,6 @@ Das Mikrofon braucht HTTPS (auf `localhost` geht es auch so).
   Terminal für die Sitzung ab.
 - Der Token liegt im Klartext in `~/.minicode/settings.json` (Modus 600, in der Sandbox ausgeblendet).
 - Cloudflare sieht den Verkehr im Klartext (wie bei allen Apps hinter dem Tunnel).
-- Jeder offene Long-Poll (miniCode und Handy) belegt bis zu 20 s einen PHP-Thread des Containers.
 
 ## Nutzung
 

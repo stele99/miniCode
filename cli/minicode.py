@@ -2385,6 +2385,9 @@ class Remote:
             for cmd in res.get("commands", []):
                 after = max(after, int(cmd["id"]))
                 self.handle(cmd.get("kind"), cmd.get("data") or {})
+            if not res.get("commands") and res.get("retry"):
+                # Relay antwortet sofort statt zu warten (schont seine PHP-Threads): kurz Pause
+                self.stopped.wait(min(float(res["retry"]), 5000) / 1000)
 
     def handle(self, kind: str, data: dict) -> None:
         if kind == "prompt":
