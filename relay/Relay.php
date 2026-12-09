@@ -46,9 +46,14 @@ final class Relay
         return filter_var(self::env('APP_DEBUG', '0'), FILTER_VALIDATE_BOOL);
     }
 
+    /** Datenverzeichnis: APP_DATA_DIR, sonst /data (Container der Plattform), lokal storage/. */
     public static function dataDir(): string
     {
-        return rtrim(self::env('APP_DATA_DIR') ?: self::$root . '/storage', '/');
+        $dir = self::env('APP_DATA_DIR');
+        if ($dir === '') {
+            $dir = is_dir('/data') && is_writable('/data') ? '/data' : self::$root . '/storage';
+        }
+        return rtrim($dir, '/');
     }
 
     /** Öffentliche Adresse ohne Slash am Ende (APP_URL, sonst aus der Anfrage). */
@@ -240,7 +245,8 @@ final class Relay
             self::db()->query('SELECT 1')->fetchColumn();
             echo "ok\n";
         } catch (Throwable $e) {
-            error_log('miniCode-Relay health: ' . $e);
+            error_log('miniCode-Relay health: Datenbank ' . self::dataDir() . '/database.sqlite nicht nutzbar'
+                . ' (APP_DATA_DIR gesetzt und beschreibbar? sonst: app fix-perms): ' . $e);
             http_response_code(503);
             echo "database unavailable\n";
         }

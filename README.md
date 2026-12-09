@@ -11,15 +11,25 @@ Minimales Coding-Harness für die Kommandozeile. Das Modell hat genau vier Tools
 
 | Ordner | Inhalt |
 |---|---|
-| `cli/` | die Kommandozeile (`minicode.py`, `pyproject.toml`) |
+| `cli/` | die Kommandozeile (`minicode.py`, `pyproject.toml`); `install.sh` installiert sie |
 | `public/`, `relay/`, `migrations/`, `bin/`, `docker/` | Relay für die Fernsteuerung (PHP + SQLite), wird wie die anderen Apps auf den VPS deployt |
 
 ## Installation
 
 ```bash
-uv tool install --editable ./cli      # aus dem geklonten Repo, danach global als `minicode` verfügbar
-# oder direkt von GitHub:
+curl -fsSL https://raw.githubusercontent.com/stele99/miniCode/main/install.sh | bash
+```
+
+Das Skript ([`install.sh`](install.sh)) installiert bei Bedarf [uv](https://docs.astral.sh/uv/) und
+damit miniCode als Befehl `minicode` nach `~/.local/bin` (trägt den Ordner bei Bedarf in den PATH
+ein). Nochmal ausführen aktualisiert auf den neuesten Stand; eine andere Version mit
+`… | MINICODE_REF=<branch|tag> bash`. Voraussetzungen: Linux oder macOS, `git`, `curl`.
+
+Von Hand:
+
+```bash
 uv tool install "git+https://github.com/stele99/miniCode#subdirectory=cli"
+uv tool install --editable ./cli      # aus dem geklonten Repo (Änderungen wirken sofort)
 ```
 
 ## Sandbox
