@@ -2314,6 +2314,10 @@ class Remote:
         data = {"busy": self.busy, "question": self.open_question, **extra}
         if cfg is not None:
             data["status"] = status(cfg, agent)
+            try:
+                data["commands"] = command_catalog(cfg)
+            except Exception:
+                pass
         self.emit("state", **data)
 
     def batch(self, first: dict) -> list:
@@ -3011,6 +3015,24 @@ def arg_options(cfg: dict, cmd: str, index: int, words: list[str] = ()) -> list[
     if cmd == "/remote" and index == 0:
         return ["an", "aus", "setup"]
     return []
+
+
+def command_catalog(cfg: dict) -> list[dict]:
+    """Slash-Befehle fuers Handy-Menue: wie die Vervollstaendigung im Terminal, ohne TERMINAL_ONLY."""
+    out = []
+    for name, args, desc in COMMANDS:
+        if name in TERMINAL_ONLY:
+            continue
+        item = {"name": name, "args": args, "desc": desc}
+        opts = arg_options(cfg, name, 0)
+        if name == "/update":
+            opts = ["an", "aus"]
+        if opts:
+            item["options"] = [opts]
+            if name == "/sub":
+                item["options"].append(EFFORTS)
+        out.append(item)
+    return out
 
 
 def make_session(cfg: dict):

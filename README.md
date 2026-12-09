@@ -261,6 +261,10 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
   Auswahllisten wie bei `/model` oder `/resume` erscheinen dort als Knöpfe. Nur am Terminal gehen
   `/connect` (Zugangsdaten), `/remote` und `/exit`. Am Terminal getippte Slash-Befehle erscheinen
   auch auf dem Handy.
+- Tippt man in der Oberfläche `/`, öffnet sich wie im Terminal ein Menü mit den Slash-Befehlen und
+  danach mit den möglichen Werten (Modelle, Denkaufwand, Anbieter, an/aus …). Antippen übernimmt;
+  am PC wählen die Pfeiltasten, Tab oder Enter übernimmt, Esc schließt. miniCode schickt die Liste
+  mit seinem Zustand mit, sie passt also immer zur laufenden Version und zum aktuellen Anbieter.
 - Über der Eingabe zeigt eine Zeile wie im Terminal, was gerade läuft (z.B. `⠼ bash sleep 30 3s`).
 - Die Oberfläche ist wie eine Chat-App aufgebaut: eigene Anweisungen als Blasen rechts, Ausgabe von
   miniCode darunter, Rückfragen als Karte über dem Eingabefeld. Im Menü (☰ oben links) unter

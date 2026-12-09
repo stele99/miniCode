@@ -339,6 +339,7 @@ final class Relay
   <div class="dock">
     <div id="activity" class="activity" hidden></div>
     <section id="question" class="question" hidden></section>
+    <div id="slash" class="slash" role="listbox" aria-label="Slash-Befehle" hidden></div>
     <form id="send" class="composer">
       <textarea id="text" rows="1" placeholder="Anweisung an miniCode …" enterkeyhint="enter"></textarea>
       <div class="composer-row">

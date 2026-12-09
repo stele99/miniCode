@@ -490,12 +490,16 @@ function resize() {
 function updateSend() {
   $('submit').disabled = !text.value.trim() || !state.agent;
 }
-text.addEventListener('input', () => { resize(); updateSend(); });
+text.addEventListener('input', () => { resize(); updateSend(); slash.dismissed = false; renderSlash(); });
+text.addEventListener('focus', () => renderSlash());
+text.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== text) hideSlash(); }, 150));
+text.addEventListener('click', () => renderSlash());
 // Am PC (Maus, echte Tastatur): Enter sendet, Shift+Enter oder Strg+Enter macht eine neue Zeile.
 // Am Handy bleibt Enter der Zeilenumbruch, gesendet wird mit dem Knopf (oder Strg+Enter an einer Tastatur).
 const desktop = matchMedia('(hover: hover) and (pointer: fine)').matches;
 if (desktop) $('hint').textContent = 'Enter senden · Shift+Enter neue Zeile';
 text.addEventListener('keydown', (ev) => {
+  if (slashKey(ev)) return;
   if (ev.key !== 'Enter' || ev.isComposing || ev.keyCode === 229) return;
   const mod = ev.ctrlKey || ev.metaKey;
   if (!desktop) {
@@ -525,6 +529,7 @@ $('send').addEventListener('submit', async (ev) => {
     await api('POST', '/command', { agent: state.agent, kind: 'prompt', text: value });
     text.value = '';
     resize();
+    hideSlash();
   } catch (e) {
     if (!handleError(e)) alert(e.message);
   } finally {
@@ -540,6 +545,137 @@ $('stop').addEventListener('click', async () => {
     if (!handleError(e)) alert(e.message);
   }
 });
+
+// ------------------------------------------------------------------ Slash-Menü
+
+// Ersatzliste, solange miniCode die eigene noch nicht schickt (ältere Version)
+const SLASH_FALLBACK = [
+  ['/model', '[name]', 'Modell wechseln, Verlauf bleibt; ohne Name: Liste des Anbieters'],
+  ['/effort', '<level>', 'Denkaufwand: low, medium, high, xhigh, max', [['low', 'medium', 'high', 'xhigh', 'max']]],
+  ['/provider', '<name>', 'Anbieter wechseln (neues Gespräch)'],
+  ['/sub', '<modell|-> [level]', 'Modell und Denkaufwand der Subagenten'],
+  ['/context', '[tokens]', 'Kontextfenster zeigen oder festlegen (200k, 1m)'],
+  ['/compact', '', 'Verlauf jetzt zusammenfassen'],
+  ['/clear', '', 'neues Gespräch beginnen'],
+  ['/resume', '[nr]', 'gespeicherte Sitzung dieses Verzeichnisses fortsetzen'],
+  ['/timeout', '<sek>', 'Zeitlimit je bash-Befehl'],
+  ['/yolo', '', 'Rückfrage vor bash-Befehlen an/aus'],
+  ['/guard', '[an|aus|decision|anbieter] [modell]', 'Sicherheitsprüfung'],
+  ['/update', '[an|aus]', 'nach neuer Version suchen und aktualisieren', [['an', 'aus']]],
+  ['/memory', '', 'Memory anzeigen'],
+  ['/save', '', 'aktuelle Einstellungen als Default speichern'],
+  ['/status', '', 'alle Einstellungen zeigen'],
+  ['/help', '', 'Übersicht der Befehle'],
+].map(([name, args, desc, options]) => ({ name, args, desc, options }));
+
+const slash = { items: [], index: 0, dismissed: false };
+
+function slashCatalog() {
+  const c = state.info && state.info.commands;
+  return Array.isArray(c) && c.length ? c : SLASH_FALLBACK;
+}
+
+/** Vorschläge für den Text im Eingabefeld (nur einzeilig, nur am Ende getippt). */
+function slashSuggestions() {
+  const value = text.value;
+  if (!value.startsWith('/') || value.includes('\n') || text.selectionStart !== value.length) return [];
+  const space = value.indexOf(' ');
+  const catalog = slashCatalog();
+  if (space < 0) {
+    const head = value.toLowerCase();
+    return catalog.filter((c) => c.name.startsWith(head)).map((c) => ({
+      label: c.name, args: c.args, meta: c.desc,
+      insert: c.name + (c.args ? ' ' : ''),
+      final: !c.args,
+      optional: !c.args.startsWith('<'),   // Argument optional: fertig getippt sendet Enter
+    }));
+  }
+  const cmd = catalog.find((c) => c.name === value.slice(0, space));
+  if (!cmd || !cmd.options) return [];
+  const words = value.slice(space + 1).split(' ');
+  const opts = cmd.options[words.length - 1];
+  if (!opts) return [];
+  const word = words[words.length - 1];
+  const before = value.slice(0, value.length - word.length);
+  const more = words.length < cmd.options.length;
+  return opts.filter((o) => o.startsWith(word) && o !== word).slice(0, 200).map((o) => ({
+    label: o, args: '', meta: '', insert: before + o + (more ? ' ' : ''), final: !more,
+  }));
+}
+
+function hideSlash() {
+  $('slash').hidden = true;
+  slash.items = [];
+}
+
+function renderSlash() {
+  const box = $('slash');
+  slash.items = slash.dismissed || document.activeElement !== text ? [] : slashSuggestions();
+  if (!slash.items.length) { hideSlash(); return; }
+  slash.index = Math.min(slash.index, slash.items.length - 1);
+  box.replaceChildren(...slash.items.map((it, i) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'slash-item' + (i === slash.index ? ' active' : '');
+    b.setAttribute('role', 'option');
+    const name = document.createElement('span');
+    name.className = 'slash-name';
+    name.textContent = it.label;
+    b.append(name);
+    if (it.args) {
+      const a = document.createElement('span');
+      a.className = 'slash-args';
+      a.textContent = it.args;
+      b.append(a);
+    }
+    if (it.meta) {
+      const m = document.createElement('span');
+      m.className = 'slash-meta';
+      m.textContent = it.meta;
+      b.append(m);
+    }
+    b.addEventListener('pointerdown', (ev) => ev.preventDefault());   // Fokus (Tastatur) bleibt im Feld
+    b.addEventListener('click', () => pickSlash(i));
+    return b;
+  }));
+  box.hidden = false;
+  const active = box.children[slash.index];
+  if (active) active.scrollIntoView({ block: 'nearest' });
+}
+
+function pickSlash(i) {
+  const it = slash.items[i];
+  if (!it) return;
+  text.value = it.insert;
+  text.focus();
+  text.setSelectionRange(text.value.length, text.value.length);
+  resize();
+  slash.index = 0;
+  slash.dismissed = it.final;
+  renderSlash();
+}
+
+/** Tasten im offenen Menü (am PC): Pfeile wählen, Tab/Enter übernimmt, Esc schließt. */
+function slashKey(ev) {
+  if ($('slash').hidden || !slash.items.length || ev.isComposing) return false;
+  const n = slash.items.length;
+  if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+    slash.index = (slash.index + (ev.key === 'ArrowDown' ? 1 : n - 1)) % n;
+  } else if (ev.key === 'Escape') {
+    slash.dismissed = true;
+    hideSlash();
+  } else if (ev.key === 'Tab' || (ev.key === 'Enter' && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey)) {
+    const it = slash.items[slash.index];
+    // Enter auf einem fertig getippten Befehl (Argument optional) oder Wert: nicht abfangen, senden
+    if (ev.key === 'Enter' && it && (it.optional || it.final) && text.value.trim() === it.label) return false;
+    pickSlash(slash.index);
+  } else {
+    return false;
+  }
+  ev.preventDefault();
+  if (!$('slash').hidden) renderSlash();
+  return true;
+}
 
 // ------------------------------------------------------------------ Diktieren
 

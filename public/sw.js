@@ -1,7 +1,7 @@
 // Service Worker der miniCode-Fernsteuerung: macht die Seite installierbar und startet sie auch ohne
 // Netz (dann mit Hinweis „Relay nicht erreichbar“). /api und /auth gehen nie über den Cache.
 'use strict';
-const CACHE = 'minicode-v2';
+const CACHE = 'minicode-v3';
 const SHELL = ['/', '/manifest.webmanifest', '/icon.svg', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (ev) => {

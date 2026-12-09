@@ -475,3 +475,32 @@ input[type=radio] { accent-color: var(--accent); }
 .md table { border-collapse: collapse; font-size: .9rem; min-width: 50%; }
 .md th, .md td { border: 1px solid var(--line); padding: .35rem .6rem; text-align: left; vertical-align: top; }
 .md th { background: var(--soft); font-weight: 600; }
+
+/* Slash-Menü über dem Eingabefeld */
+.slash {
+  background: var(--panel);
+  border-radius: 1.1rem;
+  box-shadow: var(--shadow);
+  padding: .3rem;
+  max-height: min(40dvh, 18rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  animation: rise .12s ease-out;
+}
+.slash-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: .5rem;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  border-radius: .75rem;
+  background: transparent;
+  padding: .45rem .7rem;
+}
+.slash-item:active:not(:disabled) { transform: none; }
+.slash-item.active, .slash-item:hover { background: var(--soft); }
+.slash-name { font-family: var(--mono); font-size: .9rem; font-weight: 600; }
+.slash-args { font-family: var(--mono); font-size: .8rem; color: var(--dim); }
+.slash-meta { flex-basis: 100%; font-size: .78rem; color: var(--dim); line-height: 1.35; }
