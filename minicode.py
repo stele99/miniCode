@@ -3,7 +3,8 @@
 
 Tools: bash, memory, subagent, ask_user (genau eine Subagenten-Ebene; Subagenten haben nur
 bash + memory).
-Backends: azure (Azure OpenAI), foundry (Claude auf Azure Foundry), anthropic (Claude API).
+Backends: azure (Azure OpenAI), foundry (Claude auf Azure Foundry), anthropic (Claude API),
+OpenAI-kompatible Anbieter (deepseek, zai, gemini, eigene).
 """
 from __future__ import annotations
 
@@ -41,7 +42,7 @@ PROJECT_MEMORY = (Path.home() / ".minicode" / "projects"
 LEGACY_PROJECT_MEMORY = Path.cwd() / ".minicode" / "MEMORY.md"  # frueherer Ort, wird uebernommen
 
 DEFAULTS = {
-    "provider": "azure",          # azure | foundry | anthropic | deepseek | zai | eigener Name
+    "provider": "azure",          # azure | foundry | anthropic | deepseek | zai | gemini | eigener
     "model": "gpt-6.2-sol",       # bei azure: Deployment-Name
     "effort": "medium",           # low | medium | high | xhigh | max
     "subagent_model": None,       # None = gleiches Modell wie Hauptagent
@@ -100,6 +101,11 @@ COMPAT = {
             "models": ["glm-5.4", "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx", "glm-5.2", "glm-5.1",
                        "glm-5", "glm-4.7", "glm-4.6"],
             "windows": {"glm-5.4": 1_000_000}},
+    # Google Gemini ueber die OpenAI-kompatible Schnittstelle (GeminiBackend: Thought Signatures,
+    # Modellliste ohne "models/", Fenster aus der nativen API)
+    "gemini": {"base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+               "model": "gemini-3.1-pro-preview", "env": "GEMINI_API_KEY", "effort": True,
+               "usage": True},
 }
 COMPAT_FIELDS = [("base_url", "Base-URL (OpenAI-kompatibel, bis vor /chat/completions)", False),
                  ("api_key", "API-Key", True)]
@@ -1271,11 +1277,12 @@ def strip_thinking(messages: list) -> bool:
     return changed
 
 
-def items_to_chat(items: list, keep_reasoning: bool = False) -> list:
+def items_to_chat(items: list, keep_reasoning: bool = False, keep_extra: bool = False) -> list:
     """Wandelt den Verlauf (Responses-Format) in Chat-Completions-Nachrichten um.
 
     keep_reasoning gibt reasoning_content der Assistenten-Nachrichten unveraendert zurueck
-    (DeepSeek, Z.ai: das Modell denkt zwischen Tool-Aufrufen weiter).
+    (DeepSeek, Z.ai: das Modell denkt zwischen Tool-Aufrufen weiter). keep_extra gibt das
+    extra_content der Tool-Aufrufe zurueck (Gemini: Thought Signatures).
     """
     msgs: list = []
     for it in items:
@@ -1286,6 +1293,8 @@ def items_to_chat(items: list, keep_reasoning: bool = False) -> list:
         if kind == "function_call":
             call = {"id": it["call_id"], "type": "function",
                     "function": {"name": it["name"], "arguments": it["arguments"]}}
+            if keep_extra and it.get("extra_content"):
+                call["extra_content"] = it["extra_content"]
             if msgs and msgs[-1]["role"] == "assistant":
                 msgs[-1].setdefault("tool_calls", []).append(call)
             else:
@@ -1313,6 +1322,7 @@ class AzureOpenAIBackend:
     """
     name = "Azure"
     keep_reasoning = False
+    keep_extra = False   # extra_content der Tool-Aufrufe zurueckgeben (Gemini)
     send_usage = True    # stream_options.include_usage mitsenden?
     used, exact = 0, True
 
@@ -1457,8 +1467,7 @@ class AzureOpenAIBackend:
         # Kein max_completion_tokens: das Limit des Deployments gilt (modellabhaengig)
         stream = self.client.chat.completions.create(
             model=self.model,
-            messages=[{"role": "system", "content": system}]
-            + items_to_chat(self.messages, self.keep_reasoning),
+            messages=[{"role": "system", "content": system}] + self.chat_messages(),
             tools=[{"type": "function", "function": t} for t in tools],
             stream=True,
             **({"stream_options": {"include_usage": True}} if self.send_usage else {}),
@@ -1478,8 +1487,15 @@ class AzureOpenAIBackend:
                     on_text(piece)
                 thought += (getattr(d, "reasoning_content", None) or "") if d else ""
                 for tc in (d.tool_calls or []) if d else []:
-                    c = calls.setdefault(tc.index, {"id": "", "name": "", "args": ""})
+                    # Ohne index (oder mit neuer id am selben index) beginnt ein neuer Aufruf
+                    at = tc.index if tc.index is not None else len(calls)
+                    if tc.id and calls.get(at, {}).get("id") not in (None, "", tc.id):
+                        at = max(calls) + 1
+                    c = calls.setdefault(at, {"id": "", "name": "", "args": ""})
                     c["id"] = tc.id or c["id"]
+                    extra = (getattr(tc, "model_extra", None) or {}).get("extra_content")
+                    if extra:  # Gemini: {"google": {"thought_signature": "..."}}
+                        c["extra"] = extra
                     if tc.function:
                         c["name"] += tc.function.name or ""
                         c["args"] += tc.function.arguments or ""
@@ -1499,12 +1515,18 @@ class AzureOpenAIBackend:
             self.messages.append({"type": "message", "role": "assistant", "content": text, **extra})
             extra = {}
         out = []
-        for c in (calls[i] for i in sorted(calls)):
+        for n, c in enumerate(calls[i] for i in sorted(calls)):
+            c["id"] = c["id"] or f"call_{time.time_ns()}_{n}"  # manche Anbieter senden keine id
+            if self.keep_extra:
+                extra["extra_content"] = c.get("extra")  # None = Anbieter hat keins geschickt
             self.messages.append({"type": "function_call", "call_id": c["id"],
                                   "name": c["name"], "arguments": c["args"], **extra})
             extra = {}
             out.append((c["id"], c["name"], self.parse_args(c["args"], finish == "length")))
         return out
+
+    def chat_messages(self) -> list:
+        return items_to_chat(self.messages, self.keep_reasoning, self.keep_extra)
 
     @staticmethod
     def parse_args(raw: str, truncated: bool) -> dict:
@@ -1566,6 +1588,51 @@ class CompatBackend(AzureOpenAIBackend):
         return self.step_chat(system, tools, on_text)
 
 
+class GeminiBackend(CompatBackend):
+    """Google Gemini ueber die OpenAI-kompatible Schnittstelle (Chat Completions).
+
+    Gemini 3 haengt an Tool-Aufrufe eine Thought Signature (extra_content.google) und lehnt den
+    naechsten Schritt mit HTTP 400 ab, wenn sie im Verlauf fehlt. Sie wird deshalb gespeichert
+    und unveraendert zurueckgegeben. Aufrufe aus einem fremden Verlauf (fortgesetzte Sitzung eines
+    anderen Anbieters) bekommen den von Google dafuer vorgesehenen Platzhalter.
+    """
+    keep_reasoning = False  # Gemini liefert kein reasoning_content; fremdes nicht mitschicken
+    keep_extra = True
+    SKIP_SIGNATURE = "skip_thought_signature_validator"
+    EFFORT = {"low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "high"}
+    NOT_CHAT = re.compile(r"embed|tts|imagen|image|veo|audio|live|aqa|robotics", re.I)
+
+    def chat_extra(self) -> dict:
+        if not self.send_effort:
+            return {}
+        return {"reasoning_effort": self.EFFORT.get(self.effort, "medium")}
+
+    def chat_messages(self) -> list:
+        msgs = super().chat_messages()
+        foreign = {it["call_id"] for it in self.messages
+                   if it.get("type") == "function_call" and "extra_content" not in it}
+        for m in msgs:
+            first = (m.get("tool_calls") or [None])[0]
+            if first and first["id"] in foreign and "extra_content" not in first:
+                first["extra_content"] = {"google": {"thought_signature": self.SKIP_SIGNATURE}}
+        return msgs
+
+    def list_models(self) -> list[str]:
+        """Chat-Modelle aus <base_url>/models; Gemini meldet die ids als models/<name>."""
+        names = (m.id.removeprefix("models/") for m in
+                 self.client.with_options(timeout=8, max_retries=0).models.list())
+        return [n for n in names if n.startswith("gemini") and not self.NOT_CHAT.search(n)]
+
+    def query_window(self) -> int | None:
+        """inputTokenLimit aus der nativen API (<...>/v1beta/models/<modell>)."""
+        root = re.sub(r"/openai/?$", "", str(self.client.base_url).rstrip("/"))
+        req = urllib.request.Request(f"{root}/models/{self.model.removeprefix('models/')}",
+                                     headers={"x-goog-api-key": self.client.api_key})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            limit = json.load(r).get("inputTokenLimit")
+        return limit if isinstance(limit, int) and limit > 0 else None
+
+
 def estimate_tokens(system: str, messages: list) -> int:
     return (len(system) + len(json.dumps(messages, default=str))) // 4
 
@@ -1623,6 +1690,8 @@ def make_backend(cfg: dict, model: str, effort: str):
     provider = cfg["provider"]
     if provider == "azure":
         return AzureOpenAIBackend(model, effort, cfg)
+    if provider == "gemini":
+        return GeminiBackend(provider, model, effort, cfg)
     if provider in COMPAT or cfg.get("credentials", {}).get(provider, {}).get("base_url"):
         return CompatBackend(provider, model, effort, cfg)
     if provider in ("anthropic", "foundry"):
@@ -2280,7 +2349,8 @@ def read_prompt(session=None, toolbar: str = "") -> str:
 
 def main():
     ap = argparse.ArgumentParser(description="miniCode - minimales Coding-Harness")
-    ap.add_argument("-p", "--provider", help="azure, foundry, anthropic, deepseek, zai oder eigener")
+    ap.add_argument("-p", "--provider",
+                    help="azure, foundry, anthropic, deepseek, zai, gemini oder eigener")
     ap.add_argument("-m", "--model")
     ap.add_argument("-e", "--effort", choices=EFFORTS)
     ap.add_argument("--yolo", action="store_true", help="bash ohne Rueckfrage ausfuehren")

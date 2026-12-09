@@ -147,13 +147,14 @@ im Klartext). Exports oder Dateipflege sind nicht nötig; Umgebungsvariablen gre
 | `anthropic` | API-Key | z.B. `claude-opus-5-5` | `ANTHROPIC_API_KEY` |
 | `deepseek` | Base-URL (vorbelegt: `https://api.deepseek.com`), API-Key | z.B. `deepseek-v4-pro`, `deepseek-flash` | `DEEPSEEK_API_KEY` |
 | `zai` (Z.ai / GLM) | Base-URL (vorbelegt: `https://api.z.ai/api/paas/v4/`), API-Key | z.B. `glm-5.4` | `ZAI_API_KEY` |
+| `gemini` (Google) | Base-URL (vorbelegt: `https://generativelanguage.googleapis.com/v1beta/openai/`), API-Key aus Google AI Studio | z.B. `gemini-3.1-pro-preview`, `gemini-3.8-flash` | `GEMINI_API_KEY` |
 | eigener Name | Base-URL, API-Key | Modellname des Anbieters | `<NAME>_API_KEY` |
 
 ### Weitere Anbieter (OpenAI-kompatibel)
 
 Jeder Anbieter mit OpenAI-kompatibler Chat-Completions-Schnittstelle lässt sich per API-Key
-einbinden. `deepseek` und `zai` sind vorbelegt: `/connect deepseek` fragt nur noch den Key (Base-URL
-und Modell mit Enter übernehmen). Für alle anderen legt `/connect <name>` einen neuen Provider an und
+einbinden. `deepseek`, `zai` und `gemini` sind vorbelegt: `/connect deepseek` fragt nur noch den Key
+(Base-URL und Modell mit Enter übernehmen). Für alle anderen legt `/connect <name>` einen neuen Provider an und
 fragt Base-URL (bis vor `/chat/completions`), API-Key und Modell, z.B. `/connect openrouter` mit
 `https://openrouter.ai/api/v1`. Danach wechselt man mit `/provider <name>` oder `-p <name>`.
 
@@ -168,15 +169,34 @@ fragt Base-URL (bis vor `/chat/completions`), API-Key und Modell, z.B. `/connect
   12/2026). Für `glm-5.4` ist das Kontextfenster laut Doku (1M) hinterlegt.
 - Das Reasoning dieser Modelle (`reasoning_content`) wird im Verlauf unverändert zurückgegeben,
   damit sie zwischen Tool-Aufrufen weiterdenken können.
-- `/effort` geht bei `deepseek` und `zai` als `reasoning_effort` mit. Bei eigenen Anbietern wird es
-  nicht gesendet; `"effort": true` im Eintrag unter `credentials` in `settings.json` schaltet es ein.
-- Den Token-Verbrauch fragt miniCode bei `deepseek` ab (`stream_options.include_usage`), bei `zai`
-  und eigenen Anbietern wird er geschätzt; `"usage": true` im `credentials`-Eintrag schaltet die
+- `/effort` geht bei `deepseek`, `zai` und `gemini` als `reasoning_effort` mit. Bei eigenen Anbietern
+  wird es nicht gesendet; `"effort": true` im Eintrag unter `credentials` in `settings.json` schaltet es ein.
+- Den Token-Verbrauch fragt miniCode bei `deepseek` und `gemini` ab (`stream_options.include_usage`),
+  bei `zai` und eigenen Anbietern wird er geschätzt; `"usage": true` im `credentials`-Eintrag schaltet die
   Abfrage ein, wenn der Anbieter sie unterstützt.
 - Z.ai: Der GLM Coding Plan hat eine eigene Base-URL (`https://api.z.ai/api/coding/paas/v4`) und
   eigene Keys; laut Z.ai ist er auf offiziell unterstützte Tools beschränkt.
 - Die Sicherheitsprüfung nutzt als Default Microsoft Decision auf Azure. Ohne Azure-Zugang stellt
   man sie mit `/guard <anbieter> <modell>` auf ein Modell des eigenen Anbieters um.
+
+### Gemini
+
+`/connect gemini` fragt nur den API-Key (aus Google AI Studio); Base-URL und Modell mit Enter
+übernehmen. Gemini läuft über Googles OpenAI-kompatible Schnittstelle, mit diesen Besonderheiten:
+
+- **Thought Signatures:** Gemini 3 hängt an Tool-Aufrufe eine Signatur (`extra_content.google`) und
+  lehnt den nächsten Schritt mit HTTP 400 ab, wenn sie im Verlauf fehlt. miniCode speichert sie und
+  schickt sie unverändert zurück, auch in fortgesetzten Sitzungen. Tool-Aufrufe aus einer Sitzung
+  eines anderen Anbieters (`/resume` mit `-p gemini`) bekommen den von Google dafür vorgesehenen
+  Platzhalter.
+- **Modelle:** Die Liste kommt von `<Base-URL>/models`, ohne das Präfix `models/` und nur mit
+  Chat-Modellen (ohne Embedding-, Bild-, Audio- und TTS-Modelle).
+- **Kontextfenster:** miniCode liest `inputTokenLimit` aus der nativen API
+  (`.../v1beta/models/<modell>`).
+- **Effort:** Gemini kennt nur `low`, `medium` und `high`. `xhigh` und `max` gehen als `high` mit.
+  Wie Google das auf Thinking-Level oder -Budget abbildet, hängt vom Modell ab.
+- Das Reasoning bleibt bei Gemini über die Signaturen erhalten. Ein `reasoning_content` wird nicht
+  geschickt.
 
 ### Azure-Schnittstelle
 
