@@ -13,6 +13,58 @@ Minimales Coding-Harness für die Kommandozeile. Das Modell hat genau vier Tools
 uv tool install --editable .      # danach global als `minicode` verfügbar
 ```
 
+## Sandbox
+
+bash-Befehle laufen in einer Sandbox (bubblewrap):
+
+- **Schreiben** geht nur im Projektverzeichnis und unter `/tmp`, dazu in `sandbox_write`
+  (Default `~/.cache` für die Paket-Caches von pip, uv usw.). Der Rest des Systems ist nur lesbar.
+- **Zugangsdaten** sind ausgeblendet: `~/.minicode` immer, dazu `sandbox_hide` (Default `~/.ssh`,
+  `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.kube`, `~/.docker`, `~/.config/gcloud`, `~/.config/gh`,
+  `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.pypirc`).
+- **Umgebungsvariablen** mit Geheimnis-Namen (`*API_KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`,
+  `*CREDENTIAL*`, `ANTHROPIC_*`, `AZURE_OPENAI_*`) gehen nicht an bash, auch ohne Sandbox. Ausnahmen
+  trägt man in `env_keep` ein.
+- Muss ein Befehl **außerhalb** arbeiten (Datei außerhalb des Projekts, globale Installation,
+  `git push` über SSH), fordert das Modell ihn mit `outside: true` an. Er läuft dann ohne Sandbox,
+  und der Nutzer muss ihn jedes Mal bestätigen, auch mit `--yolo` (Enter = nein).
+
+Das Netzwerk bleibt offen, und gelesen werden kann außerhalb der ausgeblendeten Pfade alles.
+
+Fehlt bubblewrap, bietet miniCode beim Start an, es über den Paketmanager zu installieren (apt, dnf,
+pacman, zypper oder apk, mit `sudo`). Ein Nein wird als `"sandbox_install_declined": true` gemerkt;
+miniCode warnt dann bei jedem Start und läuft ohne Dateisystem-Schutz, die Statuszeile zeigt
+`Sandbox FEHLT`. `"sandbox": false` in `settings.json` schaltet die Sandbox ganz ab.
+
+## Timeouts
+
+- `bash_timeout` (Default 300 s): Zeitlimit je bash-Befehl, danach wird er samt Kindprozessen
+  beendet. Ändern mit `/timeout <sek>`, `--timeout <sek>` oder in `settings.json`.
+- Das Modell kann für einen einzelnen Befehl ein eigenes Limit anfordern (Parameter `timeout`),
+  höchstens `bash_timeout_max` (Default 3600 s).
+- `api_timeout` (Default 600 s): so lange darf eine Modellanfrage ohne Antwort hängen.
+
+## Kontextfenster
+
+Nach jedem Zug zeigt miniCode die Belegung, z.B. `42k / 200k Tokens · 21 %` (mit `~`, wenn der
+Anbieter keinen Verbrauch meldet und geschätzt wird). Die Größe des Fensters kommt je Modell aus:
+
+1. `context_windows` in `settings.json`, gesetzt mit `/context <tokens>` für das aktuelle Modell
+   (`200000`, `200k`, `1m`; `/context 0` löscht den Eintrag)
+2. der API des Anbieters, wo sie das Fenster nennt: Anthropic (Models-API) und OpenAI-kompatible
+   Anbieter, deren `/models` ein Feld wie `context_length` liefert (z.B. OpenRouter). Azure-Deployments,
+   Foundry, DeepSeek und Z.ai nennen es nicht.
+3. sonst `context_window` (Default 200 000)
+
+`/context` ohne Angabe zeigt Fenster, Quelle und Belegung.
+
+Ab `compact_at` (Default 0.75, `0` schaltet ab) lässt miniCode das Modell den Verlauf zusammenfassen
+und arbeitet mit der Zusammenfassung weiter, auch mitten in einem Zug und in Subagenten. `/compact`
+löst das von Hand aus. Lehnt ein Anbieter eine Anfrage als zu lang ab (Fenster kleiner als
+angenommen), kürzt miniCode alte Tool-Ausgaben, fasst zusammen und wiederholt den Schritt einmal.
+Bei Modellen mit sehr großem Fenster lohnt ein kleinerer Wert über `/context`, weil jeder Schritt
+den ganzen Verlauf als Eingabe kostet.
+
 ## Sicherheitsprüfung
 
 Jeder Shell-Befehl wird vor der Ausführung vom Azure-Deployment `decision-1` (Microsoft-Decision-1,
@@ -24,9 +76,9 @@ ebenfalls gefragt.
 
 Einstellungen in `settings.json`: `"guard": false` schaltet die Prüfung ab, `"guard_model"` nennt
 das Deployment, `"guard_threshold"` (Default 0.3) die Wahrscheinlichkeit, ab der gefragt wird. Die
-Prüfung nutzt die Azure-Zugangsdaten, auch wenn ein anderer Provider aktiv ist. Sie ist ein
-Sicherheitsnetz und keine Sandbox: Das Überschreiben von Dateien im Projekt gilt als normale
-Bearbeitung und wird nicht nachgefragt.
+Prüfung nutzt die Azure-Zugangsdaten, auch wenn ein anderer Provider aktiv ist. Sie ergänzt die
+Sandbox um das, was diese nicht abdeckt (Löschen im Projekt, Netzwerk, Push, Deploy). Das
+Überschreiben von Dateien im Projekt gilt als normale Bearbeitung und wird nicht nachgefragt.
 
 ## Projektanweisungen
 
@@ -45,6 +97,29 @@ im Klartext). Exports oder Dateipflege sind nicht nötig; Umgebungsvariablen gre
 | `azure` (Default) | Endpoint (`https://<resource>.openai.azure.com`), API-Key | Deployment-Name, z.B. `gpt-6.2-sol` | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY` |
 | `foundry` (Claude auf Azure) | Resource-Name oder Endpoint-URL, API-Key | z.B. `claude-opus-5-5` | `ANTHROPIC_FOUNDRY_RESOURCE`, `ANTHROPIC_FOUNDRY_API_KEY` |
 | `anthropic` | API-Key | z.B. `claude-opus-5-5` | `ANTHROPIC_API_KEY` |
+| `deepseek` | Base-URL (vorbelegt: `https://api.deepseek.com`), API-Key | z.B. `deepseek-v4-pro`, `deepseek-flash` | `DEEPSEEK_API_KEY` |
+| `zai` (Z.ai / GLM) | Base-URL (vorbelegt: `https://api.z.ai/api/paas/v4/`), API-Key | z.B. `glm-5.4` | `ZAI_API_KEY` |
+| eigener Name | Base-URL, API-Key | Modellname des Anbieters | `<NAME>_API_KEY` |
+
+### Weitere Anbieter (OpenAI-kompatibel)
+
+Jeder Anbieter mit OpenAI-kompatibler Chat-Completions-Schnittstelle lässt sich per API-Key
+einbinden. `deepseek` und `zai` sind vorbelegt: `/connect deepseek` fragt nur noch den Key (Base-URL
+und Modell mit Enter übernehmen). Für alle anderen legt `/connect <name>` einen neuen Provider an und
+fragt Base-URL (bis vor `/chat/completions`), API-Key und Modell, z.B. `/connect openrouter` mit
+`https://openrouter.ai/api/v1`. Danach wechselt man mit `/provider <name>` oder `-p <name>`.
+
+- Das Reasoning dieser Modelle (`reasoning_content`) wird im Verlauf unverändert zurückgegeben,
+  damit sie zwischen Tool-Aufrufen weiterdenken können.
+- `/effort` geht bei `deepseek` und `zai` als `reasoning_effort` mit. Bei eigenen Anbietern wird es
+  nicht gesendet; `"effort": true` im Eintrag unter `credentials` in `settings.json` schaltet es ein.
+- Den Token-Verbrauch fragt miniCode bei `deepseek` ab (`stream_options.include_usage`), bei `zai`
+  und eigenen Anbietern wird er geschätzt; `"usage": true` im `credentials`-Eintrag schaltet die
+  Abfrage ein, wenn der Anbieter sie unterstützt.
+- Z.ai: Der GLM Coding Plan hat eine eigene Base-URL (`https://api.z.ai/api/coding/paas/v4`) und
+  eigene Keys; laut Z.ai ist er auf offiziell unterstützte Tools beschränkt.
+- Die Sicherheitsprüfung braucht weiterhin Azure-Zugangsdaten. Ohne sie fragt miniCode bei jedem
+  Befehl nach; `"guard": false` schaltet sie ab.
 
 ### Azure-Schnittstelle
 
@@ -63,18 +138,30 @@ minicode -p foundry -m claude-opus-5-5 -e high
 minicode --yolo "fix die failing tests"    # einmaliger Prompt
 ```
 
-Im REPL:
+Im REPL öffnet `/` ein Auswahlmenü mit allen Befehlen: weitertippen filtert, Pfeiltasten oder Tab
+wählen, Enter übernimmt. Bei `/effort`, `/provider`, `/connect`, `/model` und `/sub` schlägt das Menü
+auch die Argumente vor, und ein eindeutiger Anfang genügt (`/eff high`). Die Fußzeile der Eingabe
+zeigt Modell, Belegung des Kontextfensters und alles, was vom Normalfall abweicht (z.B. „ohne
+Rückfrage"); `/status` zeigt alle Einstellungen. Alt+Enter fügt einen Zeilenumbruch ein, die
+Eingaben stehen als Verlauf in `~/.minicode/history`.
+
+Befehle:
 
 - `/connect [provider]`: Zugangsdaten und Modell eingeben und speichern
 - `/model <name>`, `/effort low|medium|high|xhigh|max`: wechseln, der Verlauf bleibt erhalten
-- `/provider <p>`: Provider wechseln (neues Gespräch)
+- `/provider <p>`: Provider wechseln (neues Gespräch); `/connect <neuer-name>` legt einen an
 - `/sub <modell|-> [effort]`: Modell und Effort der Subagenten
+- `/timeout <sek>`: Zeitlimit je bash-Befehl
+- `/context [tokens]`, `/compact`: Kontextfenster zeigen oder je Modell festlegen, Verlauf zusammenfassen
 - `/yolo`, `/memory`, `/save` (Einstellungen als Default), `/clear`, `/exit`
+
+Jeder Tool-Aufruf erscheint als eine Zeile (`● bash  befehl`), darunter die ersten Zeilen der
+Ausgabe. Vor einer Rückfrage steht der ganze Befehl. Subagenten zeigen nur ihre Befehle.
 
 Solange etwas läuft, zeigt die unterste Zeile mit Spinner und Sekundenzähler, was gerade passiert
 (Modell denkt nach, laufender bash-Befehl, je Subagent eine Angabe).
 
 Ctrl+C bricht den laufenden Zug ab (auch laufende Subagenten und deren Prozesse) und verwirft ihn;
 der Verlauf davor bleibt erhalten. Mehrzeilig eingefügter Text wird als eine Eingabe gesendet.
-Bash-Befehle laufen ohne stdin und werden nach `bash_timeout` (Default 300 s) samt Kindprozessen beendet.
+Bash-Befehle laufen ohne stdin.
 # miniCode

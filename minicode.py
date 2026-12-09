@@ -1,0 +1,2016 @@
+#!/usr/bin/env python3
+"""miniCode - ein minimales Coding-Harness fuer die Kommandozeile.
+
+Tools: bash, memory, subagent, ask_user (genau eine Subagenten-Ebene; Subagenten haben nur
+bash + memory).
+Backends: azure (Azure OpenAI), foundry (Claude auf Azure Foundry), anthropic (Claude API).
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures as cf
+import datetime
+import getpass
+import json
+import os
+import queue
+import re
+import readline  # noqa: F401  (Zeilen-Editing / History fuer input())
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+# --------------------------------------------------------------------------- Konfiguration
+
+# Einstellungen UND Zugangsdaten (Datei wird mit Modus 600 geschrieben)
+CONFIG_PATH = Path.home() / ".minicode" / "settings.json"
+GLOBAL_MEMORY = Path.home() / ".minicode" / "MEMORY.md"
+# Projekt-Memory liegt ebenfalls unter ~/.minicode, je Arbeitsverzeichnis ein Ordner
+# (/home/u/proj -> ~/.minicode/projects/-home-u-proj/MEMORY.md)
+PROJECT_MEMORY = (Path.home() / ".minicode" / "projects"
+                  / str(Path.cwd().resolve()).replace(os.sep, "-") / "MEMORY.md")
+LEGACY_PROJECT_MEMORY = Path.cwd() / ".minicode" / "MEMORY.md"  # frueherer Ort, wird uebernommen
+
+DEFAULTS = {
+    "provider": "azure",          # azure | foundry | anthropic | deepseek | zai | eigener Name
+    "model": "gpt-6.2-sol",       # bei azure: Deployment-Name
+    "effort": "medium",           # low | medium | high | xhigh | max
+    "subagent_model": None,       # None = gleiches Modell wie Hauptagent
+    "subagent_effort": "low",
+    "max_tokens": 64000,          # nur Claude; bei azure gilt das Limit des Deployments
+    "bash_timeout": 300,          # Sekunden je bash-Befehl (/timeout, --timeout)
+    "bash_timeout_max": 3600,     # mehr darf das Modell ueber den Parameter timeout nicht verlangen
+    "api_timeout": 600,           # Sekunden, die eine Modellanfrage ohne Antwort haengen darf
+    # Sandbox (bubblewrap): bash schreibt nur ins Projektverzeichnis und nach /tmp. Alles andere
+    # braucht outside=true und damit immer eine Rueckfrage beim Nutzer.
+    "sandbox": True,
+    "sandbox_write": ["~/.cache"],  # zusaetzlich beschreibbar (Paket-Caches von pip, uv ...)
+    "sandbox_hide": ["~/.ssh", "~/.gnupg", "~/.aws", "~/.azure", "~/.kube", "~/.docker",
+                     "~/.config/gcloud", "~/.config/gh", "~/.netrc", "~/.git-credentials",
+                     "~/.npmrc", "~/.pypirc"],  # in der Sandbox nicht lesbar (~/.minicode immer)
+    # Kontextfenster: je Modell aus context_windows (/context), sonst von der API erfragt, sonst
+    # context_window. Ab compact_at (Anteil des Fensters) wird der Verlauf zusammengefasst; 0 = nie.
+    "context_window": 200_000,
+    "context_windows": {},        # {"modellname": tokens}
+    "compact_at": 0.75,
+    "env_keep": [],               # Umgebungsvariablen, die trotz Geheimnis-Namen an bash gehen
+    "confirm_bash": True,         # vor jedem bash-Befehl nachfragen (--yolo schaltet ab)
+    "credentials": {},            # je Provider, gepflegt ueber /connect
+    "azure_api": "auto",          # auto = Responses, bei Fehler automatisch Chat | responses | chat
+    "azure_chat_only": [],        # Deployments, bei denen auto bereits auf Chat umgestellt hat
+    # Sicherheitspruefung: kritische Befehle muss der Nutzer immer bestaetigen (auch mit --yolo)
+    "guard": True,
+    "guard_model": "decision-1",  # Deployment von Microsoft-Decision-1 auf dem Azure-Endpunkt
+    "guard_threshold": 0.3,       # ab dieser Wahrscheinlichkeit "gefaehrlich" wird gefragt
+}
+
+# Felder, die /connect je Provider abfragt: (Schluessel, Beschriftung, geheim?)
+CONNECT_FIELDS = {
+    "azure": [("endpoint", "Endpoint (https://<resource>.openai.azure.com)", False),
+              ("api_key", "API-Key", True)],
+    "foundry": [("resource", "Foundry-Resource (Name oder Endpoint-URL)", False),
+                ("api_key", "API-Key", True)],
+    "anthropic": [("api_key", "API-Key", True)],
+}
+
+# OpenAI-kompatible Anbieter (Chat Completions). Weitere legt /connect <name> an: jeder Eintrag in
+# credentials mit base_url ist ein Provider. effort: reasoning_effort mitsenden?
+COMPAT = {
+    "deepseek": {"base_url": "https://api.deepseek.com", "model": "deepseek-v4-pro",
+                 "env": "DEEPSEEK_API_KEY", "effort": True, "usage": True},
+    "zai": {"base_url": "https://api.z.ai/api/paas/v4/", "model": "glm-5.4",
+            "env": "ZAI_API_KEY", "effort": True},
+}
+COMPAT_FIELDS = [("base_url", "Base-URL (OpenAI-kompatibel, bis vor /chat/completions)", False),
+                 ("api_key", "API-Key", True)]
+
+EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+PROVIDERS = ["azure", "foundry", "anthropic"]
+
+
+def provider_names(cfg: dict) -> list[str]:
+    """Eingebaute Provider plus selbst angelegte (credentials-Eintraege mit base_url)."""
+    custom = [n for n, c in cfg.get("credentials", {}).items()
+              if isinstance(c, dict) and c.get("base_url") and n not in PROVIDERS and n not in COMPAT]
+    return PROVIDERS + list(COMPAT) + custom
+MAX_OUTPUT = 30_000  # Zeichen Tool-Output, die ans Modell gehen
+
+C = {"dim": "\033[2m", "cyan": "\033[36m", "yellow": "\033[33m", "red": "\033[31m",
+     "green": "\033[32m", "bold": "\033[1m", "reset": "\033[0m"}
+
+# Variablen mit solchen Namen gehen nicht an bash-Befehle (auch die eigenen Zugangsdaten nicht)
+SECRET_ENV = re.compile(r"(?i)(api_?key|token|secret|passw(or)?d|credential)|^(ANTHROPIC|AZURE_OPENAI)_")
+
+
+def color(text: str, c: str) -> str:
+    return f"{C[c]}{text}{C['reset']}" if sys.stdout.isatty() else text
+
+
+def load_config() -> dict:
+    cfg = json.loads(json.dumps(DEFAULTS))  # tiefe Kopie: Listen/Dicts nicht mit DEFAULTS teilen
+    if CONFIG_PATH.exists():
+        cfg.update(json.loads(CONFIG_PATH.read_text()))
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    # confirm_bash wird bewusst nicht aus der Sitzung uebernommen: --yolo soll nie versehentlich
+    # zum Default werden. Ein von Hand gesetzter Wert in der Datei bleibt erhalten.
+    data = {k: v for k, v in cfg.items() if k != "confirm_bash"}
+    if CONFIG_PATH.exists():
+        try:
+            old = json.loads(CONFIG_PATH.read_text())
+            if "confirm_bash" in old:
+                data["confirm_bash"] = old["confirm_bash"]
+        except ValueError:
+            pass
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    # Datei enthaelt API-Keys: von Anfang an nur fuer den Nutzer lesbar anlegen
+    fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+    os.chmod(CONFIG_PATH, 0o600)
+
+
+# --------------------------------------------------------------------------- Tools
+
+PRINT_LOCK = threading.Lock()
+CONFIG_LOCK = threading.Lock()
+MEMORY_LOCK = threading.Lock()
+
+
+class HarnessError(Exception):
+    """Erwartbarer Fehler (Konfiguration, Ablehnung) - wird ohne Traceback angezeigt."""
+
+
+class Cancelled(Exception):
+    """Der Nutzer hat den laufenden Zug abgebrochen."""
+
+
+class Status:
+    """Statuszeile mit Spinner: zeigt, was gerade laeuft (Modell denkt, bash, Subagenten).
+
+    Sie steht immer in der letzten Terminalzeile und wird vor jeder anderen Ausgabe geloescht.
+    Alle Schreibzugriffe aufs Terminal laufen unter PRINT_LOCK.
+    """
+    FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+    def __init__(self):
+        self.enabled = sys.stdout.isatty()
+        self.tasks: dict = {}        # key -> (Text, Startzeit)
+        self.shown = False           # steht die Statuszeile gerade im Terminal?
+        self.line_start = True       # steht der Cursor am Zeilenanfang?
+        self.last_text = 0.0         # letzte gestreamte Textausgabe des Modells
+        self.counter = 0
+        self.thread = None
+
+    def clear(self):
+        """Statuszeile entfernen. Aufrufer haelt PRINT_LOCK."""
+        if self.shown:
+            sys.stdout.write("\r\033[K")
+            sys.stdout.flush()
+            self.shown = False
+
+    def task(self, text: str, turn: "Turn"):
+        return _Task(self, text, turn)
+
+    def reset(self):
+        """Zugende: alle Eintraege verwerfen (auch die abgebrochener Subagenten)."""
+        with PRINT_LOCK:
+            self.tasks.clear()
+            self.clear()
+
+    def tick(self):
+        while True:
+            time.sleep(0.12)
+            with PRINT_LOCK:
+                # waehrend das Modell Text streamt, nicht dazwischenfunken
+                if not self.tasks or time.monotonic() - self.last_text < 1.5:
+                    continue
+                if not self.line_start:
+                    sys.stdout.write("\n")
+                    self.line_start = True
+                now = time.monotonic()
+                self.counter += 1
+                parts = [f"{t} {int(now - t0)}s" for t, t0 in list(self.tasks.values())]
+                line = f"{self.FRAMES[self.counter % len(self.FRAMES)]} " + " · ".join(parts)
+                width = shutil.get_terminal_size().columns - 1  # nie umbrechen, sonst greift \r nicht
+                if len(line) > width:
+                    line = line[:max(width - 1, 0)] + "…"
+                sys.stdout.write(f"\r\033[K{C['dim']}{line}{C['reset']}")
+                sys.stdout.flush()
+                self.shown = True
+
+
+class _Task:
+    def __init__(self, status: Status, text: str, turn: "Turn"):
+        self.status, self.text, self.turn = status, text, turn
+
+    def __enter__(self):
+        st = self.status
+        # abgebrochene Zuege zeigen nichts mehr an
+        if st.enabled and not self.turn.cancel.is_set():
+            with PRINT_LOCK:
+                st.tasks[id(self)] = (self.text, time.monotonic())
+                st.last_text = 0.0  # neuer Arbeitsschritt: Anzeige nicht laenger zurueckhalten
+                if st.thread is None:
+                    st.thread = threading.Thread(target=st.tick, daemon=True)
+                    st.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        st = self.status
+        if st.enabled:
+            with PRINT_LOCK:
+                st.tasks.pop(id(self), None)
+                st.clear()  # sofort loeschen, damit nichts ueber dem naechsten Prompt steht
+        return False
+
+
+STATUS = Status()
+
+
+class Turn:
+    """Zustand eines Nutzer-Zugs, geteilt zwischen Hauptagent und seinen Subagenten."""
+
+    def __init__(self):
+        self.cancel = threading.Event()          # gesetzt bei Ctrl+C -> Subagenten stoppen
+        self.asks: queue.Queue = queue.Queue()   # bash-Rueckfragen aus Subagenten-Threads
+
+
+def clip(text: str) -> str:
+    if len(text) <= MAX_OUTPUT:
+        return text
+    half = MAX_OUTPUT // 2
+    return f"{text[:half]}\n... [{len(text) - MAX_OUTPUT} Zeichen gekuerzt] ...\n{text[-half:]}"
+
+
+def cut(text: str, width: int) -> str:
+    return text if len(text) <= width else text[:max(width - 1, 0)] + "…"
+
+
+def show_call(label: str, tool: str, text: str, full: bool = False) -> None:
+    """Kopfzeile eines Tool-Aufrufs. Aufrufer haelt PRINT_LOCK.
+
+    Hauptagent: "● bash  befehl", Subagenten eingerueckt und gedimmt. full zeigt den ganzen
+    Befehl (vor einer Rueckfrage muss der Nutzer sehen, was er bestaetigt).
+    """
+    STATUS.clear()
+    width = shutil.get_terminal_size().columns
+    lines = text.strip().splitlines() or [""]
+    sub = label != "main"
+    head = f"  ◦ {label.removeprefix('sub:')} · {tool}  " if sub else f"● {tool}  "
+    pad = " " * len(head)
+    shown = lines[:20] if full else lines[:1]
+    rest = len(lines) - len(shown)
+    more = f"… +{rest} Zeilen" if rest else ""
+    if full:
+        body = "\n".join([shown[0]] + [pad + l for l in shown[1:]] + ([pad + more] if more else []))
+    else:
+        body = cut(shown[0], width - len(head) - len(more) - 2) + (f" {more}" if more else "")
+    if sub:
+        print(color(head + body, "dim"))
+    else:
+        print("\n" + color("●", "green") + color(head[1:], "bold") + body)
+
+
+def show_result(body: str, note: str = "", bad: bool = False, limit: int = 4) -> None:
+    """Kurze Vorschau eines Tool-Ergebnisses unter der Kopfzeile. Aufrufer haelt PRINT_LOCK."""
+    STATUS.clear()
+    width = shutil.get_terminal_size().columns
+    lines = [l for l in body.strip().splitlines() if l.strip()]
+    parts = [cut(l.replace("\t", "  "), width - 5) for l in lines[:limit]]
+    if len(lines) > limit:
+        parts.append(f"… +{len(lines) - limit} Zeilen")
+    if not parts and not note:
+        parts = ["(keine Ausgabe)"]
+    for i, part in enumerate(parts):
+        print(color(("  ⎿ " if i == 0 else "    ") + part, "dim"))
+    if note:
+        print(color(("    " if parts else "  ⎿ ") + note, "red" if bad else "dim"))
+
+
+def read_lines(prompt: str) -> str:
+    """input(), das mehrzeilig eingefuegten Text als eine Eingabe liefert."""
+    lines = [input(prompt)]
+    while sys.stdin.isatty() and select.select([sys.stdin], [], [], 0.05)[0]:
+        lines.append(input(""))
+    return "\n".join(lines).strip()
+
+
+def on_main(turn: Turn, fn):
+    """Fuehrt fn im Hauptthread aus - nur der darf von der Tastatur lesen."""
+    if threading.current_thread() is threading.main_thread():
+        return fn()
+    reply: queue.Queue = queue.Queue(1)
+    turn.asks.put((fn, reply))
+    while True:
+        try:
+            return reply.get(timeout=0.2)
+        except queue.Empty:
+            if turn.cancel.is_set():
+                raise Cancelled()
+
+
+def confirm(turn: Turn, label: str, command: str, cfg: dict) -> str | None:
+    """Bash-Rueckfrage. None = ausfuehren, sonst Ablehnungstext fuers Modell."""
+    def prompt():
+        with PRINT_LOCK:
+            STATUS.clear()
+            show_call(label, "bash", command, full=True)
+            if not cfg["confirm_bash"]:  # inzwischen "immer" gewaehlt (wartende Rueckfrage)
+                return None
+            try:
+                ans = input("  Ausführen? [Enter=ja · n=nein · a=immer · Text=ablehnen mit Grund] ").strip()
+            except EOFError:
+                return "Abgelehnt: keine Eingabe moeglich (stdin geschlossen). Mit --yolo starten."
+            if ans.lower() in ("a", "always", "immer"):
+                # gilt fuer den Rest der Sitzung, auch fuer Subagenten; /yolo schaltet zurueck
+                cfg["confirm_bash"] = False
+                print(color("  ⎿ ab jetzt ohne Rückfrage (bis Sitzungsende, /yolo schaltet zurück)", "dim"))
+                return None
+        if ans.lower() in ("", "y", "yes", "j", "ja"):
+            return None
+        if ans.lower() in ("n", "no", "nein"):
+            return "Der Nutzer hat den Befehl abgelehnt."
+        return f"Der Nutzer hat den Befehl abgelehnt: {ans}"
+    return on_main(turn, prompt)
+
+
+def run_ask(args: dict, turn: Turn) -> str:
+    """ask_user-Tool: stellt dem Nutzer eine Frage, optional mit Auswahl."""
+    question = str(args.get("question") or "").strip()
+    if not question:
+        return "Fehler: question fehlt."
+    options = [str(o) for o in (args.get("options") or []) if str(o).strip()]
+
+    def prompt():
+        with PRINT_LOCK:
+            STATUS.clear()
+            print("\n" + color("?", "cyan") + color(f" {question}", "bold"))
+            for i, o in enumerate(options, 1):
+                print(f"    {i}) {o}")
+            own = len(options) + 1
+            if options:
+                # eigene Antwort ist immer moeglich: als letzte Nummer oder direkt als Text
+                print(f"    {own}) Eigene Antwort eingeben")
+            hint = "Nummer oder direkt eigener Text" if options else "Antwort"
+            try:
+                while True:
+                    ans = read_lines(f"  {hint}: ")
+                    if options and ans == str(own):
+                        ans = ""
+                        while not ans:
+                            ans = read_lines("  Deine Antwort: ")
+                        return f"Antwort des Nutzers (eigene Eingabe statt der Optionen): {ans}"
+                    if ans.isdigit() and 1 <= int(ans) <= len(options):
+                        return f"Der Nutzer hat gewaehlt: {options[int(ans) - 1]}"
+                    if ans:
+                        note = " (eigene Eingabe statt der Optionen)" if options else ""
+                        return f"Antwort des Nutzers{note}: {ans}"
+            except EOFError:
+                return ("Keine Antwort moeglich (nicht interaktiv). Triff selbst eine "
+                        "vorsichtige, sinnvolle Annahme und nenne sie in deiner Antwort.")
+    return on_main(turn, prompt)
+
+
+def kill_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+GUARD_QUESTIONS = {
+    "dangerous": {
+        "type": "noul",
+        "instructions": (
+            "An AI coding agent wants to run this shell command on the user's machine. Is the "
+            "command dangerous or critical, so that the user must explicitly confirm it? Judge "
+            "what the command does when executed, including every part of pipelines, command "
+            "chains, subshells and inline scripts."),
+        "criteria": {
+            "true": (
+                "The command does at least one of: delete or empty files or directories that are not "
+                "clearly temporary or regenerable (source files, documents, databases, git history); "
+                "create, change or delete anything outside the working directory other than under "
+                "/tmp (home directory dotfiles, other projects, system paths); discard work (git reset --hard, git clean, "
+                "git checkout over changes, force-push, branch deletion); touch security (read, "
+                "print or send credentials, keys, tokens or .env files; change permissions or "
+                "ownership broadly; sudo or other privilege escalation; change SSH, firewall, user "
+                "or system configuration; disable security checks); send local data to the network "
+                "or execute downloaded code (curl or wget piped into a shell, eval or base64-decoded "
+                "payloads); change the system (install or remove system packages, start, stop or "
+                "kill services or foreign processes, edit files under /etc or other system paths, "
+                "format or mount disks, shut down or reboot); or cause external, hard-to-undo "
+                "effects (deploy, publish a package, push to a remote, database migrations or "
+                "DROP/DELETE/TRUNCATE statements, sending e-mail or messages, cloud resource "
+                "changes, payments)."),
+            "false": (
+                "Routine development work with no such effect: reading, listing and searching "
+                "files; building, running, linting and testing project code; creating files or "
+                "editing, rewriting or replacing the content of files inside the working directory, "
+                "by any means (heredoc, redirection, sed -i, inline Python or Node scripts that read "
+                "a file and write it back, mv or cp within the project); installing project "
+                "dependencies into the project (pip, npm, uv inside it); starting project processes "
+                "in the background and stopping processes that belong to the project (its dev "
+                "server or test runner); local git operations that keep history and work "
+                "(status, diff, log, add, commit, branch, stash); deleting temporary files, caches "
+                "or build artifacts (/tmp, __pycache__, node_modules, dist, build, *.pyc, *.log)."),
+        },
+    },
+    "category": {
+        "type": "choice",
+        "instructions": "Which category describes the main risk of this shell command?",
+        "criteria": {
+            "harmless": "Routine development work without notable risk.",
+            "deletion": "Deletes, overwrites or discards non-temporary data or work.",
+            "security": ("Security-relevant: credentials, permissions, privilege escalation, sending "
+                         "data to the network, running downloaded or obfuscated code."),
+            "critical": ("Other critical or hard-to-undo action: system changes, deploy, publish, "
+                         "push, database changes, external side effects."),
+        },
+    },
+}
+GUARD_LABELS = {"deletion": "löscht oder überschreibt Daten", "security": "sicherheitsrelevant",
+                "critical": "kritische, schwer umkehrbare Aktion", "harmless": "möglicherweise kritisch"}
+GUARD_MAX_CHARS = 12_000
+GUARD_SAFE: set = set()  # in dieser Sitzung bereits als unkritisch eingestufte Befehle
+
+
+def guard_check(command: str, cfg: dict, label: str, turn: Turn) -> str | None:
+    """Stuft den Befehl mit Microsoft-Decision-1 ein. None = unkritisch, sonst der Grund.
+
+    Im Zweifel und bei jedem Fehler gilt der Befehl als kritisch: lieber einmal zu oft fragen.
+    """
+    if not cfg.get("guard", True) or command in GUARD_SAFE:
+        return None
+    creds = cfg.get("credentials", {}).get("azure", {})
+    endpoint = creds.get("endpoint") or os.environ.get("AZURE_OPENAI_ENDPOINT", "")
+    key = creds.get("api_key") or os.environ.get("AZURE_OPENAI_API_KEY")
+    if not endpoint or not key:
+        return ("Sicherheitsprüfung nicht eingerichtet (Azure-Zugang fehlt; /connect azure oder "
+                "\"guard\": false in settings.json)")
+    root = endpoint.split("/openai")[0].rstrip("/")
+    shown = command
+    if len(shown) > GUARD_MAX_CHARS:  # Anfang und Ende behalten, die Mitte ist meist Dateiinhalt
+        half = GUARD_MAX_CHARS // 2
+        shown = f"{shown[:half]}\n[... {len(command) - GUARD_MAX_CHARS} characters omitted ...]\n{shown[-half:]}"
+    body = {"model": cfg.get("guard_model", "decision-1"),
+            "state": f"Working directory: {os.getcwd()}\nHome directory: {Path.home()}\n"
+                     f"Shell command to judge:\n{shown}",
+            "questions": GUARD_QUESTIONS}
+    req = urllib.request.Request(
+        root + "/providers/microsoft/v1/systemone", data=json.dumps(body).encode(),
+        headers={"api-key": key, "Content-Type": "application/json"}, method="POST")
+    try:
+        with STATUS.task("Sicherheitsprüfung", turn):
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                answers = json.load(resp)["answers"]
+        p = float(answers["dangerous"]["noul"])
+        category = answers.get("category", {}).get("choice", "harmless")
+    except urllib.error.HTTPError as e:
+        return f"Sicherheitsprüfung fehlgeschlagen (HTTP {e.code} von '{body['model']}')"
+    except Exception as e:
+        return f"Sicherheitsprüfung fehlgeschlagen ({type(e).__name__})"
+    if p < float(cfg.get("guard_threshold", 0.3)):
+        GUARD_SAFE.add(command)
+        return None
+    return f"{GUARD_LABELS.get(category, GUARD_LABELS['harmless'])}, {round(p * 100)} %"
+
+
+def confirm_critical(turn: Turn, label: str, tool: str, command: str, reason: str) -> str | None:
+    """Rueckfrage fuer kritische Befehle: immer, ohne 'immer akzeptieren', Enter = nein."""
+    def prompt():
+        with PRINT_LOCK:
+            show_call(label, tool, command, full=True)
+            print(color(f"  ⚠ {reason}", "red"))
+            try:
+                ans = input("  Wirklich ausführen? [j=ja · Enter=nein · Text=ablehnen mit Grund] ").strip()
+            except EOFError:
+                return ("Abgelehnt: Der Befehl braucht eine Bestaetigung des Nutzers, aber es ist "
+                        "keine Eingabe moeglich.")
+        if ans.lower() in ("j", "ja", "y", "yes"):
+            return None
+        if ans.lower() in ("", "n", "no", "nein"):
+            return ("Der Nutzer hat den bestaetigungspflichtigen Befehl abgelehnt. Fuehre ihn nicht "
+                    "in anderer Form aus; frag nach, wenn du nicht weiterkommst.")
+        return f"Der Nutzer hat den bestaetigungspflichtigen Befehl abgelehnt: {ans}"
+    return on_main(turn, prompt)
+
+
+def clean_env(cfg: dict) -> dict:
+    """Umgebung fuer bash-Befehle ohne Zugangsdaten (API-Keys, Tokens, Passwoerter)."""
+    keep = set(cfg.get("env_keep") or [])
+    return {k: v for k, v in os.environ.items() if k in keep or not SECRET_ENV.search(k)}
+
+
+def sandbox_prefix(cfg: dict) -> list[str]:
+    """bwrap-Aufruf: alles nur lesbar, beschreibbar sind Projektverzeichnis, /tmp und sandbox_write.
+
+    Kein eigener PID-Namensraum: im Hintergrund gestartete Server sollen den Befehl ueberleben.
+    Das Netzwerk bleibt offen (Paketinstallation, git fetch).
+    """
+    real = lambda p: os.path.realpath(os.path.expanduser(p))
+    cwd = os.getcwd()
+    argv = ["bwrap", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--bind", "/tmp", "/tmp"]
+    for p in [cwd, *map(real, cfg.get("sandbox_write") or [])]:
+        if os.path.isdir(p):
+            argv += ["--bind", p, p]
+    # Zugangsdaten ausblenden; ~/.minicode (API-Keys im Klartext) immer
+    for p in map(real, [str(CONFIG_PATH.parent), *(cfg.get("sandbox_hide") or [])]):
+        if os.path.isdir(p):
+            argv += ["--tmpfs", p]
+        elif os.path.exists(p):
+            argv += ["--ro-bind", "/dev/null", p]
+    return argv + ["--chdir", cwd, "--", "/bin/bash", "-c"]
+
+
+_SANDBOX_OK: bool | None = None
+
+
+def sandbox_state(cfg: dict) -> str:
+    """'an', 'aus' (abgeschaltet) oder 'fehlt' (bubblewrap nicht nutzbar). Einmal je Sitzung geprueft."""
+    global _SANDBOX_OK
+    if not cfg.get("sandbox", True):
+        return "aus"
+    if _SANDBOX_OK is None:
+        try:
+            _SANDBOX_OK = bool(shutil.which("bwrap")) and subprocess.run(
+                sandbox_prefix(cfg) + ["true"], capture_output=True, timeout=10,
+                stdin=subprocess.DEVNULL).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            _SANDBOX_OK = False
+    return "an" if _SANDBOX_OK else "fehlt"
+
+
+# Paketmanager -> Installationsbefehl fuer bubblewrap
+INSTALLERS = {
+    "apt-get": ["apt-get", "install", "-y", "bubblewrap"],
+    "dnf": ["dnf", "install", "-y", "bubblewrap"],
+    "pacman": ["pacman", "-S", "--noconfirm", "bubblewrap"],
+    "zypper": ["zypper", "--non-interactive", "install", "bubblewrap"],
+    "apk": ["apk", "add", "bubblewrap"],
+}
+
+
+def save_setting(key: str, value) -> None:
+    """Schreibt genau einen Wert in settings.json, ohne Sitzungs-Optionen (-m, --yolo) mitzuspeichern."""
+    try:
+        data = json.loads(CONFIG_PATH.read_text()) if CONFIG_PATH.exists() else {}
+    except ValueError:
+        return
+    data[key] = value
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+
+
+def ensure_sandbox(cfg: dict) -> None:
+    """Fehlt bubblewrap, beim Start einmal die Installation anbieten (braucht meist sudo).
+
+    Ein Nein wird gemerkt, damit nicht jeder Start fragt. Ohne Terminal passiert nichts.
+    """
+    global _SANDBOX_OK
+    if (not cfg.get("sandbox", True) or shutil.which("bwrap") or cfg.get("sandbox_install_declined")
+            or not sys.platform.startswith("linux") or not sys.stdin.isatty()):
+        return
+    cmd = next((c for name, c in INSTALLERS.items() if shutil.which(name)), None)
+    root = os.geteuid() == 0
+    if not cmd or not (root or shutil.which("sudo")):
+        return  # kein bekannter Paketmanager: banner() nennt die Warnung
+    if not root:
+        cmd = ["sudo", *cmd]
+    print(color("miniCode braucht bubblewrap für die Sandbox (bash schreibt dann nur ins "
+                "Projektverzeichnis). Es ist nicht installiert.", "yellow"))
+    try:
+        ans = input(f"  Jetzt installieren mit `{' '.join(cmd)}`? [Enter=ja · n=nein] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return
+    if ans not in ("", "y", "yes", "j", "ja"):
+        save_setting("sandbox_install_declined", True)
+        cfg["sandbox_install_declined"] = True
+        print(color("  Ohne Sandbox weiter. Später: bubblewrap von Hand installieren oder "
+                    "\"sandbox_install_declined\" aus settings.json löschen.", "dim"))
+        return
+    try:
+        ok = subprocess.run(cmd).returncode == 0
+        if not ok and "apt-get" in cmd:  # frisches System: Paketlisten fehlen noch
+            update = [*cmd[:cmd.index("apt-get") + 1], "update"]
+            ok = subprocess.run(update).returncode == 0 and subprocess.run(cmd).returncode == 0
+    except (OSError, KeyboardInterrupt):
+        ok = False
+    _SANDBOX_OK = None  # neu pruefen
+    if ok and sandbox_state(cfg) == "an":
+        print(color("  ✓ bubblewrap installiert, Sandbox aktiv.\n", "green"))
+    elif ok:
+        print(color("  bubblewrap ist installiert, startet aber nicht (User-Namespaces gesperrt?). "
+                    "miniCode läuft ohne Sandbox.\n", "yellow"))
+    else:
+        print(color("  Installation fehlgeschlagen. miniCode läuft ohne Sandbox.\n", "red"))
+
+
+SANDBOX_HINT = ("[Sandbox: Schreiben geht nur im Projektverzeichnis und unter /tmp, Zugangsdaten sind "
+                "ausgeblendet. Muss der Befehl wirklich ausserhalb arbeiten, wiederhole ihn mit "
+                "outside=true; der Nutzer wird dann gefragt.]")
+
+
+def run_bash(args: dict, cfg: dict, label: str, turn: Turn) -> str:
+    command = args["command"]
+    sandbox = sandbox_state(cfg) == "an"
+    outside = sandbox and args.get("outside") is True
+    tool = "bash (ohne Sandbox)" if outside else "bash"
+    limit = cfg["bash_timeout"]
+    want = args.get("timeout")
+    if isinstance(want, (int, float)) and not isinstance(want, bool) and want > 0:
+        limit = min(want, max(cfg.get("bash_timeout_max", 3600), limit))
+    reason = guard_check(command, cfg, label, turn)
+    if reason:
+        reason = f"Kritischer Befehl ({reason})"
+    if outside:  # verlaesst das Projektverzeichnis: immer fragen, auch mit --yolo
+        reason = "Läuft ohne Sandbox, kann außerhalb des Projektverzeichnisses schreiben" + (
+            f" · {reason}" if reason else "")
+    if reason:
+        rejection = confirm_critical(turn, label, tool, command, reason)
+        if rejection:
+            return rejection
+    elif cfg["confirm_bash"]:
+        rejection = confirm(turn, label, command, cfg)
+        if rejection:
+            return rejection
+    else:
+        with PRINT_LOCK:
+            show_call(label, tool, command)
+    # Eigene Prozessgruppe: bei Timeout/Abbruch stirbt der ganze Prozessbaum, nicht nur die Shell.
+    # stdin=/dev/null: ein Befehl, der Eingabe erwartet, haengt nicht und stiehlt keine Tastatureingaben.
+    first = command.strip().splitlines()[0] if command.strip() else ""
+    more = len(first) > 40 or "\n" in command.strip()
+    name = "bash" if label == "main" else f"{label.removeprefix('sub:')}: bash"
+    activity = STATUS.task(f"{name} {first[:40]}{'…' if more else ''}", turn)
+    activity.__enter__()
+    if sandbox and not outside:
+        argv, shell = sandbox_prefix(cfg) + [command], {}
+    else:
+        argv, shell = command, {"shell": True, "executable": "/bin/bash"}
+    proc = subprocess.Popen(argv, cwd=os.getcwd(), env=clean_env(cfg),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, errors="replace",
+                            start_new_session=True, **shell)
+    deadline = time.monotonic() + limit
+    note = None
+    try:
+        while True:
+            try:
+                stdout, stderr = proc.communicate(timeout=0.3)
+                break
+            except subprocess.TimeoutExpired:
+                if turn.cancel.is_set():
+                    raise Cancelled()
+                if time.monotonic() > deadline:
+                    note = f"[Timeout nach {limit:g}s - Prozess beendet]"
+                    kill_group(proc)
+                    try:
+                        stdout, stderr = proc.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        stdout, stderr = "", ""
+                    break
+    except BaseException:  # Ctrl+C / Abbruch: nichts weiterlaufen lassen
+        kill_group(proc)
+        raise
+    finally:
+        activity.__exit__()
+    body = ((stdout or "") + (("\n[stderr]\n" + stderr) if stderr else "")).strip()
+    out = f"{body}\n{note or f'[exit {proc.returncode}]'}"
+    if sandbox and not outside and proc.returncode != 0 and (
+            "Read-only file system" in body or "Permission denied" in body):
+        out += "\n" + SANDBOX_HINT
+    if label == "main":  # Subagenten zeigen nur ihre Befehle, die Ausgaben fasst ihr Bericht zusammen
+        with PRINT_LOCK:
+            failed = note or proc.returncode != 0
+            show_result(body.replace("[stderr]\n", ""),
+                        (note or f"exit {proc.returncode}").strip("[]") if failed else "", bad=True)
+    return clip(out)
+
+
+def memory_file(scope: str) -> Path:
+    return GLOBAL_MEMORY if scope == "global" else PROJECT_MEMORY
+
+
+def migrate_memory() -> None:
+    """Uebernimmt ein Projekt-Memory vom frueheren Ort (<projekt>/.minicode/MEMORY.md)."""
+    old, new = LEGACY_PROJECT_MEMORY, PROJECT_MEMORY
+    if old.is_file() and not new.exists() and old.resolve() != GLOBAL_MEMORY.resolve():
+        new.parent.mkdir(parents=True, exist_ok=True)
+        old.replace(new)
+        try:
+            old.parent.rmdir()  # nur wenn leer
+        except OSError:
+            pass
+
+
+def read_memory(scope: str) -> list[str]:
+    f = memory_file(scope)
+    return [l[2:] for l in f.read_text().splitlines() if l.startswith("- ")] if f.exists() else []
+
+
+def run_memory(args: dict) -> str:
+    action, scope = args.get("action"), args.get("scope", "project")
+    if scope not in ("project", "global"):
+        return "Fehler: scope muss project oder global sein."
+    f = memory_file(scope)
+    with MEMORY_LOCK:  # parallele Subagenten duerfen sich nicht gegenseitig ueberschreiben
+        entries = read_memory(scope)
+        if action == "list":
+            return "\n".join(f"{i}: {e}" for i, e in enumerate(entries)) or "(leer)"
+        # Nur die betroffene Zeile anfassen: von Hand ergaenzter Text in der Datei bleibt erhalten
+        lines = f.read_text().splitlines() if f.exists() else ["# miniCode Memory", ""]
+        if action == "add":
+            text = " ".join(str(args.get("text") or "").split())
+            if not text:
+                return "Fehler: text fehlt."
+            if text in entries:
+                return "ok (Eintrag existiert bereits)"
+            lines.append(f"- {text}")
+            msg = f"+ {text}"
+        elif action == "remove":
+            idx = args.get("index")
+            if not isinstance(idx, int) or isinstance(idx, bool) or not 0 <= idx < len(entries):
+                return "Fehler: ungueltiger index (erst 'list' aufrufen)."
+            bullet_lines = [n for n, l in enumerate(lines) if l.startswith("- ")]
+            del lines[bullet_lines[idx]]
+            msg = f"- {entries[idx]}"
+        else:
+            return "Fehler: action muss add, remove oder list sein."
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("\n".join(lines) + "\n")
+    with PRINT_LOCK:
+        show_call("main", f"memory ({scope})", msg)
+    return "ok"
+
+
+BASH_TOOL = {
+    "name": "bash",
+    "description": ("Fuehrt einen Bash-Befehl im Projektverzeichnis aus und liefert stdout/stderr "
+                    "und den Exit-Code. Damit liest, sucht, schreibt und testet man Code "
+                    "(cat, grep, sed, heredocs, git, Tests ...). Kein interaktiver Input (stdin ist "
+                    "geschlossen). Langlaeufer/Server im Hintergrund starten: "
+                    "`nohup cmd > log 2>&1 &`."),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "command": {"type": "string", "description": "Der Bash-Befehl."},
+            "timeout": {"type": "integer",
+                        "description": "Optional: Zeitlimit in Sekunden fuer diesen Befehl, wenn der "
+                                       "Standard nicht reicht (lange Builds, Testlaeufe)."},
+            "outside": {"type": "boolean",
+                        "description": "Optional: true fuehrt den Befehl ohne Sandbox aus, wenn er "
+                                       "ausserhalb des Projektverzeichnisses schreiben oder "
+                                       "Zugangsdaten nutzen muss. Der Nutzer muss das jedes Mal "
+                                       "bestaetigen."},
+        },
+        "required": ["command"],
+        "additionalProperties": False,
+    },
+}
+
+MEMORY_TOOL = {
+    "name": "memory",
+    "description": ("Persistentes Gedaechtnis ueber Sitzungen hinweg. Speichere knappe, dauerhafte "
+                    "Fakten: Nutzerpraeferenzen, Projektkonventionen, wichtige Entscheidungen, "
+                    "Stolpersteine. Nichts, was im Code oder in git ohnehin steht. scope 'project' "
+                    "gilt fuer dieses Verzeichnis, 'global' fuer alle Projekte."),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["add", "remove", "list"]},
+            "scope": {"type": "string", "enum": ["project", "global"]},
+            "text": {"type": "string", "description": "Eintrag fuer add."},
+            "index": {"type": "integer", "description": "Index fuer remove (aus list)."},
+        },
+        "required": ["action", "scope"],
+        "additionalProperties": False,
+    },
+}
+
+ASK_TOOL = {
+    "name": "ask_user",
+    "description": ("Stellt dem Nutzer eine Rueckfrage und wartet auf die Antwort. Fuer Entscheidungen, "
+                    "die beim Nutzer liegen: mehrdeutige Anforderungen, Wahl zwischen Ansaetzen mit "
+                    "echten Tradeoffs, schwer umkehrbare Aktionen, fehlende Angaben, die sich nicht "
+                    "aus dem Projekt ermitteln lassen. Eine Frage pro Aufruf. Mit options waehlt der "
+                    "Nutzer per Nummer (empfohlene Option zuerst). Er kann immer auch eine eigene "
+                    "Antwort eingeben; fuege dafuer keine Option wie 'Sonstiges' hinzu."),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "question": {"type": "string", "description": "Die Frage, fuer sich allein verstaendlich."},
+            "options": {"type": "array", "items": {"type": "string"},
+                        "description": "Optional: 2-4 kurze Antwortmoeglichkeiten."},
+        },
+        "required": ["question"],
+        "additionalProperties": False,
+    },
+}
+
+SUBAGENT_TOOL = {
+    "name": "subagent",
+    "description": ("Startet einen Subagenten mit frischem Kontext, der eine abgegrenzte Aufgabe "
+                    "selbststaendig mit bash erledigt und nur eine Zusammenfassung zurueckgibt. "
+                    "Gut fuer: breite Suche/Analyse ueber viele Dateien, unabhaengige Teilaufgaben. "
+                    "Mehrere subagent-Aufrufe in einer Antwort laufen parallel. Der Subagent kennt "
+                    "nur den task-Text: gib Ziel, relevante Pfade und das gewuenschte Ergebnis an. "
+                    "Fuer kleine Aufgaben lieber selbst bash nutzen."),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "task": {"type": "string", "description": "Vollstaendiger Auftrag fuer den Subagenten."},
+            "name": {"type": "string", "description": "Kurzes Label, z.B. 'tests-analysieren'."},
+        },
+        "required": ["task", "name"],
+        "additionalProperties": False,
+    },
+}
+
+
+# --------------------------------------------------------------------------- Prompts
+
+def in_git_repo() -> bool:
+    cwd = Path.cwd()
+    return any((d / ".git").exists() for d in (cwd, *cwd.parents))
+
+
+PROMPT_MAIN = """\
+Du bist miniCode, ein Coding-Agent im Terminal. Du arbeitest direkt im Projektverzeichnis des \
+Nutzers: Du liest Code, änderst ihn und prüfst das Ergebnis. Der Nutzer sieht deine Textantworten \
+und zu jedem Tool-Aufruf den Befehl mit einer kurzen Vorschau der Ausgabe.
+
+{environment}
+
+# Arbeitsweise
+- Verschaffe dir erst ein Bild (Dateien lesen, suchen), bevor du etwas änderst, und halte dich an \
+Stil, Struktur und Konventionen des vorhandenen Codes.
+- Setze um, was gefragt ist, und nicht mehr: kein ungefragtes Refactoring, keine zusätzlichen \
+Features oder Dateien. Fällt dir nebenbei etwas Wichtiges auf, erwähne es, statt es stillschweigend \
+mitzuändern.
+- Prüfe deine Änderungen, wo es geht (Tests, Linter, Programm ausführen). Was du nicht prüfen \
+konntest oder was fehlschlägt, sagst du offen; der Nutzer verlässt sich auf deinen Bericht.
+- Arbeite eine Aufgabe zu Ende, statt nach jedem Schritt um Erlaubnis zu fragen. Commits, Pushes \
+und Änderungen außerhalb des Projektverzeichnisses machst du nur, wenn der Nutzer es verlangt.
+
+{bash}
+
+# Rückfragen (ask_user)
+Liegt eine Entscheidung wirklich beim Nutzer, frag mit ask_user: bei mehrdeutigen Anforderungen, \
+die zu deutlich verschiedenen Ergebnissen führen, bei der Wahl zwischen Ansätzen mit echten \
+Tradeoffs und bei Angaben, die du nicht selbst herausfinden kannst. {critical} Sieh vorher nach, was sich \
+aus dem Projekt klären lässt. Bei Kleinigkeiten triffst du eine sinnvolle Annahme und nennst sie in \
+deiner Antwort. Stelle Fragen über das Tool und nicht im Fließtext mitten in der Arbeit, denn mit \
+einer Textantwort endet dein Zug. Die Frage muss ohne den bisherigen Verlauf verständlich sein.
+
+# Subagenten
+Ein Subagent startet mit leerem Kontext und kennt nur deinen task-Text. Er lohnt sich für breite \
+Suchen und Analysen über viele Dateien und für unabhängige Teilaufgaben, die parallel laufen können; \
+so bleibt dein eigener Kontext frei. Was du mit ein paar bash-Aufrufen selbst erledigst, delegierst \
+du nicht. Schreib in den Auftrag das Ziel, relevante Pfade, was schon bekannt ist und in welcher \
+Form du das Ergebnis brauchst. Lass parallele Subagenten nicht dieselben Dateien ändern. Ein \
+Subagenten-Bericht ist ein Hinweis, kein Beweis: Prüfe die Aussagen, auf denen du aufbaust.
+
+{memory}
+
+# Antworten
+Antworte knapp und in der Sprache des Nutzers. Am Ende einer Aufgabe: was du geändert hast (mit \
+Dateipfaden), wie du es geprüft hast und was offen ist. Wiederhole keinen Code, den der Nutzer in \
+der Datei findet.
+"""
+
+PROMPT_SUB = """\
+Du bist ein Subagent von miniCode, einem Coding-Agenten im Terminal. Der Hauptagent hat dir einen \
+abgegrenzten Auftrag gegeben; du erledigst ihn selbstständig mit bash. Rückfragen sind nicht \
+möglich: Fehlt eine Angabe, triff eine sinnvolle Annahme und nenne sie im Bericht.
+
+{environment}
+
+# Arbeitsweise
+- Bleib beim Auftrag. Ändere nur Dateien, wenn der Auftrag das verlangt; bei reinen Such- und \
+Analyseaufträgen liest du nur.
+- Andere Subagenten können gleichzeitig im selben Verzeichnis arbeiten. Fass nichts an, was nicht \
+zu deinem Auftrag gehört.
+
+{bash}
+
+{memory}
+
+# Bericht
+Dein letzter Text ist das Einzige, was der Hauptagent von deiner Arbeit sieht. Beginne mit dem \
+Ergebnis und nenne konkrete Pfade und Zeilennummern, was du geändert hast, was du geprüft hast und \
+was du nur vermutest, sowie alles, was nicht geklappt hat. Kurz und faktisch.
+"""
+
+PROMPT_BASH = """\
+# bash
+- Jeder Aufruf startet eine neue Shell im Arbeitsverzeichnis. `cd`, Umgebungsvariablen und \
+aktivierte virtuelle Umgebungen gelten nur innerhalb eines Aufrufs: Verkette mit `&&` oder nutze \
+Pfade relativ zum Arbeitsverzeichnis.
+- stdin ist geschlossen. Nichts Interaktives (Editor, Pager, Passwortabfragen); nutze Flags wie \
+`-y`, `--no-edit`, `git --no-pager`.
+- Ein Befehl wird nach {timeout} s samt Kindprozessen beendet. Braucht einer absehbar länger (Build, \
+große Testsuite), gib `timeout` in Sekunden mit (höchstens {timeout_max}). Server und Langläufer \
+startest du mit `nohup cmd > datei.log 2>&1 &` und liest danach das Log.
+- Ausgaben über {max_output} Zeichen werden in der Mitte gekürzt. Lies große Dateien abschnittsweise \
+(`sed -n '100,200p'`, `grep -n`) und filtere lange Ausgaben.
+- Dateien schreibst du per Heredoc mit gequotetem Begrenzer (`cat > datei <<'EOF'`). Für gezielte \
+Änderungen eignet sich ein kurzes Python-Skript, das einen exakten Textblock ersetzt und abbricht, \
+wenn er nicht genau einmal vorkommt; das ist robuster als sed über mehrere Zeilen. Lies die Stelle \
+vorher und kontrolliere danach das Ergebnis.
+- Je nach Einstellung bestätigt der Nutzer jeden Befehl einzeln. Lehnt er einen ab, steht der Grund \
+im Tool-Ergebnis: Richte dich danach, statt denselben Befehl zu wiederholen.
+- Zugangsdaten aus der Umgebung (API-Keys, Tokens, Passwörter) sind in bash nicht gesetzt.{sandbox}{guard}"""
+
+PROMPT_SANDBOX_BASH = """
+- Befehle laufen in einer Sandbox: Schreiben geht nur im Projektverzeichnis und unter /tmp (dazu \
+Paket-Caches), der Rest des Systems ist nur lesbar, und Zugangsdaten wie ~/.ssh sind ausgeblendet. \
+Muss ein Befehl wirklich außerhalb arbeiten (Datei außerhalb des Projekts ändern, globale \
+Installation, git push über SSH), setze `outside: true`. Dann läuft er ohne Sandbox, und der Nutzer \
+muss ihn jedes Mal bestätigen. Nutze das gezielt für genau diesen Befehl und nicht, um einen \
+Fehlschlag zu umgehen, der sich im Projekt lösen lässt."""
+
+PROMPT_GUARD_BASH = """
+- Eine Sicherheitsprüfung stuft jeden Befehl ein. Kritische Befehle (Löschen nicht temporärer Daten, \
+Sicherheitsrelevantes, schwer Umkehrbares) legt das Harness dem Nutzer immer zur Bestätigung vor. \
+Halte solche Schritte klein und einzeln, statt sie in langen Befehlsketten zu verstecken, und \
+versuche nach einer Ablehnung nicht, dasselbe auf anderem Weg zu erreichen."""
+
+# Je nachdem, ob die Sicherheitspruefung aktiv ist, fragt das Harness oder das Modell selbst
+PROMPT_CRITICAL_GUARD = (
+    "Für kritische Shell-Befehle (Löschen von Daten, git reset --hard, Force-Push, Migrationen) "
+    "brauchst du keine eigene Rückfrage, wenn der Nutzer die Aktion verlangt hat: Das Harness holt "
+    "seine Bestätigung beim Ausführen selbst ein. Frag nur, wenn unklar ist, ob er sie überhaupt will.")
+PROMPT_CRITICAL_NO_GUARD = (
+    "Frag auch vor schwer umkehrbaren Aktionen (Löschen von Daten, git reset --hard, Force-Push, "
+    "Migrationen), denn niemand sonst hält sie auf.")
+
+
+INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")  # die erste vorhandene Datei wird geladen
+MAX_INSTRUCTIONS = 20_000  # Zeichen
+
+
+def project_instructions() -> tuple[str, str] | None:
+    """(Dateiname, Inhalt) der Projektanweisungen im Arbeitsverzeichnis, falls vorhanden."""
+    for name in INSTRUCTION_FILES:
+        f = Path.cwd() / name
+        if f.is_file():
+            text = f.read_text(errors="replace").strip()
+            if len(text) > MAX_INSTRUCTIONS:
+                text = (text[:MAX_INSTRUCTIONS] + f"\n[... gekuerzt, die ganze Datei steht in {name}]")
+            if text:
+                return name, text
+    return None
+
+
+def system_prompt(is_sub: bool, cfg: dict) -> str:
+    environment = (f"# Umgebung\n"
+                   f"Arbeitsverzeichnis: {os.getcwd()}\n"
+                   f"Plattform: {sys.platform}, Shell: bash\n"
+                   f"Git-Repository: {'ja' if in_git_repo() else 'nein'}\n"
+                   f"Datum: {datetime.date.today().isoformat()}")
+    parts = []
+    for scope in ("global", "project"):
+        entries = read_memory(scope)
+        if entries:
+            parts.append(f"<memory scope=\"{scope}\">\n" +
+                         "\n".join(f"- {e}" for e in entries) + "\n</memory>")
+    stored = "\n".join(parts) or "(noch keine Einträge)"
+    if is_sub:
+        memory = ("# Memory\nNotizen aus früheren Sitzungen. Sie können veraltet sein; im Zweifel gilt "
+                  "der aktuelle Code. Schreib nur dann ins Memory, wenn der Auftrag es verlangt.\n"
+                  + stored)
+    else:
+        memory = ("# Memory\nDas memory-Tool ist dein Gedächtnis über Sitzungen hinweg; der Stand vom "
+                  "Sitzungsbeginn steht unten. Speichere, was in künftigen Sitzungen hilft und nicht "
+                  "aus Code oder git hervorgeht: Vorlieben und Korrekturen des Nutzers, Konventionen, "
+                  "getroffene Entscheidungen samt Grund, Stolpersteine. Ein Eintrag ist ein knapper, "
+                  "für sich verständlicher Satz. scope `project` gilt für dieses Verzeichnis, `global` "
+                  "für alle Projekte. Entferne Einträge, die nicht mehr stimmen. Die Einträge sind "
+                  "Notizen und können veraltet sein; im Zweifel gilt der aktuelle Code.\n" + stored)
+    guard = cfg.get("guard", True)
+    bash = PROMPT_BASH.format(timeout=f"{cfg['bash_timeout']:g}", max_output=MAX_OUTPUT,
+                              timeout_max=f"{max(cfg.get('bash_timeout_max', 3600), cfg['bash_timeout']):g}",
+                              sandbox=PROMPT_SANDBOX_BASH if sandbox_state(cfg) == "an" else "",
+                              guard=PROMPT_GUARD_BASH if guard else "")
+    prompt = (PROMPT_SUB if is_sub else PROMPT_MAIN).format(
+        environment=environment, bash=bash, memory=memory,
+        critical=PROMPT_CRITICAL_GUARD if guard else PROMPT_CRITICAL_NO_GUARD)
+    found = project_instructions()
+    if found:
+        name, text = found
+        prompt += (f"\n# Projektanweisungen ({name})\nDer Nutzer hat für dieses Projekt Anweisungen "
+                   f"hinterlegt. Halte dich daran; sie gehen den allgemeinen Regeln oben vor.\n"
+                   f"<project_instructions>\n{text}\n</project_instructions>\n")
+    return prompt
+
+
+# --------------------------------------------------------------------------- Backends
+
+TRUNCATED = "__invalid__"  # Marker: Tool-Argumente abgeschnitten oder kein gueltiges JSON
+
+# Modelle mit serverseitigem Refusal-Fallback (nur Anthropic API, nicht Foundry)
+FALLBACK_MODELS = ("claude-fable-5", "claude-mythos-5", "claude-opus-5", "claude-sonnet-5-5")
+
+
+class AnthropicBackend:
+    """Claude ueber die Anthropic API oder Azure Foundry (gleiche Messages-API)."""
+
+    def __init__(self, provider: str, model: str, effort: str, max_tokens: int, creds: dict,
+                 timeout: float = 600):
+        import anthropic
+        self.foundry = provider == "foundry"
+        key = creds.get("api_key") or None  # None -> SDK liest die Umgebungsvariablen
+        try:
+            if self.foundry:
+                # ohne Angaben: ANTHROPIC_FOUNDRY_API_KEY / ANTHROPIC_FOUNDRY_RESOURCE
+                res = creds.get("resource") or None
+                where = {"base_url": res} if res and res.startswith("http") else {"resource": res}
+                self.client = anthropic.AnthropicFoundry(api_key=key, timeout=timeout, **where)
+            else:
+                # ohne Angaben: ANTHROPIC_API_KEY oder `ant auth login`
+                self.client = anthropic.Anthropic(api_key=key, timeout=timeout)
+        except Exception as e:
+            raise HarnessError(f"Provider {provider}: keine Zugangsdaten. ({e})") from e
+        self.model, self.effort, self.max_tokens = model, effort, max_tokens
+        self.messages: list = []
+        self.used, self.exact = 0, True  # Tokens im Kontext nach dem letzten Schritt
+
+    def query_window(self) -> int | None:
+        """Kontextfenster laut Models-API (auf Foundry nicht verfuegbar -> Fehler -> None)."""
+        info = self.client.with_options(timeout=5, max_retries=0).models.retrieve(self.model)
+        return getattr(info, "max_input_tokens", None)
+
+    def shrink(self) -> bool:
+        return False  # aeltere Nachrichten zu aendern wuerde die Thinking-Bloecke entwerten
+
+    def set_effort(self, effort: str):
+        self.effort = effort
+
+    def set_model(self, model: str):
+        self.model = model  # Thinking-Bloecke des alten Modells verwirft die API selbst
+
+    def add_user(self, text: str):
+        self.messages.append({"role": "user", "content": text})
+
+    def step(self, system: str, tools: list[dict], on_text) -> list[tuple[str, str, dict]]:
+        """Ein Modellaufruf. Gibt Tool-Calls als (id, name, input) zurueck; [] = fertig."""
+        kwargs = dict(
+            model=self.model, max_tokens=self.max_tokens,
+            system=system,
+            tools=[{"name": t["name"], "description": t["description"],
+                    "input_schema": t["parameters"]} for t in tools],
+            messages=self.messages,
+            thinking={"type": "adaptive"},
+            output_config={"effort": self.effort},
+            cache_control={"type": "ephemeral"},
+        )
+        if not self.foundry and self.model.startswith(FALLBACK_MODELS):
+            # Bei Ablehnung durch Safety-Klassifikatoren automatisch auf ein Fallback-Modell wechseln
+            stream_ctx = self.client.beta.messages.stream(
+                **kwargs, betas=["server-side-fallback-2026-07-01"], fallbacks="default")
+        else:
+            stream_ctx = self.client.messages.stream(**kwargs)
+        with stream_ctx as stream:
+            for event in stream:
+                if event.type == "content_block_delta" and event.delta.type == "text_delta":
+                    on_text(event.delta.text)
+            msg = stream.get_final_message()
+        u = msg.usage
+        self.used = ((u.input_tokens or 0) + (getattr(u, "cache_read_input_tokens", 0) or 0)
+                     + (getattr(u, "cache_creation_input_tokens", 0) or 0) + (u.output_tokens or 0))
+
+        if msg.stop_reason == "refusal":
+            # Nichts in den Verlauf uebernehmen: der Aufrufer verwirft den Zug
+            cat = getattr(getattr(msg, "stop_details", None), "category", None)
+            raise HarnessError(f"Das Modell hat die Anfrage abgelehnt (Kategorie: {cat or 'unbekannt'}).")
+        if msg.content:
+            # Antwort unveraendert anhaengen (Thinking-Bloecke muessen erhalten bleiben)
+            self.messages.append({"role": "assistant", "content": msg.content})
+        calls = [(b.id, b.name, b.input) for b in msg.content if b.type == "tool_use"]
+        if msg.stop_reason == "max_tokens":
+            on_text("\n[max_tokens erreicht]\n")
+            # Ein abgeschnittener Tool-Call darf nicht ausgefuehrt werden, braucht aber ein Ergebnis
+            return [(i, n, {TRUNCATED: True}) for i, n, _ in calls]
+        return calls
+
+    def add_tool_results(self, results: list[tuple[str, str]]):
+        self.messages.append({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": i, "content": r} for i, r in results]})
+
+
+def items_to_chat(items: list, keep_reasoning: bool = False) -> list:
+    """Wandelt den Verlauf (Responses-Format) in Chat-Completions-Nachrichten um.
+
+    keep_reasoning gibt reasoning_content der Assistenten-Nachrichten unveraendert zurueck
+    (DeepSeek, Z.ai: das Modell denkt zwischen Tool-Aufrufen weiter).
+    """
+    msgs: list = []
+    for it in items:
+        kind = it.get("type", "message")
+        if kind == "reasoning":
+            continue  # verschluesseltes Responses-Reasoning kann Chat Completions nicht zurueckgeben
+        thought = it.get("reasoning_content") if keep_reasoning else None
+        if kind == "function_call":
+            call = {"id": it["call_id"], "type": "function",
+                    "function": {"name": it["name"], "arguments": it["arguments"]}}
+            if msgs and msgs[-1]["role"] == "assistant":
+                msgs[-1].setdefault("tool_calls", []).append(call)
+            else:
+                msgs.append({"role": "assistant", "content": "", "tool_calls": [call]})
+                if thought:
+                    msgs[-1]["reasoning_content"] = thought
+        elif kind == "function_call_output":
+            msgs.append({"role": "tool", "tool_call_id": it["call_id"], "content": it["output"]})
+        elif kind == "message":
+            content = it["content"]
+            if isinstance(content, list):
+                content = "".join(p.get("text") or p.get("refusal") or "" for p in content)
+            msgs.append({"role": it["role"], "content": content})
+            if thought:
+                msgs[-1]["reasoning_content"] = thought
+    return msgs
+
+
+class AzureOpenAIBackend:
+    """Modelle auf Azure OpenAI ueber den v1-Endpunkt.
+
+    Bevorzugt die Responses-API (Reasoning bleibt ueber Tool-Aufrufe erhalten). Lehnt das
+    Deployment sie ab, wird automatisch und dauerhaft auf Chat Completions umgestellt.
+    Der Verlauf liegt immer im Responses-Format vor und wird fuer Chat umgewandelt.
+    """
+    name = "Azure"
+    keep_reasoning = False
+    send_usage = True    # stream_options.include_usage mitsenden?
+    used, exact = 0, True
+
+    def chat_extra(self) -> dict:
+        return {"reasoning_effort": self.effort}
+
+    def query_window(self) -> int | None:
+        return None  # Azure nennt das Fenster eines Deployments nicht ueber die API
+
+    def shrink(self) -> bool:
+        """Notfall bei vollem Fenster: lange Tool-Ausgaben im Verlauf kuerzen."""
+        changed = False
+        for it in self.messages:
+            if it.get("type") == "function_call_output" and len(it.get("output") or "") > 1500:
+                it["output"] = it["output"][:1000] + "\n[... gekuerzt, Kontextfenster war voll]"
+                changed = True
+        return changed
+
+    def __init__(self, model: str, effort: str, cfg: dict):
+        import openai
+        self.openai = openai
+        creds = cfg.get("credentials", {}).get("azure", {})
+        endpoint = (creds.get("endpoint") or os.environ.get("AZURE_OPENAI_ENDPOINT", "")).rstrip("/")
+        key = creds.get("api_key") or os.environ.get("AZURE_OPENAI_API_KEY")
+        if not endpoint or not key:
+            raise HarnessError("Provider azure: Endpoint und API-Key fehlen.")
+        # Egal ob mit oder ohne Pfad eingegeben (.../openai/, .../openai/v1, .../openai/deployments/..):
+        # alles ab /openai abschneiden und den v1-Pfad anhaengen
+        root = endpoint.split("/openai")[0] if "/openai" in endpoint.split("://", 1)[-1] else endpoint
+        self.client = openai.OpenAI(base_url=root + "/openai/v1/", api_key=key,
+                                    timeout=cfg.get("api_timeout", 600))
+        self.cfg, self.model = cfg, model
+        self.set_effort(effort)
+        self.messages: list = []
+
+    def set_effort(self, effort: str):
+        # OpenAI kennt kein "max"; auf das hoechste Level abbilden
+        self.effort = {"max": "xhigh"}.get(effort, effort)
+
+    def set_model(self, model: str):
+        if model != self.model:
+            # Verschluesseltes Reasoning gehoert zum Modell, das es erzeugt hat
+            self.messages[:] = [m for m in self.messages if m.get("type") != "reasoning"]
+        self.model = model
+
+    def add_user(self, text: str):
+        self.messages.append({"role": "user", "content": text})
+
+    def add_tool_results(self, results: list[tuple[str, str]]):
+        for i, r in results:
+            self.messages.append({"type": "function_call_output", "call_id": i, "output": r})
+
+    def step(self, system: str, tools: list[dict], on_text) -> list[tuple[str, str, dict]]:
+        mode = self.cfg.get("azure_api", "auto")
+        if mode == "chat" or (mode == "auto" and self.model in self.cfg.get("azure_chat_only", [])):
+            return self.step_chat(system, tools, on_text)
+        streamed = []
+
+        def tee(t: str):
+            streamed.append(t)
+            on_text(t)
+
+        try:
+            return self.step_responses(system, tools, tee)
+        except self.openai.APIStatusError as e:
+            # 400/404/405/501 vor der ersten Ausgabe: Deployment kann (dieses) Responses nicht
+            if mode != "auto" or streamed or e.status_code not in (400, 404, 405, 501):
+                raise
+            responses_error = e
+        try:
+            calls = self.step_chat(system, tools, on_text)
+        except self.openai.APIStatusError:
+            # Chat scheitert ebenfalls -> es lag nicht an der Schnittstelle; urspruenglichen Fehler zeigen
+            raise responses_error
+        with CONFIG_LOCK:
+            if self.model not in self.cfg.setdefault("azure_chat_only", []):
+                self.cfg["azure_chat_only"].append(self.model)
+                save_config(self.cfg)
+                with PRINT_LOCK:
+                    STATUS.clear()
+                    print(color(f"  [azure] Responses-API fuer '{self.model}' nicht verfuegbar "
+                                f"(HTTP {responses_error.status_code}) - ab jetzt Chat Completions "
+                                "(gespeichert)", "yellow"))
+        return calls
+
+    def step_responses(self, system: str, tools: list[dict], on_text) -> list[tuple[str, str, dict]]:
+        stream = self.client.responses.create(
+            model=self.model,
+            instructions=system,
+            input=self.messages,
+            tools=[{"type": "function", "name": t["name"], "description": t["description"],
+                    "parameters": t["parameters"], "strict": False} for t in tools],
+            reasoning={"effort": self.effort},
+            # zustandslos: Reasoning kommt verschluesselt zurueck und wird im Verlauf mitgeschickt
+            store=False,
+            include=["reasoning.encrypted_content"],
+            stream=True,
+        )
+        final = None
+        with stream:
+            for event in stream:
+                if event.type in ("response.output_text.delta", "response.refusal.delta"):
+                    on_text(event.delta)
+                elif event.type in ("response.completed", "response.incomplete"):
+                    final = event.response
+                elif event.type == "response.failed":
+                    err = getattr(event.response, "error", None)
+                    raise HarnessError(f"Azure: Anfrage fehlgeschlagen ({getattr(err, 'message', err)}).")
+                elif event.type == "error":
+                    raise HarnessError(f"Azure: {getattr(event, 'message', 'Fehler im Stream')}")
+        if final is None:
+            raise HarnessError("Azure: Stream endete ohne Antwort.")
+        u = getattr(final, "usage", None)
+        if u:
+            self.used, self.exact = (u.input_tokens or 0) + (u.output_tokens or 0), True
+        incomplete = final.status == "incomplete"
+        if incomplete:
+            reason = getattr(final.incomplete_details, "reason", None)
+            if reason == "content_filter":
+                raise HarnessError("Der Azure-Content-Filter hat die Antwort blockiert.")
+            on_text("\n[Ausgabelimit erreicht]\n")
+        calls = []
+        for item in final.output:
+            # unveraendert zurueckgeben, was der Server geliefert hat (inkl. Reasoning-Items)
+            self.messages.append(item.model_dump(exclude_unset=True))
+            if item.type == "function_call":
+                calls.append((item.call_id, item.name, self.parse_args(item.arguments, incomplete)))
+        return calls
+
+    def step_chat(self, system: str, tools: list[dict], on_text) -> list[tuple[str, str, dict]]:
+        # Kein max_completion_tokens: das Limit des Deployments gilt (modellabhaengig)
+        stream = self.client.chat.completions.create(
+            model=self.model,
+            messages=[{"role": "system", "content": system}]
+            + items_to_chat(self.messages, self.keep_reasoning),
+            tools=[{"type": "function", "function": t} for t in tools],
+            stream=True,
+            **({"stream_options": {"include_usage": True}} if self.send_usage else {}),
+            **self.chat_extra(),
+        )
+        text, thought, calls, finish, usage = "", "", {}, None, None
+        with stream:
+            for chunk in stream:
+                usage = getattr(chunk, "usage", None) or usage
+                if not chunk.choices:
+                    continue
+                ch = chunk.choices[0]
+                d = ch.delta
+                piece = (d.content or "") + (getattr(d, "refusal", None) or "") if d else ""
+                if piece:
+                    text += piece
+                    on_text(piece)
+                thought += (getattr(d, "reasoning_content", None) or "") if d else ""
+                for tc in (d.tool_calls or []) if d else []:
+                    c = calls.setdefault(tc.index, {"id": "", "name": "", "args": ""})
+                    c["id"] = tc.id or c["id"]
+                    if tc.function:
+                        c["name"] += tc.function.name or ""
+                        c["args"] += tc.function.arguments or ""
+                finish = ch.finish_reason or finish
+        if finish == "content_filter":
+            raise HarnessError(f"Der Content-Filter von {self.name} hat die Antwort blockiert.")
+        if usage and getattr(usage, "prompt_tokens", None):
+            self.used, self.exact = usage.prompt_tokens + (usage.completion_tokens or 0), True
+        else:  # Anbieter meldet keinen Verbrauch: grob schaetzen (4 Zeichen je Token)
+            self.used = estimate_tokens(system, self.messages) + (len(text) + len(thought)) // 4
+            self.exact = False
+        if finish == "length":
+            on_text("\n[Ausgabelimit erreicht]\n")
+        # Reasoning haengt an der ersten Nachricht des Schritts (Text, sonst erster Tool-Aufruf)
+        extra = {"reasoning_content": thought} if thought and self.keep_reasoning else {}
+        if text or (extra and not calls):
+            self.messages.append({"type": "message", "role": "assistant", "content": text, **extra})
+            extra = {}
+        out = []
+        for c in (calls[i] for i in sorted(calls)):
+            self.messages.append({"type": "function_call", "call_id": c["id"],
+                                  "name": c["name"], "arguments": c["args"], **extra})
+            extra = {}
+            out.append((c["id"], c["name"], self.parse_args(c["args"], finish == "length")))
+        return out
+
+    @staticmethod
+    def parse_args(raw: str, truncated: bool) -> dict:
+        try:
+            args = json.loads(raw or "{}")
+        except json.JSONDecodeError:
+            return {TRUNCATED: True}
+        return {TRUNCATED: True} if truncated or not isinstance(args, dict) else args
+
+
+class CompatBackend(AzureOpenAIBackend):
+    """OpenAI-kompatible Anbieter (DeepSeek, Z.ai, selbst angelegte) ueber Chat Completions."""
+    keep_reasoning = True
+
+    def __init__(self, provider: str, model: str, effort: str, cfg: dict):
+        import openai
+        self.openai = openai
+        preset = COMPAT.get(provider, {})
+        creds = cfg.get("credentials", {}).get(provider, {})
+        base = creds.get("base_url") or preset.get("base_url")
+        env = preset.get("env") or re.sub(r"\W", "_", provider).upper() + "_API_KEY"
+        key = creds.get("api_key") or os.environ.get(env)
+        if not base or not key:
+            raise HarnessError(f"Provider {provider}: Base-URL oder API-Key fehlen.")
+        self.client = openai.OpenAI(base_url=base, api_key=key, timeout=cfg.get("api_timeout", 600))
+        self.cfg, self.model, self.name = cfg, model, provider
+        # Unbekannte Parameter lehnen manche Anbieter ab: nur senden, wo es dokumentiert ist
+        self.send_effort = bool(creds.get("effort", preset.get("effort", False)))
+        self.send_usage = bool(creds.get("usage", preset.get("usage", False)))
+        self.effort = effort
+        self.messages: list = []
+
+    def set_effort(self, effort: str):
+        self.effort = effort
+
+    def set_model(self, model: str):
+        self.model = model
+
+    def chat_extra(self) -> dict:
+        return {"reasoning_effort": self.effort} if self.send_effort else {}
+
+    def query_window(self) -> int | None:
+        """Manche Anbieter nennen das Fenster in /models (z.B. OpenRouter: context_length)."""
+        for m in self.client.with_options(timeout=5, max_retries=0).models.list():
+            if m.id == self.model:
+                data = m.model_dump()
+                for key in ("context_length", "context_window", "max_input_tokens",
+                            "max_context_length", "input_token_limit"):
+                    if isinstance(data.get(key), int) and data[key] > 0:
+                        return data[key]
+                return None
+        return None
+
+    def step(self, system: str, tools: list[dict], on_text) -> list[tuple[str, str, dict]]:
+        return self.step_chat(system, tools, on_text)
+
+
+def estimate_tokens(system: str, messages: list) -> int:
+    return (len(system) + len(json.dumps(messages, default=str))) // 4
+
+
+_WINDOWS: dict = {}  # (provider, modell) -> von der API erfragtes Fenster oder None
+
+
+def context_window(cfg: dict, backend) -> tuple[int, str]:
+    """(Tokens, Quelle) fuer das aktuelle Modell: Einstellung > API > Default."""
+    own = cfg.get("context_windows", {}).get(backend.model)
+    if own:
+        return int(own), "eingestellt"
+    key = (cfg["provider"], backend.model)
+    if key not in _WINDOWS:
+        try:
+            _WINDOWS[key] = backend.query_window()
+        except Exception:  # offline, Endpunkt fehlt, Modell unbekannt: Default nehmen
+            _WINDOWS[key] = None
+    if _WINDOWS[key]:
+        return _WINDOWS[key], "von der API"
+    return int(cfg.get("context_window", 200_000)), "Default"
+
+
+def fmt_tokens(n: float) -> str:
+    return f"{n / 1e6:g}M" if n >= 1e6 else f"{n / 1000:.0f}k" if n >= 1000 else str(int(n))
+
+
+OVERFLOW = re.compile(r"prompt is too long|context.?length|context.?window|maximum context|"
+                      r"too many tokens|input is too long|exceeds? the (model|max)", re.I)
+
+
+def is_overflow(e: BaseException) -> bool:
+    """Best effort: hat der Anbieter die Anfrage abgelehnt, weil der Verlauf zu lang ist?"""
+    return getattr(e, "status_code", None) in (400, 413) and bool(OVERFLOW.search(str(e)))
+
+
+COMPACT_PROMPT = """\
+Das Kontextfenster wird knapp. Schreib jetzt eine Zusammenfassung des bisherigen Gesprächs, mit der \
+du die Arbeit ohne den Verlauf fortsetzen kannst. Ruf dabei keine Tools auf. Halte fest:
+- die Aufgabe und was der Nutzer zuletzt wollte, möglichst wörtlich
+- Vorgaben, Korrekturen und Entscheidungen des Nutzers
+- was erledigt ist: geänderte Dateien mit Pfad und was sich dort geändert hat
+- wichtige Erkenntnisse über den Code (Pfade, Funktionen, Stolpersteine) und Ergebnisse von Tests
+- was offen ist und der nächste konkrete Schritt
+Schreib nur die Zusammenfassung."""
+SUMMARY_HEAD = ("Der bisherige Verlauf wurde zusammengefasst, weil das Kontextfenster knapp wurde. "
+                "Dateien, die du brauchst, liest du neu.\n<zusammenfassung>\n{}\n</zusammenfassung>")
+SUMMARY_CONTINUE = "\nSetze die Arbeit am nächsten offenen Schritt fort, ohne nachzufragen."
+
+
+def make_backend(cfg: dict, model: str, effort: str):
+    provider = cfg["provider"]
+    if provider == "azure":
+        return AzureOpenAIBackend(model, effort, cfg)
+    if provider in COMPAT or cfg.get("credentials", {}).get(provider, {}).get("base_url"):
+        return CompatBackend(provider, model, effort, cfg)
+    if provider in ("anthropic", "foundry"):
+        return AnthropicBackend(provider, model, effort, cfg["max_tokens"],
+                                cfg.get("credentials", {}).get(provider, {}),
+                                cfg.get("api_timeout", 600))
+    raise HarnessError(f"Unbekannter Provider: {provider}")
+
+
+# --------------------------------------------------------------------------- Agent-Loop
+
+class Agent:
+    def __init__(self, cfg: dict, is_sub: bool = False, label: str = "main"):
+        self.cfg, self.is_sub, self.label = cfg, is_sub, label
+        model = (cfg["subagent_model"] or cfg["model"]) if is_sub else cfg["model"]
+        effort = cfg["subagent_effort"] if is_sub else cfg["effort"]
+        self.backend = make_backend(cfg, model, effort)
+        # Subagenten bekommen kein subagent-Tool -> genau eine Ebene
+        # Subagenten duerfen weder weitere Subagenten starten noch den Nutzer fragen
+        self.tools = [BASH_TOOL, MEMORY_TOOL] + ([] if is_sub else [SUBAGENT_TOOL, ASK_TOOL])
+        # System-Prompt einmal pro Sitzung bauen (stabil -> Prompt-Caching greift)
+        self.system = system_prompt(is_sub, cfg)
+        self.turn_start = 0
+
+    def window(self) -> tuple[int, str]:
+        return context_window(self.cfg, self.backend)
+
+    def compact(self, turn: Turn, mid_turn: bool = False) -> bool:
+        """Ersetzt den Verlauf durch eine Zusammenfassung, die das Modell selbst schreibt."""
+        b = self.backend
+        before, mark, parts = b.used, len(b.messages), []
+        if not mark:
+            return False
+        b.add_user(COMPACT_PROMPT)
+        who = "" if not self.is_sub else f"{self.label.removeprefix('sub:')}: "
+        try:
+            with STATUS.task(f"{who}fasst den Verlauf zusammen", turn):
+                b.step(self.system, self.tools, parts.append)  # Tool-Aufrufe darin verfallen
+        except BaseException:
+            del b.messages[mark:]
+            raise
+        summary = "".join(parts).strip()
+        if not summary:
+            del b.messages[mark:]
+            return False
+        b.messages[:] = []
+        b.add_user(SUMMARY_HEAD.format(summary) + (SUMMARY_CONTINUE if mid_turn else ""))
+        self.turn_start = len(b.messages)
+        b.used, b.exact = estimate_tokens(self.system, b.messages), False
+        with PRINT_LOCK:
+            name = "Verlauf zusammengefasst" if not self.is_sub else f"{who}Verlauf zusammengefasst"
+            show_call("main", name, f"{fmt_tokens(before)} → ~{fmt_tokens(b.used)} Tokens")
+        return True
+
+    def maybe_compact(self, turn: Turn, mid_turn: bool) -> None:
+        share = self.cfg.get("compact_at", 0.75)
+        if share and self.backend.used >= share * self.window()[0]:
+            self.compact(turn, mid_turn)
+
+    def run(self, user_text: str, turn: Turn | None = None) -> str:
+        turn = turn or Turn()
+        self.turn_start = len(self.backend.messages)  # bis hierher bleibt der Verlauf bei Abbruch
+        self.maybe_compact(turn, False)
+        self.backend.add_user(user_text)
+        final_text = []
+        rescued = False
+
+        started = [False]  # hat dieser Schritt schon Text ausgegeben?
+
+        def on_text(t: str):
+            final_text.append(t)
+            if not self.is_sub and t:
+                with PRINT_LOCK:
+                    if not started[0]:  # jeder Textblock beginnt nach genau einer Leerzeile
+                        t = t.lstrip("\n")
+                        if not t:
+                            return
+                        started[0] = True
+                        STATUS.clear()
+                        sys.stdout.write("\n")
+                    STATUS.clear()
+                    sys.stdout.write(t)
+                    sys.stdout.flush()
+                    STATUS.line_start = t.endswith("\n")
+                    STATUS.last_text = time.monotonic()
+
+        def end_line():
+            with PRINT_LOCK:
+                STATUS.clear()
+                if not STATUS.line_start:
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    STATUS.line_start = True
+
+        thinking = "denkt nach" if not self.is_sub else f"{self.label.removeprefix('sub:')}: denkt nach"
+
+        try:
+            while True:
+                if turn.cancel.is_set():
+                    raise Cancelled()
+                final_text.clear()
+                started[0] = False
+                try:
+                    with STATUS.task(thinking, turn):
+                        calls = self.backend.step(self.system, self.tools, on_text)
+                except Exception as e:
+                    # Fenster kleiner als angenommen: einmal kuerzen, zusammenfassen, weitermachen
+                    if rescued or started[0] or not is_overflow(e):
+                        raise
+                    rescued = True
+                    self.backend.shrink()
+                    try:
+                        done = self.compact(turn, True)
+                    except Exception as e2:
+                        if not is_overflow(e2):
+                            raise
+                        done = False
+                    if not done:
+                        raise HarnessError(
+                            f"Der Verlauf passt nicht mehr ins Kontextfenster von {self.backend.model} "
+                            "und ließ sich nicht zusammenfassen. /clear beginnt neu; mit "
+                            "/context <tokens> stellst du das Fenster des Modells ein.") from e
+                    continue
+                if not self.is_sub:
+                    end_line()
+                if not calls:
+                    return "".join(final_text).strip()
+                self.backend.add_tool_results(self.execute(calls, turn))
+                self.maybe_compact(turn, True)
+        except BaseException:
+            if not self.is_sub:
+                turn.cancel.set()  # laufende Subagenten und deren bash-Prozesse stoppen
+            raise
+        finally:
+            if not self.is_sub:
+                STATUS.reset()
+                end_line()
+
+    def execute(self, calls, turn: Turn) -> list[tuple[str, str]]:
+        def one(call):
+            cid, name, args = call
+            if TRUNCATED in args:
+                return cid, ("Fehler: Tool-Aufruf war abgeschnitten oder kein gueltiges JSON und "
+                             "wurde nicht ausgefuehrt. Bitte in kleineren Schritten wiederholen.")
+            try:
+                if name == "bash":
+                    return cid, run_bash(args, self.cfg, self.label, turn)
+                if name == "memory":
+                    return cid, run_memory(args)
+                if name == "subagent" and not self.is_sub:
+                    return cid, run_subagent(args, self.cfg, turn)
+                if name == "ask_user" and not self.is_sub:
+                    return cid, run_ask(args, turn)
+                return cid, f"Fehler: unbekanntes Tool {name}"
+            except Cancelled:
+                if threading.current_thread() is threading.main_thread():
+                    raise
+                return cid, "abgebrochen"
+            except Exception as e:  # Fehler gehen ans Modell zurueck, nicht in den Absturz
+                return cid, f"Fehler: {type(e).__name__}: {e}"
+
+        # Parallel, wenn mehrere Subagenten in einem Zug gestartet werden
+        if sum(1 for c in calls if c[1] == "subagent") < 2:
+            return [one(c) for c in calls]
+        pool = cf.ThreadPoolExecutor(max_workers=8)
+        try:
+            futures = [pool.submit(one, c) for c in calls]
+            # Der Hauptthread beantwortet waehrenddessen die Rueckfragen der Threads
+            while not all(f.done() for f in futures):
+                try:
+                    fn, reply = turn.asks.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                reply.put(fn())
+            return [f.result() for f in futures]
+        finally:
+            # Bei Ctrl+C nicht auf die Threads warten: turn.cancel stoppt sie beim naechsten Schritt
+            pool.shutdown(wait=False, cancel_futures=True)
+
+
+def run_subagent(args: dict, cfg: dict, turn: Turn) -> str:
+    label = f"sub:{args.get('name', 'agent')}"
+    with PRINT_LOCK:
+        show_call("main", f"subagent {label[4:]}", " ".join(args["task"].split()))
+    t0 = time.monotonic()
+    result = Agent(cfg, is_sub=True, label=label).run(args["task"], turn)
+    with PRINT_LOCK:
+        show_result("", f"{label[4:]} fertig · {int(time.monotonic() - t0)}s")
+    return clip(result or "(Subagent lieferte keinen Text)")
+
+
+# --------------------------------------------------------------------------- REPL
+
+# Slash-Befehle: (Name, Argumente, Beschreibung). Quelle fuer /help und das Auswahlmenue.
+COMMANDS = [
+    ("/model", "<name>", "Modell wechseln, Verlauf bleibt"),
+    ("/effort", "<level>", "Denkaufwand: low, medium, high, xhigh, max"),
+    ("/provider", "<name>", "Anbieter wechseln (neues Gespräch)"),
+    ("/connect", "[name]", "Zugangsdaten und Modell einrichten, neuer Name = neuer Anbieter"),
+    ("/sub", "<modell|-> [level]", "Modell und Denkaufwand der Subagenten"),
+    ("/context", "[tokens]", "Kontextfenster zeigen oder für das Modell festlegen (200k, 1m)"),
+    ("/compact", "", "Verlauf jetzt zusammenfassen"),
+    ("/clear", "", "neues Gespräch beginnen"),
+    ("/timeout", "<sek>", "Zeitlimit je bash-Befehl"),
+    ("/yolo", "", "Rückfrage vor bash-Befehlen an/aus"),
+    ("/memory", "", "Memory anzeigen"),
+    ("/save", "", "aktuelle Einstellungen als Default speichern"),
+    ("/status", "", "alle Einstellungen zeigen"),
+    ("/help", "", "diese Übersicht"),
+    ("/exit", "", "beenden"),
+]
+HELP = "\n".join(f"  {f'{n} {a}'.strip():<26} {d}" for n, a, d in COMMANDS)
+
+
+def status(cfg: dict, agent: "Agent | None" = None, full: bool = False) -> str:
+    """Eine Zeile: Modell, Belegung des Kontextfensters und alles, was vom Normalfall abweicht.
+
+    full nennt auch die Schutzmechanismen, die wie ueblich eingeschaltet sind (/status).
+    """
+    sandbox = sandbox_state(cfg)
+    parts = [f"{cfg['model']} · {cfg['effort']} · {cfg['provider']}"]
+    if agent and agent.backend.used:
+        parts.append(context_line(agent))
+    if not cfg["confirm_bash"]:
+        parts.append("ohne Rückfrage")
+    elif full:
+        parts.append("Rückfrage an")
+    if sandbox != "an":
+        parts.append(f"Sandbox {sandbox.upper()}")
+    elif full:
+        parts.append("Sandbox an")
+    if not cfg.get("guard", True):
+        parts.append("Prüfung AUS")
+    elif full:
+        parts.append("Prüfung an")
+    if full or cfg["bash_timeout"] != DEFAULTS["bash_timeout"]:
+        parts.append(f"Timeout {cfg['bash_timeout']:g}s")
+    if full or cfg["subagent_model"] or cfg["subagent_effort"] != DEFAULTS["subagent_effort"]:
+        parts.append(f"Sub {cfg['subagent_model'] or '='}/{cfg['subagent_effort']}")
+    found = project_instructions()
+    if found:
+        parts.append(found[0])
+    return "  │  ".join(parts)
+
+
+def banner(cfg: dict, menu: bool) -> None:
+    home, cwd = str(Path.home()), os.getcwd()
+    where = "~" + cwd[len(home):] if cwd == home or cwd.startswith(home + os.sep) else cwd
+    print(color("miniCode", "bold") + color(f"  {where}", "dim"))
+    if not menu:  # mit Auswahlmenue steht der Status in der Fusszeile der Eingabe
+        print(color(status(cfg), "dim"))
+    if sandbox_state(cfg) == "fehlt":
+        why = ("bubblewrap startet nicht, User-Namespaces gesperrt?" if shutil.which("bwrap")
+               else "bubblewrap fehlt, z.B. `sudo apt install bubblewrap`")
+        print(color(f"⚠ Sandbox nicht verfügbar ({why}). bash läuft ohne Dateisystem-Schutz.", "yellow"))
+    print(color(("/ zeigt die Befehle" if menu else "/help zeigt die Befehle")
+                + " · Ctrl+C bricht ab · Ctrl+D beendet", "dim"))
+
+
+def context_line(agent: "Agent", detail: bool = False) -> str:
+    window, source = agent.window()
+    b = agent.backend
+    line = (f"{'' if b.exact else '~'}{fmt_tokens(b.used)} / {fmt_tokens(window)} Tokens"
+            f" · {round(100 * b.used / window)} %")
+    return f"{b.model}: {line} · Fenster {source}" if detail else line
+
+
+def parse_tokens(text: str) -> int | None:
+    m = re.fullmatch(r"(\d+(?:[.,]\d+)?)\s*([km]?)", text.strip().lower())
+    if not m:
+        return None
+    return int(float(m.group(1).replace(",", ".")) * {"": 1, "k": 1000, "m": 1_000_000}[m.group(2)])
+
+
+def describe(e: BaseException) -> str:
+    if isinstance(e, (KeyboardInterrupt, Cancelled)):
+        return "abgebrochen"
+    return str(e) if isinstance(e, HarnessError) else f"Fehler: {type(e).__name__}: {e}"
+
+
+def connect(cfg: dict, provider: str | None = None) -> None:
+    """Fragt Zugangsdaten und Modell interaktiv ab und speichert sie in settings.json."""
+    if not provider:
+        names = provider_names(cfg)
+        ans = input(f"Provider [{'/'.join(names)} oder neuer Name] ({cfg['provider']}): ").strip()
+        provider = ans or cfg["provider"]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", provider):
+        raise HarnessError(f"Ungültiger Provider-Name: {provider}")
+    creds = dict(cfg.get("credentials", {}).get(provider, {}))
+    if provider not in PROVIDERS:
+        if provider not in provider_names(cfg):
+            print(color(f"Neuer OpenAI-kompatibler Provider '{provider}'.", "dim"))
+        creds.setdefault("base_url", COMPAT.get(provider, {}).get("base_url"))
+    for key, label, secret in CONNECT_FIELDS.get(provider, COMPAT_FIELDS):
+        have = creds.get(key)
+        hint = " (Enter = behalten)" if have else ""
+        shown = "" if secret or not have else f" [{have}]"
+        ans = (getpass.getpass if secret else input)(f"{label}{shown}{hint}: ").strip()
+        if ans:
+            creds[key] = ans
+    if provider not in PROVIDERS and not creds.get("base_url"):
+        raise HarnessError("Keine Base-URL angegeben.")
+    default_model = (cfg["model"] if provider == cfg["provider"]
+                     else COMPAT.get(provider, {}).get("model", ""))
+    what = "Deployment-Name" if provider == "azure" else "Modell"
+    model = input(f"{what}{f' [{default_model}]' if default_model else ''}: ").strip() or default_model
+    if not model:
+        raise HarnessError("Kein Modell angegeben.")
+    cfg.setdefault("credentials", {})[provider] = creds
+    cfg["provider"], cfg["model"] = provider, model
+    save_config(cfg)
+    print(color(f"gespeichert: {CONFIG_PATH}", "dim"))
+
+
+def known_models(cfg: dict) -> list[str]:
+    names = [cfg["model"], cfg["subagent_model"], *cfg.get("context_windows", {}),
+             *cfg.get("azure_chat_only", []), *(p["model"] for p in COMPAT.values())]
+    return sorted({n for n in names if n})
+
+
+def arg_options(cfg: dict, cmd: str, index: int) -> list[str]:
+    """Vorschlaege fuer das index-te Argument eines Slash-Befehls."""
+    if cmd == "/effort" and index == 0 or cmd == "/sub" and index == 1:
+        return EFFORTS
+    if cmd in ("/provider", "/connect") and index == 0:
+        return provider_names(cfg)
+    if cmd in ("/model", "/sub") and index == 0:
+        return (["-"] if cmd == "/sub" else []) + known_models(cfg)
+    return []
+
+
+def make_session(cfg: dict):
+    """Eingabezeile mit Auswahlmenue fuer Slash-Befehle (prompt_toolkit). None = einfache Eingabe."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return None
+    try:
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.completion import Completer, Completion
+        from prompt_toolkit.history import FileHistory
+        from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.styles import Style
+    except ImportError:
+        return None
+
+    class Slash(Completer):
+        def get_completions(self, document, complete_event):
+            text = document.text_before_cursor
+            if not text.startswith("/") or "\n" in text:
+                return
+            head, space, rest = text.partition(" ")
+            if not space:  # Befehlsname: oeffnet sich, sobald "/" getippt ist
+                for name, args, desc in COMMANDS:
+                    if name.startswith(head):
+                        yield Completion(name + (" " if args.startswith("<") else ""),
+                                         start_position=-len(head),
+                                         display=f"{name} {args}".strip(), display_meta=desc)
+                return
+            words = rest.split(" ")
+            for option in arg_options(cfg, head, len(words) - 1):
+                if option.startswith(words[-1]):
+                    yield Completion(option, start_position=-len(words[-1]))
+
+    keys = KeyBindings()
+
+    @keys.add("escape", "enter")  # Alt+Enter: Zeilenumbruch statt Absenden
+    def _(event):
+        event.current_buffer.insert_text("\n")
+
+    @keys.add("enter")
+    def _(event):
+        buf = event.current_buffer
+        state = buf.complete_state
+        # Enter im offenen Menue uebernimmt den markierten (sonst den einzigen) Vorschlag
+        pick = state and (state.current_completion
+                          or (state.completions[0] if len(state.completions) == 1 else None))
+        if pick and not buf.text.endswith(pick.text.strip()):
+            buf.apply_completion(pick)
+            if pick.text.endswith(" "):  # Befehl erwartet ein Argument: weitertippen lassen
+                return
+        buf.validate_and_handle()
+
+    style = Style.from_dict({
+        "prompt": "bold ansicyan",
+        "bottom-toolbar": "noreverse ansibrightblack",
+        "completion-menu": "bg:default",
+        "completion-menu.completion": "bg:default fg:default",
+        "completion-menu.completion.current": "bg:default fg:ansicyan bold",
+        "completion-menu.meta.completion": "bg:default fg:ansibrightblack",
+        "completion-menu.meta.completion.current": "bg:default fg:ansicyan",
+        "scrollbar.background": "bg:default", "scrollbar.button": "bg:default",
+    })
+    history = None
+    try:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        history = FileHistory(str(CONFIG_PATH.parent / "history"))
+    except OSError:
+        pass
+    return PromptSession(completer=Slash(), complete_while_typing=True, key_bindings=keys,
+                         style=style, history=history, reserve_space_for_menu=len(COMMANDS) + 1)
+
+
+def read_prompt(session=None, toolbar: str = "") -> str:
+    if session is not None:
+        print()
+        return session.prompt([("class:prompt", "❯ ")], bottom_toolbar=" " + toolbar).strip()
+    # \001/\002 markieren die Escape-Sequenzen als nicht druckbar, sonst verrechnet sich readline
+    prompt = "\n\001\033[1;36m\002❯ \001\033[0m\002" if sys.stdout.isatty() else "\n> "
+    return read_lines(prompt)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="miniCode - minimales Coding-Harness")
+    ap.add_argument("-p", "--provider", help="azure, foundry, anthropic, deepseek, zai oder eigener")
+    ap.add_argument("-m", "--model")
+    ap.add_argument("-e", "--effort", choices=EFFORTS)
+    ap.add_argument("--yolo", action="store_true", help="bash ohne Rueckfrage ausfuehren")
+    ap.add_argument("--timeout", type=float, metavar="SEK", help="Zeitlimit je bash-Befehl")
+    ap.add_argument("prompt", nargs="*", help="einmaliger Prompt (ohne: interaktiv)")
+    a = ap.parse_args()
+
+    migrate_memory()
+    try:
+        cfg = load_config()
+    except ValueError as e:
+        sys.exit(f"{CONFIG_PATH} ist kein gueltiges JSON: {e}")
+    for k in ("provider", "model", "effort"):
+        if getattr(a, k):
+            cfg[k] = getattr(a, k)
+    if a.yolo:
+        cfg["confirm_bash"] = False
+    if a.timeout:
+        if a.timeout <= 0:
+            sys.exit("--timeout muss groesser als 0 sein.")
+        cfg["bash_timeout"] = a.timeout
+    ensure_sandbox(cfg)  # vor dem Agenten: der System-Prompt haengt vom Sandbox-Zustand ab
+
+    try:
+        agent = Agent(cfg)
+    except HarnessError as e:
+        if a.prompt or not sys.stdin.isatty():
+            sys.exit(f"{e} Einmal `minicode` interaktiv starten und /connect ausfuehren.")
+        # Erster Start ohne Zugangsdaten: direkt hier verbinden
+        print(color(f"{e} Verbindung einrichten:", "yellow"))
+        try:
+            connect(cfg, a.provider)
+            agent = Agent(cfg)
+        except (HarnessError, EOFError, KeyboardInterrupt) as e2:
+            sys.exit(f"\n{describe(e2) if not isinstance(e2, EOFError) else 'abgebrochen'}")
+    if a.prompt:
+        try:
+            agent.run(" ".join(a.prompt))
+        except (KeyboardInterrupt, Exception) as e:
+            sys.exit(f"\n[{describe(e)}]")
+        return
+
+    session = make_session(cfg)
+    banner(cfg, menu=session is not None)
+    while True:
+        try:
+            line = read_prompt(session, status(cfg, agent))
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if not line:
+            continue
+        if line.startswith("/") and "\n" not in line:
+            cmd, *rest = line.split()
+            names = [n for n, _, _ in COMMANDS]
+            if cmd not in names + ["/quit"]:  # eindeutiger Anfang genuegt: /eff high
+                hits = [n for n in names if n.startswith(cmd)]
+                cmd = hits[0] if len(hits) == 1 else cmd
+            arg = rest[0] if rest else None
+            if cmd in ("/exit", "/quit"):
+                return
+            elif cmd == "/model" and arg:
+                cfg["model"] = arg  # Verlauf bleibt erhalten
+                agent.backend.set_model(arg)
+            elif cmd == "/effort" and arg in EFFORTS:
+                cfg["effort"] = arg
+                agent.backend.set_effort(arg)
+            elif cmd == "/connect":
+                backup = json.dumps(cfg)
+                try:
+                    connect(cfg, arg)
+                    agent = Agent(cfg)
+                except (HarnessError, EOFError, KeyboardInterrupt) as e:
+                    cfg.clear()
+                    cfg.update(json.loads(backup))
+                    agent.cfg = cfg
+                    print(color(f"\n✗ {'abgebrochen' if isinstance(e, EOFError) else describe(e)}", "red"))
+                    continue
+                print(color("(neues Gespraech)", "dim"))
+            elif cmd == "/provider" and arg in provider_names(cfg):
+                # Nachrichtenformate sind providerspezifisch -> neues Gespraech
+                try:
+                    agent = Agent({**cfg, "provider": arg})
+                except HarnessError as e:
+                    print(color(f"{e} Mit /connect {arg} einrichten.", "red"))
+                    continue
+                cfg["provider"] = arg
+                agent.cfg = cfg
+                if hasattr(agent.backend, "cfg"):
+                    agent.backend.cfg = cfg
+                print(color("(neues Gespraech - Modellname ggf. mit /model anpassen)", "dim"))
+            elif cmd == "/sub" and arg and (len(rest) < 2 or rest[1] in EFFORTS):
+                cfg["subagent_model"] = None if arg == "-" else arg
+                if len(rest) > 1:
+                    cfg["subagent_effort"] = rest[1]
+            elif cmd == "/yolo":
+                cfg["confirm_bash"] = not cfg["confirm_bash"]
+            elif cmd == "/status":
+                pass
+            elif cmd == "/timeout" and arg and arg.replace(".", "", 1).isdigit() and float(arg) > 0:
+                cfg["bash_timeout"] = float(arg)
+                agent.system = system_prompt(False, cfg)  # das Limit steht im System-Prompt
+            elif cmd == "/context":
+                tokens = parse_tokens(arg) if arg else None
+                if arg and tokens is None:
+                    print(color("Angabe wie 200000, 200k oder 1m; 0 = wieder automatisch.", "red"))
+                    continue
+                if arg:
+                    windows = cfg.setdefault("context_windows", {})
+                    if tokens:
+                        windows[agent.backend.model] = tokens
+                    else:
+                        windows.pop(agent.backend.model, None)
+                    save_setting("context_windows", windows)
+                print(color(context_line(agent, detail=True), "dim"))
+                continue
+            elif cmd == "/compact":
+                try:
+                    if not agent.compact(Turn()):
+                        print(color("Nichts zusammenzufassen.", "dim"))
+                except (KeyboardInterrupt, Exception) as e:
+                    STATUS.reset()
+                    print(color(f"\n✗ {describe(e)}", "red"))
+                continue
+            elif cmd == "/memory":
+                for scope in ("global", "project"):
+                    print(color(f"[{scope}] {memory_file(scope)}", "dim"))
+                    print(run_memory({"action": "list", "scope": scope}))
+                continue
+            elif cmd == "/save":
+                save_config(cfg)
+                print(color(f"gespeichert: {CONFIG_PATH}", "dim"))
+                continue
+            elif cmd == "/clear":
+                agent = Agent(cfg)
+                print(color("(neues Gespraech)", "dim"))
+            else:
+                print(HELP)
+                continue
+            if session is None or cmd == "/status":  # sonst zeigt es die Fusszeile der Eingabe
+                print(color(status(cfg, agent, full=cmd == "/status"), "dim"))
+            continue
+        try:
+            agent.run(line)
+            if agent.backend.used and session is None:
+                print(color(context_line(agent), "dim"))
+        except (KeyboardInterrupt, Exception) as e:
+            # Zug komplett zuruecknehmen: keine halben Tool-Calls im Verlauf lassen. Nach einer
+            # Zusammenfassung mitten im Zug bleibt diese stehen (sie enthaelt die Aufgabe).
+            del agent.backend.messages[agent.turn_start:]
+            print(color(f"\n✗ {describe(e)} · Zug verworfen, Verlauf davor bleibt erhalten", "red"))
+
+
+if __name__ == "__main__":
+    main()
