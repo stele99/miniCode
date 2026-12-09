@@ -83,7 +83,7 @@ DEFAULTS = {
     # Fernsteuerung (/remote): Relay auf dem eigenen Webserver, nur ausgehende Verbindungen
     "remote": False,              # beim Start verbinden (sonst --remote oder /remote an)
     "remote_url": "",             # z.B. https://code.example.de
-    "remote_token": "",           # REMOTE_AGENT_TOKEN des Relays
+    "remote_token": "",           # Geraete-Token, kommt aus /remote setup (Verknuepfen per Code)
 }
 
 # Felder, die /connect je Provider abfragt: (Schluessel, Beschriftung, geheim?)
@@ -2127,6 +2127,8 @@ class Remote:
         try:
             self.call("POST", "/api/agent/hello", info)
         except urllib.error.HTTPError as e:
+            if e.code == 401:
+                raise HarnessError("Dieses Gerät ist nicht (mehr) verknüpft: /remote setup") from e
             raise HarnessError(f"Relay lehnt ab: HTTP {e.code} {self.reason(e)}") from e
         except (OSError, ValueError) as e:
             raise HarnessError(f"Relay nicht erreichbar: {e}") from e
@@ -2226,6 +2228,10 @@ class Remote:
                 res = self.call("GET", f"/api/agent/poll?id={self.id}&after={after}", timeout=40)
                 self.online, delay = True, 1.0
             except urllib.error.HTTPError as e:
+                if e.code == 401:  # Verknuepfung in der Oberflaeche aufgehoben
+                    self.online, self.error = False, "Gerät nicht mehr verknüpft (/remote setup)"
+                    time.sleep(30)
+                    continue
                 if e.code == 404:  # Relay kennt diese Instanz nicht mehr (z.B. aufgeraeumt)
                     try:
                         self.call("POST", "/api/agent/hello", {"id": self.id, "host": socket.gethostname(),
@@ -2408,21 +2414,44 @@ def remote_stop() -> None:
 
 
 def remote_setup(cfg: dict) -> None:
+    """Verknuepft diese Installation mit einem Nutzer des Relays: miniCode zeigt einen Code, der
+    Nutzer bestaetigt ihn in der Oberflaeche (nach der Google-Anmeldung), dann kommt das Token."""
     shown = f" [{cfg['remote_url']}]" if cfg.get("remote_url") else ""
-    url = input(f"Relay-URL{shown}: ").strip()
-    url = (url or cfg.get("remote_url") or "").rstrip("/")
+    url = (input(f"Relay-URL{shown}: ").strip() or cfg.get("remote_url") or "").rstrip("/")
     if not url.startswith(("https://", "http://")):
         raise HarnessError("Die URL muss mit https:// beginnen.")
-    hint = " (Enter = behalten)" if cfg.get("remote_token") else ""
-    token = getpass.getpass(f"Agent-Token (REMOTE_AGENT_TOKEN){hint}: ").strip()
-    cfg["remote_url"] = url
-    if token:
-        cfg["remote_token"] = token
-    if not cfg.get("remote_token"):
-        raise HarnessError("Kein Token angegeben.")
-    save_setting("remote_url", cfg["remote_url"])
-    save_setting("remote_token", cfg["remote_token"])
-    print(color(f"gespeichert: {CONFIG_PATH}", "dim"))
+    name = f"{os.environ.get('USER') or 'miniCode'}@{socket.gethostname()}"
+
+    def post(path: str, body: dict) -> dict:
+        req = urllib.request.Request(url + path, method="POST", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json",
+                                              "User-Agent": "miniCode-remote/1"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            raise HarnessError(f"Relay lehnt ab: HTTP {e.code} {Remote.reason(e)}") from e
+        except (OSError, ValueError) as e:
+            raise HarnessError(f"Relay nicht erreichbar: {e}") from e
+
+    pair = post("/api/pair/start", {"name": name})
+    print()
+    print(f"  Öffne {color(pair['url'], 'cyan')}")
+    print(f"  oder gib dort im Menü unter „Gerät verknüpfen“ den Code ein: {color(pair['code'], 'bold')}")
+    print(color(f"  (gilt {pair['expires_in'] // 60} Minuten · Ctrl+C bricht ab)", "dim"))
+    end = time.monotonic() + pair["expires_in"]
+    while time.monotonic() < end:
+        time.sleep(2)
+        res = post("/api/pair/poll", {"poll": pair["poll"]})
+        if res.get("status") == "linked":
+            cfg["remote_url"], cfg["remote_token"] = url, res["token"]
+            save_setting("remote_url", url)
+            save_setting("remote_token", res["token"])
+            print(color(f"  ✓ verknüpft mit {res.get('user') or 'deinem Zugang'} · {CONFIG_PATH}", "green"))
+            return
+        if res.get("status") == "expired":
+            break
+    raise HarnessError("Code abgelaufen, /remote setup startet neu.")
 
 
 def remote_line(cfg: dict) -> str:

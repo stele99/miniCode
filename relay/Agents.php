@@ -1,0 +1,372 @@
+<?php
+declare(strict_types=1);
+
+namespace MiniCode\Relay;
+
+use Throwable;
+
+/**
+ * miniCode-Instanzen: Verknüpfen von Geräten, Ausgaben (events) und Befehle (commands).
+ *
+ * Ein Gerät ist eine verknüpfte miniCode-Installation mit eigenem Token; jeder gestartete
+ * miniCode-Prozess meldet sich darüber als Instanz (agent) an. Nutzer sehen nur Instanzen ihrer
+ * eigenen Geräte.
+ */
+final class Agents
+{
+    public const KEEP_DAYS = 7;            // getrennte Instanzen werden danach gelöscht
+    private const AGENT_KINDS = ['out', 'prompt', 'question', 'answered', 'state', 'notice'];
+    private const COMMAND_KINDS = ['prompt', 'answer', 'interrupt'];
+    private const POLL_SECONDS = 20;       // so lange hält ein Long-Poll höchstens offen
+    private const ONLINE_SECONDS = 60;     // ohne Lebenszeichen gilt eine Instanz als getrennt
+    private const KEEP_EVENTS = 20000;     // Ereignisse je Instanz, ältere fallen weg
+    private const PAIR_SECONDS = 600;      // so lange gilt ein Verknüpfungscode
+    private const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+    // ------------------------------------------------------------------ Geräte-Token (miniCode)
+
+    /** @return array<string, mixed> das Gerät zum Bearer-Token */
+    private static function device(): array
+    {
+        $auth = (string) ($_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '');
+        $token = str_starts_with($auth, 'Bearer ') ? substr($auth, 7) : '';
+        $device = preg_match('/^[a-f0-9]{64}$/', $token)
+            ? Relay::one("SELECT d.* FROM devices d JOIN users u ON u.id = d.user_id
+                          WHERE d.token_hash = ? AND u.status != 'blocked'", [Relay::hash($token)])
+            : null;
+        if ($device === null) {
+            throw new HttpError('Gerät nicht verknüpft', 401);
+        }
+        if ((int) ($device['last_used'] ?? 0) < time() - 300) {
+            Relay::exec('UPDATE devices SET last_used = ? WHERE id = ?', [time(), $device['id']]);
+        }
+        return $device;
+    }
+
+    private static function agentId(mixed $id): string
+    {
+        $id = is_string($id) ? $id : '';
+        if (!preg_match('/^[a-f0-9]{32}$/', $id)) {
+            throw new HttpError('Ungültige Instanz-id', 400);
+        }
+        return $id;
+    }
+
+    /** Instanz des Geräts, sonst 404 (auch bei fremden ids). */
+    private static function ownAgent(array $device, string $id): void
+    {
+        if (Relay::one('SELECT 1 FROM agents WHERE id = ? AND device_id = ?', [$id, $device['id']]) === null) {
+            throw new HttpError('Instanz unbekannt', 404);
+        }
+    }
+
+    /** Lebenszeichen; eine abgemeldete Instanz (bye) bleibt abgemeldet, auch wenn ein Poll noch läuft. */
+    private static function touch(string $id): void
+    {
+        Relay::exec('UPDATE agents SET last_seen = ? WHERE id = ? AND online = 1', [time(), $id]);
+    }
+
+    public static function hello(): void
+    {
+        $device = self::device();
+        $b = Relay::body();
+        $id = self::agentId($b['id'] ?? null);
+        $existing = Relay::one('SELECT device_id FROM agents WHERE id = ?', [$id]);
+        if ($existing !== null && (int) $existing['device_id'] !== (int) $device['id']) {
+            throw new HttpError('Instanz gehört zu einem anderen Gerät', 403);
+        }
+        $now = time();
+        Relay::exec('INSERT INTO agents (id, device_id, user_id, host, cwd, pid, provider, model, started_at, last_seen, online)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                     ON CONFLICT(id) DO UPDATE SET last_seen = excluded.last_seen, online = 1',
+            [$id, $device['id'], $device['user_id'], Relay::text($b['host'] ?? '', 200), Relay::text($b['cwd'] ?? '', 500),
+                is_int($b['pid'] ?? null) ? $b['pid'] : null, Relay::text($b['provider'] ?? '', 100),
+                Relay::text($b['model'] ?? '', 200), $now, $now]);
+        if (random_int(1, 10) === 1) {
+            Relay::cleanup();
+        }
+        Relay::json(['ok' => true]);
+    }
+
+    public static function events(): void
+    {
+        $device = self::device();
+        $b = Relay::body();
+        $id = self::agentId($b['id'] ?? null);
+        self::ownAgent($device, $id);
+        $events = is_array($b['events'] ?? null) ? array_slice($b['events'], 0, 500) : [];
+        $db = Relay::db();
+        $now = time();
+        $insert = $db->prepare('INSERT INTO events (agent_id, created_at, kind, data) VALUES (?, ?, ?, ?)');
+        $state = $db->prepare('UPDATE agents SET state = ? WHERE id = ?');
+        $db->exec('BEGIN IMMEDIATE');
+        try {
+            foreach ($events as $ev) {
+                $kind = is_array($ev) ? ($ev['kind'] ?? '') : '';
+                $data = is_array($ev) && is_array($ev['data'] ?? null) ? $ev['data'] : [];
+                if (!in_array($kind, self::AGENT_KINDS, true)) {
+                    continue;
+                }
+                if (isset($data['text'])) {
+                    $data['text'] = Relay::text($data['text'], 200_000);
+                }
+                $json = json_encode($data, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+                if ($json === false || strlen($json) > 500_000) {
+                    continue;
+                }
+                $insert->execute([$id, $now, $kind, $json]);
+                if ($kind === 'state') {
+                    $state->execute([$json, $id]);
+                }
+            }
+            $db->prepare('UPDATE agents SET last_seen = ? WHERE id = ? AND online = 1')->execute([$now, $id]);
+            $db->exec('COMMIT');
+        } catch (Throwable $e) {
+            $db->exec('ROLLBACK');
+            throw $e;
+        }
+        if (random_int(1, 50) === 1) {
+            Relay::exec('DELETE FROM events WHERE agent_id = ? AND id <= (
+                             SELECT id FROM events WHERE agent_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?)',
+                [$id, $id, self::KEEP_EVENTS]);
+        }
+        Relay::json(['ok' => true]);
+    }
+
+    public static function poll(): void
+    {
+        $device = self::device();
+        $id = self::agentId($_GET['id'] ?? null);
+        $after = max(0, (int) ($_GET['after'] ?? 0));
+        self::ownAgent($device, $id);
+        self::touch($id);
+        $db = Relay::db();
+        $stmt = $db->prepare('SELECT id, kind, data FROM commands WHERE agent_id = ? AND id > ? ORDER BY id LIMIT 50');
+        $end = microtime(true) + self::POLL_SECONDS;
+        $touched = time();
+        do {
+            $stmt->execute([$id, $after]);
+            $rows = $stmt->fetchAll();
+            if ($rows) {
+                $ids = array_column($rows, 'id');
+                $marks = implode(',', array_fill(0, count($ids), '?'));
+                $db->prepare("UPDATE commands SET delivered_at = ? WHERE id IN ($marks)")->execute([time(), ...$ids]);
+                Relay::json(['commands' => array_map(static fn (array $r) => [
+                    'id' => (int) $r['id'], 'kind' => $r['kind'], 'data' => json_decode($r['data'], true),
+                ], $rows)]);
+                return;
+            }
+            if (time() - $touched >= 10) {
+                self::touch($id);
+                $touched = time();
+            }
+            usleep(400_000);
+        } while (microtime(true) < $end && !connection_aborted());
+        self::touch($id);
+        Relay::json(['commands' => []]);
+    }
+
+    public static function bye(): void
+    {
+        $device = self::device();
+        $id = self::agentId(Relay::body()['id'] ?? null);
+        Relay::exec('UPDATE agents SET online = 0, last_seen = ? WHERE id = ? AND device_id = ?', [time(), $id, $device['id']]);
+        Relay::json(['ok' => true]);
+    }
+
+    // ------------------------------------------------------------------ Verknüpfen
+
+    private static function normalizeCode(string $code): string
+    {
+        return preg_replace('/[^A-Z0-9]/', '', strtoupper($code)) ?? '';
+    }
+
+    /** POST /pair/start (ohne Anmeldung): miniCode holt einen Code und ein Abfrage-Geheimnis. */
+    public static function pairStart(): void
+    {
+        Relay::limit('pair:' . Relay::clientIp(), 20, 3600, 'Zu viele Verknüpfungsversuche, bitte später erneut.');
+        $open = (int) (Relay::one('SELECT COUNT(*) AS n FROM pairings WHERE expires_at > ?', [time()])['n'] ?? 0);
+        if ($open >= 200) {
+            throw new HttpError('Zu viele offene Verknüpfungen, bitte später erneut.', 429);
+        }
+        $code = '';
+        for ($i = 0; $i < 8; $i++) {
+            $code .= self::CODE_CHARS[random_int(0, strlen(self::CODE_CHARS) - 1)];
+        }
+        $poll = Relay::secret(32);
+        $name = Relay::text(Relay::body()['name'] ?? '', 100);
+        Relay::exec('INSERT INTO pairings (code_hash, poll_hash, name, created_at, expires_at) VALUES (?, ?, ?, ?, ?)',
+            [Relay::hash($code), Relay::hash($poll), $name, time(), time() + self::PAIR_SECONDS]);
+        $shown = substr($code, 0, 4) . '-' . substr($code, 4);
+        Relay::json([
+            'code' => $shown, 'poll' => $poll, 'expires_in' => self::PAIR_SECONDS,
+            'url' => Relay::baseUrl() . '/#pair=' . $shown,
+        ]);
+    }
+
+    /** POST /pair/poll (ohne Anmeldung): Sobald bestätigt, bekommt miniCode einmalig sein Geräte-Token. */
+    public static function pairPoll(): void
+    {
+        $poll = Relay::text(Relay::body()['poll'] ?? '', 100);
+        $row = preg_match('/^[a-f0-9]{64}$/', $poll)
+            ? Relay::one('SELECT * FROM pairings WHERE poll_hash = ?', [Relay::hash($poll)])
+            : null;
+        if ($row === null || (int) $row['expires_at'] < time()) {
+            Relay::json(['status' => 'expired']);
+            return;
+        }
+        if ($row['user_id'] === null) {
+            Relay::json(['status' => 'pending']);
+            return;
+        }
+        $token = Relay::secret(32);
+        $db = Relay::db();
+        $db->exec('BEGIN IMMEDIATE');
+        try {
+            if (Relay::exec('DELETE FROM pairings WHERE id = ?', [$row['id']]) !== 1) {
+                $db->exec('ROLLBACK');
+                Relay::json(['status' => 'expired']);
+                return;
+            }
+            Relay::exec('INSERT INTO devices (user_id, name, token_hash, created_at, last_used) VALUES (?, ?, ?, ?, ?)',
+                [$row['user_id'], $row['name'], Relay::hash($token), time(), time()]);
+            $db->exec('COMMIT');
+        } catch (Throwable $e) {
+            $db->exec('ROLLBACK');
+            throw $e;
+        }
+        $email = Relay::one('SELECT email FROM users WHERE id = ?', [$row['user_id']])['email'] ?? '';
+        Relay::json(['status' => 'linked', 'token' => $token, 'user' => $email]);
+    }
+
+    /** POST /pair/claim: Der angemeldete Nutzer bestätigt den Code aus dem Terminal. */
+    public static function pairClaim(): void
+    {
+        $user = Auth::require(true);
+        $key = 'claim:' . $user['id'];
+        Relay::limit($key, 10, 900, 'Zu viele falsche Codes, bitte 15 Minuten warten.', false);
+        $code = self::normalizeCode(Relay::text(Relay::body()['code'] ?? '', 20));
+        $row = strlen($code) === 8
+            ? Relay::one('SELECT * FROM pairings WHERE code_hash = ? AND expires_at > ? AND user_id IS NULL',
+                [Relay::hash($code), time()])
+            : null;
+        if ($row === null) {
+            Relay::hit($key);
+            throw new HttpError('Code unbekannt oder abgelaufen', 404);
+        }
+        Relay::exec('UPDATE pairings SET user_id = ? WHERE id = ? AND user_id IS NULL', [$user['id'], $row['id']]);
+        Relay::json(['ok' => true, 'name' => $row['name']]);
+    }
+
+    // ------------------------------------------------------------------ Oberfläche
+
+    /** @return array<string, mixed> */
+    private static function row(array $r): array
+    {
+        $online = (int) $r['online'] === 1 && (int) $r['last_seen'] > time() - self::ONLINE_SECONDS;
+        return [
+            'id' => $r['id'], 'host' => $r['host'], 'cwd' => $r['cwd'], 'provider' => $r['provider'],
+            'model' => $r['model'], 'device' => $r['device_name'] ?? '', 'started_at' => (int) $r['started_at'],
+            'last_seen' => (int) $r['last_seen'], 'online' => $online,
+            'state' => json_decode($r['state'], true) ?: new \stdClass(),
+        ];
+    }
+
+    /** Instanz des angemeldeten Nutzers, sonst 404. @return array<string, mixed> */
+    private static function userAgent(array $user, string $id): array
+    {
+        $row = Relay::one('SELECT a.*, d.name AS device_name FROM agents a JOIN devices d ON d.id = a.device_id
+                           WHERE a.id = ? AND a.user_id = ?', [$id, $user['id']]);
+        if ($row === null) {
+            throw new HttpError('Instanz unbekannt', 404);
+        }
+        return $row;
+    }
+
+    public static function list(): void
+    {
+        $user = Auth::require();
+        $rows = Relay::all('SELECT a.*, d.name AS device_name FROM agents a JOIN devices d ON d.id = a.device_id
+                            WHERE a.user_id = ? ORDER BY a.online DESC, a.last_seen DESC', [$user['id']]);
+        Relay::json(['agents' => array_map([self::class, 'row'], $rows)]);
+    }
+
+    public static function feed(): void
+    {
+        $user = Auth::require();
+        $id = self::agentId($_GET['agent'] ?? null);
+        $after = max(0, (int) ($_GET['after'] ?? 0));
+        $wait = ($_GET['wait'] ?? '') === '1';
+        self::userAgent($user, $id);
+        $load = static function () use ($id, $after): array {
+            if ($after === 0) {  // erster Aufruf: nur das Ende des Verlaufs
+                return Relay::all('SELECT * FROM (SELECT id, created_at, kind, data FROM events
+                                   WHERE agent_id = ? ORDER BY id DESC LIMIT 600) ORDER BY id', [$id]);
+            }
+            return Relay::all('SELECT id, created_at, kind, data FROM events
+                               WHERE agent_id = ? AND id > ? ORDER BY id LIMIT 1000', [$id, $after]);
+        };
+        $end = microtime(true) + self::POLL_SECONDS;
+        do {
+            $rows = $load();
+            if ($rows || !$wait) {
+                break;
+            }
+            usleep(400_000);
+        } while (microtime(true) < $end && !connection_aborted());
+        Relay::json([
+            'agent' => self::row(self::userAgent($user, $id)),
+            'events' => array_map(static fn (array $r) => [
+                'id' => (int) $r['id'], 'at' => (int) $r['created_at'], 'kind' => $r['kind'],
+                'data' => json_decode($r['data'], true),
+            ], $rows),
+        ]);
+    }
+
+    public static function command(): void
+    {
+        $user = Auth::require(true);
+        $b = Relay::body();
+        $id = self::agentId($b['agent'] ?? null);
+        $kind = is_string($b['kind'] ?? null) ? $b['kind'] : '';
+        if (!in_array($kind, self::COMMAND_KINDS, true)) {
+            throw new HttpError('Unbekannter Befehl', 400);
+        }
+        $agent = self::userAgent($user, $id);
+        if ((int) $agent['online'] !== 1 || (int) $agent['last_seen'] < time() - self::ONLINE_SECONDS) {
+            throw new HttpError('miniCode ist nicht verbunden', 409);
+        }
+        $data = ['text' => Relay::text($b['text'] ?? '', 100_000)];
+        if ($kind === 'answer') {
+            $data['qid'] = Relay::text($b['qid'] ?? '', 64);
+        }
+        if ($kind === 'prompt' && trim($data['text']) === '') {
+            throw new HttpError('Leere Anweisung', 400);
+        }
+        Relay::exec('INSERT INTO commands (agent_id, created_at, kind, data) VALUES (?, ?, ?, ?)',
+            [$id, time(), $kind, json_encode($data, JSON_UNESCAPED_UNICODE)]);
+        Relay::json(['ok' => true, 'id' => (int) Relay::db()->lastInsertId()]);
+    }
+
+    public static function devices(): void
+    {
+        $user = Auth::require();
+        $rows = Relay::all('SELECT d.id, d.name, d.created_at, d.last_used,
+                                   (SELECT COUNT(*) FROM agents a WHERE a.device_id = d.id AND a.online = 1
+                                      AND a.last_seen > ?) AS online
+                            FROM devices d WHERE d.user_id = ? ORDER BY d.created_at DESC',
+            [time() - self::ONLINE_SECONDS, $user['id']]);
+        Relay::json(['devices' => $rows]);
+    }
+
+    /** Verknüpfung aufheben: Token ungültig, Instanzen und ihr Verlauf werden gelöscht. */
+    public static function removeDevice(): void
+    {
+        $user = Auth::require(true);
+        $n = Relay::exec('DELETE FROM devices WHERE id = ? AND user_id = ?', [(int) (Relay::body()['id'] ?? 0), $user['id']]);
+        if ($n !== 1) {
+            throw new HttpError('Gerät unbekannt', 404);
+        }
+        Relay::json(['ok' => true]);
+    }
+}

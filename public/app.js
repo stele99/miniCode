@@ -3,70 +3,113 @@
 
 const $ = (id) => document.getElementById(id);
 const state = {
+  me: null,            // {user, google, transcribe}
   agent: localStorage.getItem('mc-agent') || '',
   agents: [],
   after: 0,
   info: null,          // zuletzt gemeldeter Zustand der Instanz
+  online: true,
   question: null,      // offene Rückfrage
+  asked: {},           // Rückfragen nach qid (für die Anzeige der Antwort)
   poll: null,          // AbortController des laufenden Long-Polls
   outNode: null,       // letzter Textblock, an den weitere Ausgabe angehängt wird
-  asked: {},           // Rückfragen nach qid (für die Anzeige der Antwort)
 };
 const MAX_LOG_NODES = 1500;
 
 class AuthError extends Error {}
 
 async function api(method, path, body, signal) {
+  const isForm = body instanceof FormData;
   const res = await fetch('/api' + path, {
     method,
     signal,
     credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'minicode-remote' },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: isForm ? { 'X-Requested-With': 'minicode-remote' }
+      : { 'Content-Type': 'application/json', 'X-Requested-With': 'minicode-remote' },
+    body: body === undefined ? undefined : (isForm ? body : JSON.stringify(body)),
   });
   let data = {};
   try { data = await res.json(); } catch (_) { /* leer */ }
-  if (res.status === 401 && path !== '/login') throw new AuthError(data.error || 'Nicht angemeldet');
+  if (res.status === 401 || (res.status === 403 && /freigegeben|gesperrt/.test(data.error || ''))) {
+    throw new AuthError(data.error || 'Nicht angemeldet');
+  }
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
 }
 
 function show(view) {
-  $('login').hidden = view !== 'login';
-  $('app').hidden = view !== 'app';
+  for (const id of ['login', 'pending', 'app']) $(id).hidden = id !== view;
+  if (view !== 'app') $('menu').hidden = true;
 }
 
 function handleError(e) {
   if (e instanceof AuthError) {
     stopPolling();
-    show('login');
+    boot();
     return true;
   }
   return false;
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 // ------------------------------------------------------------------ Anmeldung
 
-$('login-form').addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  const err = $('login-error');
-  err.hidden = true;
-  try {
-    await api('POST', '/login', { password: $('password').value });
-    $('password').value = '';
-    start();
-  } catch (e) {
-    err.textContent = e.message;
-    err.hidden = false;
-  }
-});
+// Ein Verknüpfungscode aus dem Link (#pair=…) muss die Google-Anmeldung überstehen
+const linkCode = (location.hash.match(/pair=([A-Za-z0-9-]+)/) || [])[1];
+if (linkCode) {
+  sessionStorage.setItem('mc-pair', linkCode);
+  history.replaceState(null, '', location.pathname);
+}
 
-$('logout').addEventListener('click', async () => {
-  if (!confirm('Abmelden?')) return;
+async function logout() {
   try { await api('POST', '/logout', {}); } catch (_) { /* egal */ }
   stopPolling();
-  show('login');
-});
+  boot();
+}
+$('logout').addEventListener('click', () => { if (confirm('Abmelden?')) logout(); });
+$('pending-logout').addEventListener('click', logout);
+
+async function boot() {
+  let me;
+  try {
+    me = await api('GET', '/me');
+  } catch (e) {
+    show('login');
+    $('login-error').textContent = 'Relay nicht erreichbar.';
+    $('login-error').hidden = false;
+    return;
+  }
+  state.me = me;
+  const u = me.user;
+  if (!u) {
+    show('login');
+    $('google').hidden = !me.google;
+    $('login-error').hidden = me.google;
+    $('login-error').textContent = 'Google-Anmeldung ist auf dem Server nicht eingerichtet.';
+    return;
+  }
+  if (u.status !== 'active') {
+    show('pending');
+    $('pending-email').textContent = u.email;
+    $('pending-text').textContent = u.status === 'blocked'
+      ? 'Dieser Zugang ist gesperrt.'
+      : 'Dein Zugang wartet auf die Freigabe durch einen Admin. Lade die Seite danach neu.';
+    return;
+  }
+  $('me').textContent = u.name ? `${u.name} · ${u.email}` : u.email;
+  $('menu-dot').hidden = !(u.is_admin && u.pending_users > 0);
+  $('admin').hidden = !u.is_admin;
+  setupDictation();
+  start();
+  const code = sessionStorage.getItem('mc-pair');
+  if (code) {
+    sessionStorage.removeItem('mc-pair');
+    openMenu();
+    $('pair-code').value = code;
+    $('pair-code').focus();
+  }
+}
 
 // ------------------------------------------------------------------ Instanzen
 
@@ -78,18 +121,16 @@ function agentLabel(a) {
 
 async function loadAgents() {
   try {
-    const data = await api('GET', '/agents');
-    state.agents = data.agents;
+    state.agents = (await api('GET', '/agents')).agents;
   } catch (e) {
     if (!handleError(e)) setBadge('Relay nicht erreichbar', 'bad');
     return;
   }
-  const sel = $('agent');
-  const known = state.agents.some((a) => a.id === state.agent);
-  if (!known) {
+  if (!state.agents.some((a) => a.id === state.agent)) {
     const first = state.agents.find((a) => a.online) || state.agents[0];
     selectAgent(first ? first.id : '');
   }
+  const sel = $('agent');
   sel.replaceChildren(...state.agents.map((a) => {
     const o = document.createElement('option');
     o.value = a.id;
@@ -102,7 +143,7 @@ async function loadAgents() {
     o.textContent = 'keine miniCode-Instanz';
     sel.append(o);
     setBadge('', '');
-    $('status').textContent = 'Starte miniCode mit --remote oder /remote an.';
+    $('status').textContent = 'Verknüpfe miniCode über das Menü (☰) und starte es mit --remote.';
   }
 }
 
@@ -113,11 +154,7 @@ function selectAgent(id) {
   state.agent = id;
   localStorage.setItem('mc-agent', id);
   stopPolling();
-  state.after = 0;
-  state.info = null;
-  state.question = null;
-  state.outNode = null;
-  state.asked = {};
+  Object.assign(state, { after: 0, info: null, question: null, outNode: null, asked: {}, online: true });
   $('log').replaceChildren();
   renderQuestion();
   if (id) pollEvents();
@@ -137,19 +174,17 @@ async function pollEvents() {
   let delay = 1000;
   while (!ctrl.signal.aborted && agent === state.agent) {
     try {
-      const wait = state.after ? '1' : '0';
-      const data = await api('GET', `/events?agent=${agent}&after=${state.after}&wait=${wait}`, undefined, ctrl.signal);
-      if (ctrl.signal.aborted) return;
       const initial = state.after === 0;
+      const data = await api('GET', `/events?agent=${agent}&after=${state.after}&wait=${initial ? 0 : 1}`, undefined, ctrl.signal);
+      if (ctrl.signal.aborted) return;
       for (const ev of data.events) {
         state.after = Math.max(state.after, ev.id);
-        apply(ev, initial);
+        apply(ev);
       }
-      if (initial && !data.events.length) state.after = 0;
       updateAgent(data.agent);
       if (initial) scrollDown(true);
       delay = 1000;
-      if (!data.events.length && initial) await sleep(1500);
+      if (initial && !data.events.length) await sleep(1500);
     } catch (e) {
       if (ctrl.signal.aborted) return;
       if (handleError(e)) return;
@@ -159,8 +194,6 @@ async function pollEvents() {
     }
   }
 }
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function nearBottom() {
   const log = $('log');
@@ -186,10 +219,9 @@ function line(cls, text) {
   div.textContent = text;
   state.outNode = null;
   append(div);
-  return div;
 }
 
-function apply(ev, initial) {
+function apply(ev) {
   const d = ev.data || {};
   switch (ev.kind) {
     case 'out': {
@@ -269,14 +301,14 @@ function setBadge(text, cls) {
 
 function renderState() {
   const info = state.info || {};
-  if (state.online === false) setBadge('getrennt', 'bad');
+  if (!state.online) setBadge('getrennt', 'bad');
   else if (info.busy) setBadge('arbeitet', 'busy');
   else setBadge('bereit', 'ok');
   $('status').textContent = info.status || '';
-  $('stop').hidden = !(info.busy && state.online !== false);
+  $('stop').hidden = !(info.busy && state.online);
   const opt = [...$('agent').options].find((o) => o.value === state.agent);
   const a = state.agents.find((x) => x.id === state.agent);
-  if (opt && a) opt.textContent = agentLabel({ ...a, online: state.online !== false, state: info });
+  if (opt && a) opt.textContent = agentLabel({ ...a, online: state.online, state: info });
 }
 
 // ------------------------------------------------------------------ Rückfragen
@@ -294,12 +326,13 @@ async function answer(text) {
   const q = state.question;
   if (!q) return;
   const box = $('question');
-  box.querySelectorAll('button, input, textarea').forEach((el) => { el.disabled = true; });
+  const controls = box.querySelectorAll('button, input');
+  controls.forEach((el) => { el.disabled = true; });
   try {
     await api('POST', '/command', { agent: state.agent, kind: 'answer', qid: q.qid, text });
   } catch (e) {
     if (!handleError(e)) alert(e.message);
-    box.querySelectorAll('button, input, textarea').forEach((el) => { el.disabled = false; });
+    controls.forEach((el) => { el.disabled = false; });
   }
 }
 
@@ -328,36 +361,37 @@ function renderQuestion() {
   }
   const row = document.createElement('div');
   row.className = 'q-buttons';
-  const reasonInput = document.createElement('input');
-  reasonInput.type = 'text';
+  const input = document.createElement('input');
+  input.type = 'text';
   if (q.type === 'confirm') {
     row.append(
       button('Ausführen', 'ok', () => answer('')),
       button('Immer', '', () => { if (confirm('Für den Rest der Sitzung ohne Rückfrage ausführen?')) answer('a'); }),
-      button('Ablehnen', 'danger', () => answer(reasonInput.value.trim() || 'n')),
+      button('Ablehnen', 'danger', () => answer(input.value.trim() || 'n')),
     );
-    reasonInput.placeholder = 'Grund für die Ablehnung (optional)';
+    input.placeholder = 'Grund für die Ablehnung (optional)';
   } else if (q.type === 'critical') {
     row.append(
       button('Ja, ausführen', 'danger', () => { if (confirm('Kritischen Befehl wirklich ausführen?')) answer('j'); }),
-      button('Ablehnen', 'ok', () => answer(reasonInput.value.trim() || 'n')),
+      button('Ablehnen', 'ok', () => answer(input.value.trim() || 'n')),
     );
-    reasonInput.placeholder = 'Grund für die Ablehnung (optional)';
+    input.placeholder = 'Grund für die Ablehnung (optional)';
   } else {
     (q.options || []).forEach((o, i) => row.append(button(o, 'option', () => answer(String(i + 1)))));
-    reasonInput.placeholder = q.options && q.options.length ? 'Eigene Antwort …' : 'Antwort …';
-    row.append(button('Senden', 'ok', () => { if (reasonInput.value.trim()) answer(reasonInput.value.trim()); }));
+    input.placeholder = q.options && q.options.length ? 'Eigene Antwort …' : 'Antwort …';
+    row.append(button('Senden', 'ok', () => { if (input.value.trim()) answer(input.value.trim()); }));
   }
-  box.append(row, reasonInput);
+  box.append(row, input);
 }
 
 // ------------------------------------------------------------------ Senden
 
 const text = $('text');
-text.addEventListener('input', () => {
+function resize() {
   text.style.height = 'auto';
   text.style.height = Math.min(text.scrollHeight, 200) + 'px';
-});
+}
+text.addEventListener('input', resize);
 text.addEventListener('keydown', (ev) => {
   if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
     ev.preventDefault();
@@ -367,13 +401,14 @@ text.addEventListener('keydown', (ev) => {
 
 $('send').addEventListener('submit', async (ev) => {
   ev.preventDefault();
+  stopDictation();
   const value = text.value.trim();
   if (!value || !state.agent) return;
   $('submit').disabled = true;
   try {
     await api('POST', '/command', { agent: state.agent, kind: 'prompt', text: value });
     text.value = '';
-    text.dispatchEvent(new Event('input'));
+    resize();
   } catch (e) {
     if (!handleError(e)) alert(e.message);
   } finally {
@@ -389,6 +424,234 @@ $('stop').addEventListener('click', async () => {
     if (!handleError(e)) alert(e.message);
   }
 });
+
+// ------------------------------------------------------------------ Diktieren
+
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+const dict = { mode: '', active: null };   // active: {stop()} der laufenden Aufnahme
+
+function serverRecording() {
+  return !!(state.me && state.me.transcribe && navigator.mediaDevices && window.MediaRecorder);
+}
+
+function setupDictation() {
+  const browser = !!Recognition;
+  const server = serverRecording();
+  $('mic').hidden = !browser && !server;
+  $('dictation-section').hidden = !(browser && server);
+  const saved = localStorage.getItem('mc-dictation');
+  dict.mode = browser && server ? (saved === 'server' ? 'server' : 'browser') : (browser ? 'browser' : 'server');
+  document.querySelectorAll('input[name=dictation]').forEach((r) => {
+    r.checked = r.value === dict.mode;
+    r.onchange = () => { dict.mode = r.value; localStorage.setItem('mc-dictation', r.value); };
+  });
+}
+
+function micState(on, label) {
+  $('mic').classList.toggle('recording', on);
+  $('mic').textContent = on ? (label || '■') : '🎤';
+}
+
+/** Text an der Cursorposition einfügen (mit Leerzeichen dazwischen). */
+function insertText(base, addition) {
+  const sep = base && !/\s$/.test(base) && addition ? ' ' : '';
+  return base + sep + addition;
+}
+
+function stopDictation() {
+  if (dict.active) dict.active.stop();
+}
+
+$('mic').addEventListener('click', () => {
+  if (dict.active) {
+    stopDictation();
+  } else if (dict.mode === 'server') {
+    startServerDictation();
+  } else {
+    startBrowserDictation();
+  }
+});
+
+function startBrowserDictation() {
+  const rec = new Recognition();
+  rec.lang = 'de-DE';
+  rec.continuous = true;
+  rec.interimResults = true;
+  const base = text.value;
+  let finalText = '';
+  rec.onresult = (ev) => {
+    let interim = '';
+    for (let i = ev.resultIndex; i < ev.results.length; i++) {
+      const r = ev.results[i];
+      if (r.isFinal) finalText += r[0].transcript;
+      else interim += r[0].transcript;
+    }
+    text.value = insertText(base, (finalText + interim).trim());
+    resize();
+  };
+  rec.onerror = (ev) => {
+    dict.active = null;
+    micState(false);
+    // Browser darf nicht (z.B. iPhone-App vom Homescreen): auf Aufnahme über den Server ausweichen
+    if (['not-allowed', 'service-not-allowed', 'network', 'audio-capture'].includes(ev.error) && serverRecording()) {
+      dict.mode = 'server';
+      startServerDictation();
+    } else if (ev.error !== 'no-speech' && ev.error !== 'aborted') {
+      alert('Spracherkennung nicht möglich: ' + ev.error);
+    }
+  };
+  rec.onend = () => {
+    if (dict.active && dict.active.rec === rec) {
+      dict.active = null;
+      micState(false);
+    }
+  };
+  dict.active = { rec, stop: () => rec.stop() };
+  micState(true);
+  try {
+    rec.start();
+  } catch (e) {
+    dict.active = null;
+    micState(false);
+    alert('Spracherkennung nicht möglich: ' + e.message);
+  }
+}
+
+async function startServerDictation() {
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    alert('Kein Zugriff aufs Mikrofon: ' + e.message);
+    return;
+  }
+  const type = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'].find((t) => MediaRecorder.isTypeSupported(t)) || '';
+  const recorder = new MediaRecorder(stream, type ? { mimeType: type } : undefined);
+  const chunks = [];
+  const started = Date.now();
+  const timer = setInterval(() => {
+    const s = Math.floor((Date.now() - started) / 1000);
+    micState(true, `■ ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`);
+    if (s >= 300) recorder.stop();   // höchstens 5 Minuten
+  }, 500);
+  recorder.ondataavailable = (ev) => { if (ev.data.size) chunks.push(ev.data); };
+  recorder.onstop = async () => {
+    clearInterval(timer);
+    stream.getTracks().forEach((t) => t.stop());
+    dict.active = null;
+    micState(true, '…');
+    $('mic').disabled = true;
+    try {
+      const blob = new Blob(chunks, { type: (recorder.mimeType || type || 'audio/webm').split(';')[0] });
+      const form = new FormData();
+      form.append('audio', blob, 'diktat');
+      const res = await api('POST', '/transcribe', form);
+      text.value = insertText(text.value, res.text);
+      resize();
+      text.focus();
+    } catch (e) {
+      if (!handleError(e)) alert('Diktat fehlgeschlagen: ' + e.message);
+    } finally {
+      $('mic').disabled = false;
+      micState(false);
+    }
+  };
+  dict.active = { stop: () => { if (recorder.state !== 'inactive') recorder.stop(); } };
+  micState(true, '■ 0:00');
+  recorder.start();
+}
+
+// ------------------------------------------------------------------ Menü: Geräte, Nutzer
+
+function openMenu() {
+  $('menu').hidden = false;
+  $('pair-result').hidden = true;
+  loadDevices();
+  if (state.me.user.is_admin) loadUsers();
+}
+$('menu-open').addEventListener('click', openMenu);
+$('menu-close').addEventListener('click', () => { $('menu').hidden = true; });
+
+function fmtDate(ts) {
+  return ts ? new Date(ts * 1000).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' }) : '–';
+}
+
+function item(main, sub, ...buttons) {
+  const li = document.createElement('li');
+  const info = document.createElement('div');
+  const b = document.createElement('div');
+  b.textContent = main;
+  const s = document.createElement('div');
+  s.className = 'dim small';
+  s.textContent = sub;
+  info.append(b, s);
+  const actions = document.createElement('div');
+  actions.className = 'actions';
+  actions.append(...buttons);
+  li.append(info, actions);
+  return li;
+}
+
+async function loadDevices() {
+  try {
+    const { devices } = await api('GET', '/devices');
+    $('devices').replaceChildren(...(devices.length ? devices.map((d) => item(
+      d.name || 'miniCode',
+      `${d.online ? `${d.online} Instanz(en) verbunden` : 'nicht verbunden'} · zuletzt ${fmtDate(d.last_used)}`,
+      button('Entfernen', 'danger', async () => {
+        if (!confirm(`Verknüpfung mit „${d.name}“ aufheben? Laufende Instanzen werden getrennt, ihr Verlauf gelöscht.`)) return;
+        try { await api('POST', '/devices/remove', { id: d.id }); } catch (e) { if (!handleError(e)) alert(e.message); }
+        loadDevices();
+        loadAgents();
+      }),
+    )) : [item('Noch kein Gerät verknüpft', 'In miniCode: /remote setup')]));
+  } catch (e) {
+    handleError(e);
+  }
+}
+
+$('pair').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const out = $('pair-result');
+  out.hidden = false;
+  out.className = 'dim';
+  try {
+    const res = await api('POST', '/pair/claim', { code: $('pair-code').value });
+    out.textContent = `„${res.name || 'miniCode'}“ ist verknüpft. miniCode verbindet sich gleich.`;
+    $('pair-code').value = '';
+    setTimeout(() => { loadDevices(); loadAgents(); }, 3000);
+  } catch (e) {
+    if (handleError(e)) return;
+    out.className = 'error';
+    out.textContent = e.message;
+  }
+});
+
+async function loadUsers() {
+  try {
+    const { users } = await api('GET', '/admin/users');
+    const label = { active: 'freigegeben', pending: 'wartet', blocked: 'gesperrt' };
+    $('users').replaceChildren(...users.map((u) => {
+      const buttons = [];
+      if (!u.is_admin) {
+        if (u.status !== 'active') buttons.push(button('Freigeben', 'ok', () => setUser(u, 'active')));
+        if (u.status !== 'blocked') buttons.push(button('Sperren', 'danger', () => setUser(u, 'blocked')));
+      }
+      return item(u.name ? `${u.name} · ${u.email}` : u.email,
+        `${u.is_admin ? 'Admin' : label[u.status]} · ${u.devices} Gerät(e) · zuletzt ${fmtDate(u.last_login)}`, ...buttons);
+    }));
+    const pending = users.filter((u) => u.status === 'pending').length;
+    $('menu-dot').hidden = pending === 0;
+  } catch (e) {
+    handleError(e);
+  }
+}
+
+async function setUser(u, status) {
+  if (status === 'blocked' && !confirm(`${u.email} sperren? Sitzungen und Geräte werden getrennt.`)) return;
+  try { await api('POST', '/admin/users', { id: u.id, status }); } catch (e) { if (!handleError(e)) alert(e.message); }
+  loadUsers();
+}
 
 // ------------------------------------------------------------------ Start
 
@@ -411,12 +674,4 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-(async () => {
-  try {
-    const me = await api('GET', '/me');
-    if (me.logged_in) start();
-    else show('login');
-  } catch (_) {
-    show('login');
-  }
-})();
+boot();

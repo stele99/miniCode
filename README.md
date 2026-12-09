@@ -225,6 +225,17 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/minicode-relay.sqlite) <─
 - Laufen mehrere miniCode-Instanzen, wählt man sie oben in der Oberfläche aus (Verzeichnis · Host).
 - Slash-Befehle (`/model`, `/clear` …) gehen nur am Terminal.
 - Prompts, die während eines Zugs kommen, laufen danach der Reihe nach.
+- **Mehrere Nutzer:** Anmeldung mit Google. Jeder sieht und steuert nur die miniCode-Instanzen der
+  Geräte, die er selbst verknüpft hat.
+- **Diktieren:** Mikrofon-Knopf neben dem Eingabefeld (siehe unten).
+
+### Nutzer und Freigabe
+
+- Angemeldet wird mit Google. Wer in `ADMIN_EMAILS` steht, ist sofort freigeschaltet.
+- Alle anderen landen nach der ersten Anmeldung auf einer Warteseite. Ein Admin sieht sie im Menü
+  (☰, roter Punkt bei Wartenden) unter **Nutzer** und kann sie **freigeben** oder **sperren**.
+- Sperren beendet die Sitzungen des Nutzers und hebt alle seine Geräte-Verknüpfungen auf.
+  Admins aus `ADMIN_EMAILS` lassen sich in der Oberfläche nicht ändern.
 
 ### Relay einrichten (VPS, wie officeManager)
 
@@ -236,50 +247,85 @@ officeManager; Python-Dateien stören den Container nicht).
 1. Auf dem VPS: `sudo app new` (z.B. App `minicode`, Domain `code.<domain>`), die ausgegebenen
    Secrets `DEPLOY_HOST`, `DEPLOY_KNOWN_HOSTS`, `DEPLOY_SSH_KEY` im GitHub-Repo eintragen und den
    Lese-Schlüssel unter *Deploy keys* hinterlegen.
-2. `.env` der App nach [`docker/env.example`](docker/env.example) füllen:
+2. Google-Anmeldung anlegen: [Google Cloud Console](https://console.cloud.google.com/apis/credentials)
+   → *Anmeldedaten* → *OAuth-Client-ID* (Typ *Webanwendung*), autorisierte Weiterleitungs-URI
+   `https://code.<domain>/auth/callback`. Beim ersten Mal fragt Google nach dem
+   OAuth-Zustimmungsbildschirm (Typ *Extern*, Bereiche `openid`, `email`, `profile` genügen).
+3. `.env` der App nach [`docker/env.example`](docker/env.example) füllen:
    - `APP_DATA_DIR=/data`, `APP_URL=https://code.<domain>`, `PHP_INI_SCAN_DIR=:/app/docker/php`
-   - `REMOTE_AGENT_TOKEN`: mindestens 32 Zeichen, z.B. `php -r "echo bin2hex(random_bytes(24)), PHP_EOL;"`
-   - `REMOTE_PASSWORD`: Passwort für das Handy, mindestens 12 Zeichen
-3. Push auf `main` (oder `sudo app deploy minicode`). Die Tabellen legt `php bin/migrate.php` an;
+   - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` aus Schritt 2
+   - `ADMIN_EMAILS`: die eigene Google-Adresse (mehrere kommagetrennt)
+   - optional `TRANSCRIBE_API_KEY` (und `TRANSCRIBE_MODEL`, `TRANSCRIBE_BASE_URL`,
+     `TRANSCRIBE_LANGUAGE`) fürs Diktieren über den Server
+4. Push auf `main` (oder `sudo app deploy minicode`). Die Tabellen legt `php bin/migrate.php` an;
    fehlen sie, legt das Relay sie beim ersten Aufruf selbst an.
 
 Ohne die Deploy-Secrets schlägt der Deploy-Schritt des Workflows bei jedem Push fehl; die Prüfungen
 laufen trotzdem.
 
-Lokal testen:
+Lokal testen (Google braucht dafür einen OAuth-Client mit `http://localhost:8080/auth/callback`):
 
 ```bash
 composer install
-APP_DATA_DIR=$PWD/storage REMOTE_AGENT_TOKEN=$(php -r 'echo bin2hex(random_bytes(24));') \
-  REMOTE_PASSWORD=lokal-test-1234 php -S localhost:8080 -t public public/index.php
+APP_DATA_DIR=$PWD/storage APP_URL=http://localhost:8080 ADMIN_EMAILS=ich@gmail.com \
+  GOOGLE_CLIENT_ID=… GOOGLE_CLIENT_SECRET=… php -S localhost:8080 -t public public/index.php
 ```
 
-### miniCode verbinden
+Für automatische Tests lassen sich die Google-Endpunkte mit `GOOGLE_AUTH_ENDPOINT` und
+`GOOGLE_TOKEN_ENDPOINT` auf einen Mock umbiegen.
+
+### miniCode verknüpfen
 
 ```bash
-minicode            # dann: /remote setup  (fragt Relay-URL und REMOTE_AGENT_TOKEN, speichert beides)
+minicode            # dann: /remote setup
 minicode --remote   # beim Start verbinden
 ```
 
-- `/remote` zeigt den Zustand, `/remote an` / `/remote aus` schalten um, `/remote setup` richtet ein.
+`/remote setup` fragt nach der Relay-URL und zeigt dann einen Code (z.B. `K7PX-3MQA`, 10 Minuten
+gültig) und einen Link. Den Link auf dem Handy öffnen oder den Code im Menü unter **Gerät verknüpfen**
+eingeben; danach bekommt miniCode sein eigenes Geräte-Token, speichert es und verbindet sich.
+
+- `/remote` zeigt den Zustand, `/remote an` / `/remote aus` schalten um, `/remote setup` verknüpft neu.
 - `"remote": true` in `settings.json` verbindet bei jedem interaktiven Start.
 - Die Fußzeile zeigt 📱 (verbunden) bzw. „📱 getrennt“. Bricht die Verbindung ab, puffert miniCode
   die Ausgaben und verbindet sich selbst neu.
+- Im Menü unter **Meine Geräte** sieht man alle Verknüpfungen und kann sie **entfernen**: Das Token
+  wird ungültig, laufende Instanzen werden getrennt und melden „nicht (mehr) verknüpft“.
+- Ein Gerät gehört immer zu genau einem Nutzer. Mehrere Instanzen auf demselben Gerät (z.B. in
+  verschiedenen Projekten) teilen sich das Token und erscheinen einzeln in der Auswahl.
 
 Im LXC am besten in `tmux` starten (`tmux new -s code`, dann `minicode --remote`): Man kann am
 Terminal und am Handy arbeiten. Ohne Terminal geht es auch, z.B. als systemd-Dienst
 (`StandardInput=null`, `WorkingDirectory=` auf das Projekt, `ExecStart=… minicode --remote`): Dann
 kommen Prompts und Antworten nur vom Handy; `systemctl stop` meldet die Instanz sauber ab.
 
+### Diktieren
+
+Der Mikrofon-Knopf 🎤 neben dem Eingabefeld fügt Gesprochenes an der Stelle des Textes ein; man kann
+es vor dem Senden noch korrigieren. Zwei Wege, im Menü unter **Diktieren** wählbar (nur wenn beide
+verfügbar sind):
+
+- **Browser (live):** Spracherkennung des Browsers (Chrome, Safari), Text erscheint beim Sprechen.
+  Kostet nichts, die Sprache verarbeiten aber Google bzw. Apple. Klappt sie nicht (z.B. als
+  Homescreen-App auf dem iPhone), schaltet die Oberfläche auf den Server-Weg um.
+- **Server (Aufnahme):** nimmt bis zu 5 Minuten auf, das Relay schickt die Aufnahme an einen
+  OpenAI-kompatiblen Transkriptionsdienst (`/audio/transcriptions`, Standard `whisper-1`, Sprache
+  `de`). Nur verfügbar, wenn `TRANSCRIBE_API_KEY` gesetzt ist; kostet je Minute beim Anbieter.
+
+Das Mikrofon braucht HTTPS (auf `localhost` geht es auch so).
+
 ### Sicherheit
 
-- miniCode meldet sich mit `REMOTE_AGENT_TOKEN` an (Bearer), das Handy mit `REMOTE_PASSWORD`
-  (Cookie `HttpOnly`, `Secure`, `SameSite=Strict`, 30 Tage, `SESSION_DAYS`). Schreibende Aufrufe
-  brauchen zusätzlich einen eigenen Header (kein CSRF). Nach 5 Fehlversuchen je IP (30 insgesamt)
-  ist die Anmeldung 15 Minuten gesperrt.
-- Wer das Passwort hat, kann über miniCode Befehle auf dem Home-Server ausführen lassen. Die
-  Rückfragen vor bash-Befehlen und die Sicherheitsprüfung gelten weiter; „Immer“ auf dem Handy
-  schaltet die Rückfragen wie `a` am Terminal für die Sitzung ab.
+- Handy: Google-Anmeldung (Authorization Code mit PKCE, `state` und `nonce` geprüft, nur bestätigte
+  E-Mail-Adressen), danach ein Sitzungs-Cookie (`HttpOnly`, `Secure`, 30 Tage, `SESSION_DAYS`).
+  Schreibende Aufrufe brauchen zusätzlich einen eigenen Header (kein CSRF).
+- miniCode: eigenes Geräte-Token je Verknüpfung (Bearer, auf dem Server nur als Hash gespeichert).
+  Der Verknüpfungs-Code gilt 10 Minuten und nur einmal; nach 10 falschen Codes je Nutzer ist 15
+  Minuten Pause. Nur Codes bestätigen, die man gerade selbst im eigenen Terminal sieht.
+- Wer freigegeben ist, kann über **seine** verknüpften miniCode-Instanzen Befehle auf dem jeweiligen
+  Rechner ausführen lassen, nicht über fremde. Die Rückfragen vor bash-Befehlen und die
+  Sicherheitsprüfung gelten weiter; „Immer“ auf dem Handy schaltet die Rückfragen wie `a` am
+  Terminal für die Sitzung ab.
 - Der Token liegt im Klartext in `~/.minicode/settings.json` (Modus 600, in der Sandbox ausgeblendet).
 - Cloudflare sieht den Verkehr im Klartext (wie bei allen Apps hinter dem Tunnel).
 - Jeder offene Long-Poll (miniCode und Handy) belegt bis zu 20 s einen PHP-Thread des Containers.
