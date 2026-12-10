@@ -1210,6 +1210,7 @@ class AnthropicBackend:
         self.model, self.effort, self.max_tokens = model, effort, max_tokens
         self.messages: list = []
         self.used, self.exact = 0, True  # Tokens im Kontext nach dem letzten Schritt
+        self.cost = 0.0  # kumulierte, vom Anbieter gemeldete Kosten (USD) dieser Sitzung
 
     def query_window(self) -> int | None:
         """Kontextfenster laut Models-API (auf Foundry nicht verfuegbar -> Fehler -> None)."""
@@ -1274,6 +1275,7 @@ class AnthropicBackend:
                 raise
             msg = self.request(system, tools, on_text)
         u = msg.usage
+        self.cost += usage_cost(u)
         self.used = ((u.input_tokens or 0) + (getattr(u, "cache_read_input_tokens", 0) or 0)
                      + (getattr(u, "cache_creation_input_tokens", 0) or 0) + (u.output_tokens or 0))
 
@@ -1432,6 +1434,7 @@ class AzureOpenAIBackend:
         self.cfg, self.model = cfg, model
         self.set_effort(effort)
         self.messages: list = []
+        self.cost = 0.0
 
     def set_effort(self, effort: str):
         # OpenAI kennt kein "max"; auf das hoechste Level abbilden
@@ -1513,6 +1516,7 @@ class AzureOpenAIBackend:
             raise HarnessError("Azure: Stream endete ohne Antwort.")
         u = getattr(final, "usage", None)
         if u:
+            self.cost += usage_cost(u)
             self.used, self.exact = (u.input_tokens or 0) + (u.output_tokens or 0), True
         incomplete = final.status == "incomplete"
         if incomplete:
@@ -1571,6 +1575,8 @@ class AzureOpenAIBackend:
                 finish = ch.finish_reason or finish
         if finish == "content_filter":
             raise HarnessError(f"Der Content-Filter von {self.name} hat die Antwort blockiert.")
+        if usage:
+            self.cost += usage_cost(usage)
         if usage and getattr(usage, "prompt_tokens", None):
             self.used, self.exact = usage.prompt_tokens + (usage.completion_tokens or 0), True
         else:  # Anbieter meldet keinen Verbrauch: grob schaetzen (4 Zeichen je Token)
@@ -1629,6 +1635,7 @@ class CompatBackend(AzureOpenAIBackend):
         self.send_usage = bool(creds.get("usage", preset.get("usage", False)))
         self.effort = effort
         self.messages: list = []
+        self.cost = 0.0
 
     def set_effort(self, effort: str):
         self.effort = effort
@@ -1752,6 +1759,28 @@ class OpenRouterBackend(CompatBackend):
 
 def estimate_tokens(system: str, messages: list) -> int:
     return (len(system) + len(json.dumps(messages, default=str))) // 4
+
+
+def usage_cost(usage) -> float:
+    """Vom Anbieter gemeldete Kosten einer Anfrage in USD (z.B. OpenRouter: usage.cost).
+
+    Feld kann direkt am Objekt haengen oder in model_extra des SDK-Modells landen.
+    Anbieter ohne Kostenangabe (Anthropic, Azure, ...) liefern 0.
+    """
+    if usage is None:
+        return 0.0
+    cost = getattr(usage, "cost", None)
+    if cost is None:
+        extra = getattr(usage, "model_extra", None) or {}
+        cost = extra.get("cost") if isinstance(extra, dict) else None
+    try:
+        return float(cost or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def fmt_cost(cost: float) -> str:
+    return f"${cost:,.4f}"
 
 
 _WINDOWS: dict = {}  # (provider, modell) -> von der API erfragtes Fenster oder None
@@ -1979,7 +2008,7 @@ class Agent:
                 if name == "memory":
                     return cid, run_memory(args)
                 if name == "subagent" and not self.is_sub:
-                    return cid, run_subagent(args, self.cfg, turn)
+                    return cid, run_subagent(args, self.cfg, turn, self.backend)
                 if name == "ask_user" and not self.is_sub:
                     return cid, run_ask(args, turn)
                 return cid, f"Fehler: unbekanntes Tool {name}"
@@ -2044,7 +2073,8 @@ def save_session(cfg: dict, agent: "Agent") -> None:
         return
     data = {"version": 1, "saved": datetime.datetime.now().isoformat(timespec="minutes"),
             "provider": cfg["provider"], "model": b.model, "fingerprint": fingerprint(agent),
-            "used": b.used, "exact": b.exact, "messages": b.messages}
+            "used": b.used, "exact": b.exact, "cost": getattr(b, "cost", 0.0),
+            "messages": b.messages}
     try:
         ensure_session_dir(strict=True)
         path = agent.session_file
@@ -2162,6 +2192,7 @@ def resume_session(cfg: dict, data: dict, keep: tuple = ()) -> "Agent":
                 changed = m.pop("reasoning_content", None) is not None or changed
     b.messages[:] = messages
     agent.turn_start = len(messages)
+    b.cost = float(data.get("cost") or 0)
     if data.get("used") and not changed:
         b.used, b.exact = data["used"], bool(data.get("exact"))
     else:
@@ -2176,12 +2207,15 @@ def show_resumed(data: dict, agent: "Agent") -> None:
     print(color(context_line(agent), "dim"))
 
 
-def run_subagent(args: dict, cfg: dict, turn: Turn) -> str:
+def run_subagent(args: dict, cfg: dict, turn: Turn, parent=None) -> str:
     label = f"sub:{args.get('name', 'agent')}"
     with PRINT_LOCK:
         show_call("main", f"subagent {label[4:]}", " ".join(args["task"].split()))
     t0 = time.monotonic()
-    result = Agent(cfg, is_sub=True, label=label).run(args["task"], turn)
+    sub = Agent(cfg, is_sub=True, label=label)
+    result = sub.run(args["task"], turn)
+    if parent is not None:  # Kosten des Subagenten zur Sitzungssumme zaehlen
+        parent.cost = getattr(parent, "cost", 0.0) + getattr(sub.backend, "cost", 0.0)
     with PRINT_LOCK:
         show_result("", f"{label[4:]} fertig · {int(time.monotonic() - t0)}s")
     return clip(result or "(Subagent lieferte keinen Text)")
@@ -2987,6 +3021,9 @@ def context_line(agent: "Agent", detail: bool = False) -> str:
     b = agent.backend
     line = (f"{'' if b.exact else '~'}{fmt_tokens(b.used)} / {fmt_tokens(window)} Tokens"
             f" · {round(100 * b.used / window)} %")
+    cost = getattr(b, "cost", 0.0)
+    if cost:
+        line += f" · {fmt_cost(cost)}"
     return f"{b.model}: {line} · Fenster {source}" if detail else line
 
 
