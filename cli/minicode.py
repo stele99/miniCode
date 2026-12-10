@@ -3245,7 +3245,7 @@ def choose_model(cfg: dict, provider: str, default: str = "") -> str:
     while True:
         # Der Suchhinweis (z.B. "Nummer oder Suchtext") geht auch in die Fragekarte des Handys,
         # damit klar ist, dass Suche und Freitext dort moeglich sind.
-        question = {"type": "ask", "title": f"{what} wählen", "options": labels}
+        question = {"type": "ask", "title": f"{what} wählen", "options": labels, "layout": "list"}
         if provider == "openrouter":
             question["title"] += f" · {hint}"
             question["placeholder"] = hint

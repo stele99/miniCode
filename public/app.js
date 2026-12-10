@@ -495,6 +495,7 @@ function renderQuestion() {
     );
     input.placeholder = 'Grund für die Ablehnung (optional)';
   } else {
+    row.classList.toggle('list', q.layout === 'list');
     (q.options || []).forEach((o, i) => row.append(button(o, 'option', () => answer(String(i + 1)))));
     input.placeholder = q.placeholder || (q.options && q.options.length ? 'Eigene Antwort …' : 'Antwort …');
     row.append(button('Senden', 'ok', () => { if (input.value.trim()) answer(input.value.trim()); }));
