@@ -12,6 +12,7 @@ import argparse
 import base64
 import collections
 import concurrent.futures as cf
+import contextlib
 import fcntl
 import datetime
 import getpass
@@ -160,30 +161,71 @@ def color(text: str, c: str) -> str:
     return f"{C[c]}{text}{C['reset']}" if sys.stdout.isatty() else text
 
 
+# Mehrere miniCode-Instanzen teilen sich settings.json: geschrieben wird nur unter einer Sperre,
+# atomar (andere Instanzen lesen nie eine halbe Datei) und nur mit den Werten, die diese Instanz
+# geaendert hat. CONFIG_BASE: Stand der Datei, wie diese Instanz ihn zuletzt gesehen hat.
+CONFIG_BASE: dict = {}
+_UNSET = object()
+
+
+@contextlib.contextmanager
+def file_lock(path: Path):
+    """Exklusive Sperre ueber eine Nachbardatei <path>.lock (auch zwischen Prozessen)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + ".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def write_atomic(path: Path, text: str, mode: int = 0o600) -> None:
+    """Erst in eine eigene Temp-Datei, dann umbenennen: Leser sehen alt oder neu, nie halb."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def read_settings() -> dict:
+    data = json.loads(CONFIG_PATH.read_text()) if CONFIG_PATH.exists() else {}
+    if not isinstance(data, dict):
+        raise ValueError("kein JSON-Objekt")
+    return data
+
+
 def load_config() -> dict:
     cfg = json.loads(json.dumps(DEFAULTS))  # tiefe Kopie: Listen/Dicts nicht mit DEFAULTS teilen
-    if CONFIG_PATH.exists():
-        cfg.update(json.loads(CONFIG_PATH.read_text()))
+    cfg.update(read_settings())
+    CONFIG_BASE.clear()
+    CONFIG_BASE.update(json.loads(json.dumps(cfg)))
     return cfg
 
 
 def save_config(cfg: dict) -> None:
-    # confirm_bash wird bewusst nicht aus der Sitzung uebernommen: --yolo soll nie versehentlich
-    # zum Default werden. Ein von Hand gesetzter Wert in der Datei bleibt erhalten.
-    data = {k: v for k, v in cfg.items() if k != "confirm_bash"}
-    if CONFIG_PATH.exists():
+    """Geaenderte Einstellungen dieser Instanz in die aktuelle Datei uebernehmen.
+
+    Werte, die diese Instanz nicht angefasst hat, bleiben wie in der Datei, auch wenn eine andere
+    Instanz sie inzwischen geaendert hat (Favoriten, remote_token, ...). confirm_bash wird bewusst
+    nie aus der Sitzung uebernommen: --yolo soll nicht versehentlich zum Default werden.
+    """
+    with file_lock(CONFIG_PATH):
         try:
-            old = json.loads(CONFIG_PATH.read_text())
-            if "confirm_bash" in old:
-                data["confirm_bash"] = old["confirm_bash"]
+            data = read_settings()
         except ValueError:
-            pass
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    # Datei enthaelt API-Keys: von Anfang an nur fuer den Nutzer lesbar anlegen
-    fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(data, f, indent=2)
-    os.chmod(CONFIG_PATH, 0o600)
+            data = {}
+        for k, v in cfg.items():
+            if k == "confirm_bash":
+                continue
+            if k not in data or CONFIG_BASE.get(k, _UNSET) != v:
+                data[k] = v
+        # Datei enthaelt API-Keys: nur fuer den Nutzer lesbar
+        write_atomic(CONFIG_PATH, json.dumps(data, indent=2, default=_plain))
+    CONFIG_BASE.update(json.loads(json.dumps({k: v for k, v in cfg.items() if k != "confirm_bash"},
+                                             default=_plain)))
 
 
 # --------------------------------------------------------------------------- Tools
@@ -660,9 +702,17 @@ def confirm_critical(turn: Turn, label: str, tool: str, command: str, reason: st
 
 
 def clean_env(cfg: dict) -> dict:
-    """Umgebung fuer bash-Befehle ohne Zugangsdaten (API-Keys, Tokens, Passwoerter)."""
+    """Umgebung fuer bash-Befehle ohne Zugangsdaten (API-Keys, Tokens, Passwoerter).
+
+    TMPDIR zeigt auf den eigenen Temp-Ordner der aktiven Session: parallel laufende Instanzen und
+    Sessions kommen sich mit mktemp, Python, pip, npm & Co. nicht in die Quere.
+    """
     keep = set(cfg.get("env_keep") or [])
-    return {k: v for k, v in os.environ.items() if k in keep or not SECRET_ENV.search(k)}
+    env = {k: v for k, v in os.environ.items() if k in keep or not SECRET_ENV.search(k)}
+    tmp = session_tmp()
+    if tmp:
+        env.update(TMPDIR=tmp, TMP=tmp, TEMP=tmp)
+    return env
 
 
 def sandbox_prefix(cfg: dict) -> list[str]:
@@ -719,17 +769,23 @@ INSTALLERS = {
 }
 
 
-def save_setting(key: str, value) -> None:
-    """Schreibt genau einen Wert in settings.json, ohne Sitzungs-Optionen (-m, --yolo) mitzuspeichern."""
-    try:
-        data = json.loads(CONFIG_PATH.read_text()) if CONFIG_PATH.exists() else {}
-    except ValueError:
-        return
-    data[key] = value
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(data, f, indent=2)
+def save_setting(key: str, value):
+    """Schreibt genau einen Wert in settings.json, ohne Sitzungs-Optionen (-m, --yolo) mitzuspeichern.
+
+    value darf eine Funktion sein: sie bekommt den aktuellen Wert aus der Datei (oder None) und
+    liefert den neuen, alles unter der Sperre (z.B. Favoriten zweier Instanzen zusammenfuehren).
+    """
+    with file_lock(CONFIG_PATH):
+        try:
+            data = read_settings()
+        except ValueError:
+            return None
+        if callable(value):
+            value = value(data.get(key))
+        data[key] = value
+        write_atomic(CONFIG_PATH, json.dumps(data, indent=2, default=_plain))
+    CONFIG_BASE[key] = json.loads(json.dumps(value, default=_plain))
+    return value
 
 
 def ensure_sandbox(cfg: dict) -> None:
@@ -885,7 +941,8 @@ def run_memory(args: dict) -> str:
     if scope not in ("project", "global"):
         return "Fehler: scope muss project oder global sein."
     f = memory_file(scope)
-    with MEMORY_LOCK:  # parallele Subagenten duerfen sich nicht gegenseitig ueberschreiben
+    # parallele Subagenten und andere miniCode-Instanzen duerfen sich nicht gegenseitig ueberschreiben
+    with MEMORY_LOCK, file_lock(f):
         entries = read_memory(scope)
         if action == "list":
             return "\n".join(f"{i}: {e}" for i, e in enumerate(entries)) or "(leer)"
@@ -908,8 +965,7 @@ def run_memory(args: dict) -> str:
             msg = f"- {entries[idx]}"
         else:
             return "Fehler: action muss add, remove oder list sein."
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text("\n".join(lines) + "\n")
+        write_atomic(f, "\n".join(lines) + "\n", 0o644)
     with PRINT_LOCK:
         show_call("main", f"memory ({scope})", msg)
     return "ok"
@@ -1120,11 +1176,13 @@ def rejects_images(e: BaseException) -> bool:
 
 
 def prune_images(force: bool = False) -> None:
-    """Lokale Bildkopien nach IMAGE_KEEP_DAYS loeschen (beim Start, dann hoechstens stuendlich)."""
+    """Lokale Bildkopien und Temp-Ordner der Sessions nach IMAGE_KEEP_DAYS loeschen (beim Start,
+    dann hoechstens stuendlich)."""
     now = time.time()
     if not force and now - _IMAGES_PRUNED[0] < 3600:
         return
     _IMAGES_PRUNED[0] = now
+    prune_session_tmp(now - IMAGE_KEEP_DAYS * 86400)
     try:
         files = list(IMAGE_DIR.iterdir())
     except OSError:
@@ -1206,7 +1264,9 @@ BASH_TOOL = {
                     "und den Exit-Code. Damit liest, sucht, schreibt und testet man Code "
                     "(cat, grep, sed, heredocs, git, Tests ...). Kein interaktiver Input (stdin ist "
                     "geschlossen). Langlaeufer/Server im Hintergrund starten: "
-                    "`nohup cmd > log 2>&1 &`."),
+                    "`nohup cmd > log 2>&1 &`. Temporaere Dateien nach $TMPDIR (eigener Ordner "
+                    "dieser Session), nicht mit festen Namen direkt unter /tmp: dort arbeiten "
+                    "womoeglich andere Sessions parallel."),
     "parameters": {
         "type": "object",
         "properties": {
@@ -2514,7 +2574,8 @@ def load_sessions() -> list[dict]:
         except (OSError, ValueError):
             continue
         if (isinstance(data, dict) and data.get("version") == 1 and data.get("provider")
-                and isinstance(data.get("messages"), list) and data["messages"]):
+                and isinstance(data.get("messages"), list) and data["messages"]
+                and not open_elsewhere(data.get("remote_id"))):  # laeuft in einer anderen Instanz
             data["_file"] = f
             found.append(data)
     return found
@@ -2677,6 +2738,98 @@ def subfolders() -> list[str]:
     return ["."] + names[:200]
 
 
+# Eine Session darf nur in einer Instanz geladen sein: sonst schreiben zwei Prozesse dieselbe
+# Gespraechsdatei und melden sich mit derselben ID beim Relay. Die aktive Session haelt eine
+# flock-Sperre auf ~/.minicode/locks/<id>.lock; stirbt der Prozess, gibt das System sie frei.
+LOCK_DIR = Path.home() / ".minicode" / "locks"
+TMP_PREFIX = "minicode-"
+_SESSION_LOCK: list = [None, ""]  # [offene Sperrdatei, Session-ID]
+
+
+def claim_session(sid: str) -> bool:
+    """Session fuer diese Instanz sperren und die bisher gesperrte freigeben.
+
+    False: die Session ist in einer anderen Instanz geladen.
+    """
+    if not sid or _SESSION_LOCK[1] == sid:
+        return True
+    try:
+        LOCK_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        f = open(LOCK_DIR / f"{sid}.lock", "a")
+    except OSError:
+        return True  # ohne Sperrverzeichnis lieber weiterarbeiten als gar nicht
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return False
+    old = _SESSION_LOCK[0]
+    _SESSION_LOCK[:] = [f, sid]
+    if old is not None:
+        old.close()
+    return True
+
+
+def open_elsewhere(sid: str) -> bool:
+    """Ist die Session gerade in einer anderen miniCode-Instanz geladen?"""
+    if not isinstance(sid, str) or not sid or sid == _SESSION_LOCK[1]:
+        return False
+    try:
+        f = open(LOCK_DIR / f"{sid}.lock")
+    except OSError:
+        return False
+    with f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            return True
+    return False
+
+
+def session_tmp() -> str:
+    """Eigener Temp-Ordner der aktiven Session (/tmp/minicode-<id>), wird bei Bedarf angelegt."""
+    sid = _SESSION_LOCK[1]
+    if not sid:
+        return ""
+    d = Path("/tmp") / f"{TMP_PREFIX}{sid}"
+    try:
+        d.mkdir(mode=0o700, exist_ok=True)
+        os.utime(d)  # zuletzt benutzt: Aufraeumen erst IMAGE_KEEP_DAYS danach
+    except OSError:
+        return ""
+    return str(d)
+
+
+def prune_session_tmp(cutoff: float) -> None:
+    """Temp-Ordner und Sperrdateien von Sessions, die laenger nicht benutzt wurden, entfernen.
+    Ordner einer gerade (auch in einer anderen Instanz) geladenen Session bleiben."""
+    try:
+        dirs = [d for d in Path("/tmp").glob(f"{TMP_PREFIX}*") if re.fullmatch(r"[0-9a-f]{32}", d.name[len(TMP_PREFIX):])]
+    except OSError:
+        dirs = []
+    for d in dirs:
+        sid = d.name[len(TMP_PREFIX):]
+        try:
+            if (d.is_dir() and not d.is_symlink() and d.stat().st_uid == os.getuid()
+                    and d.stat().st_mtime < cutoff and sid != _SESSION_LOCK[1] and not open_elsewhere(sid)):
+                shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            pass
+    known = {e["id"] for e in index_read()}
+    try:
+        locks = list(LOCK_DIR.glob("*.lock"))
+    except OSError:
+        locks = []
+    for f in locks:
+        sid = f.stem
+        try:
+            if (sid not in known and sid != _SESSION_LOCK[1] and f.stat().st_mtime < cutoff
+                    and not open_elsewhere(sid)):
+                f.unlink()
+        except OSError:
+            pass
+
+
 def root_sessions(agent: "Agent") -> list[dict]:
     """Sessions unter dem Startordner, die geladene zuerst, dann die zuletzt benutzten."""
     entries = [e for e in index_read() if in_root(e["cwd"])]
@@ -2710,7 +2863,8 @@ def session_when(e: dict) -> str:
 def sessions_state(agent: "Agent") -> list[dict]:
     """Liste fuers Handy (state.sessions)."""
     return [{"id": e["id"], "name": session_title(e), "path": session_folder(e),
-             "active": e["id"] == agent.remote_id, "updated": session_when(e)}
+             "active": e["id"] == agent.remote_id, "updated": session_when(e),
+             "elsewhere": open_elsewhere(e["id"])}
             for e in root_sessions(agent)[:50]]
 
 
@@ -2779,6 +2933,8 @@ def switch_session(cfg: dict, agent: "Agent", entry: dict) -> "Agent":
         raise HarnessError(f"{target} liegt nicht unter dem Startordner {tilde(str(ROOT))}.")
     if not target.is_dir():
         raise HarnessError(f"Ordner {tilde(str(target))} gibt es nicht (mehr).")
+    if not claim_session(entry["id"]):
+        raise HarnessError(f"{session_title(entry)} ist gerade in einer anderen miniCode-Instanz geöffnet.")
     if agent.backend.messages:
         save_session(cfg, agent)
     else:
@@ -2798,6 +2954,7 @@ def switch_session(cfg: dict, agent: "Agent", entry: dict) -> "Agent":
         new = load_session_entry(cfg, entry)
     except BaseException:
         os.chdir(before)
+        claim_session(agent.remote_id)
         raise
     PENDING_IMAGES[:] = SESSION_IMAGES.pop(new.remote_id, [])
     if not new.backend.messages:
@@ -2824,9 +2981,11 @@ def print_sessions(found: list[dict], agent: "Agent") -> None:
     width = len(str(len(found)))
     for i, e in enumerate(found, 1):
         here = e["id"] == agent.remote_id
+        other = not here and open_elsewhere(e["id"])
         line = f"  {i:>{width}}) {'● ' if here else '  '}{session_title(e)}"
         meta = f"  {session_folder(e)}" + (f" · {session_when(e)}" if session_when(e) else "")
-        print((color(line, "cyan") if here else line) + color(meta + ("  ← aktiv" if here else ""), "dim"))
+        tag = "  ← aktiv" if here else "  (in anderer Instanz offen)" if other else ""
+        print((color(line, "cyan") if here else color(line, "dim") if other else line) + color(meta + tag, "dim"))
 
 
 def show_resumed(data: dict, agent: "Agent") -> None:
@@ -3878,20 +4037,27 @@ def toggle_favorite(cfg: dict, provider: str, model: str) -> bool:
 
     Liest die Datei neu, damit Favoriten aus einer zweiten laufenden Instanz nicht verloren gehen.
     """
+    result = [False]
+
+    def toggle(saved):
+        favs = dict(saved if isinstance(saved, dict) else cfg.get("favorite_models") or {})
+        names = [n for n in favs.get(provider) or [] if isinstance(n, str) and n]
+        result[0] = on = model not in names
+        names = names + [model] if on else [n for n in names if n != model]
+        if names:
+            favs[provider] = names
+        else:
+            favs.pop(provider, None)
+        return favs
+
     try:
-        saved = json.loads(CONFIG_PATH.read_text()).get("favorite_models") if CONFIG_PATH.exists() else None
-    except (OSError, ValueError):
-        saved = None
-    favs = dict(saved if isinstance(saved, dict) else cfg.get("favorite_models") or {})
-    names = [n for n in favs.get(provider) or [] if isinstance(n, str) and n]
-    on = model not in names
-    names = names + [model] if on else [n for n in names if n != model]
-    if names:
-        favs[provider] = names
-    else:
-        favs.pop(provider, None)
+        favs = save_setting("favorite_models", toggle)
+    except OSError:
+        favs = None
+    if favs is None:  # Datei kaputt/nicht schreibbar: wenigstens in dieser Sitzung
+        favs = toggle(cfg.get("favorite_models"))
     cfg["favorite_models"] = favs
-    save_setting("favorite_models", favs)
+    on = result[0]
     if REMOTE is not None:
         REMOTE.refresh_catalog(cfg)  # Vorschlaege fuer /sub usw. auf dem Handy
     return on
@@ -4458,6 +4624,10 @@ def main():
     entry = next((e for e in index_read() if e["id"] == (session_id or agent.remote_id)), None)
     if entry is not None and Path(entry["cwd"]).resolve() == Path.cwd().resolve():
         agent.remote_id, agent.name = entry["id"], entry.get("name") or agent.name
+    if not claim_session(agent.remote_id):  # zwei Instanzen gleichzeitig gestartet
+        print(color("Diese Sitzung ist gerade in einer anderen miniCode-Instanz geöffnet, neues Gespräch.", "yellow"))
+        agent, resumed = Agent(cfg), None
+        claim_session(agent.remote_id)
     if a.prompt:
         try:
             agent.run(" ".join(a.prompt))
@@ -4795,6 +4965,9 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                     if target is None:
                         print(color(f"Keine Session {sid}.", "red"))
                         continue
+                    if open_elsewhere(target["id"]):
+                        print(color(f"{session_title(target)} ist in einer anderen Instanz geöffnet; dort umbenennen.", "yellow"))
+                        continue
                     text = text.strip()
                 text = " ".join(text.split())[:80]
                 if not text:
@@ -4820,6 +4993,9 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                     continue
                 if entry["id"] == agent.remote_id:
                     print(color("Die aktive Session lässt sich nicht schließen; erst mit /sessions wechseln.", "yellow"))
+                    continue
+                if open_elsewhere(entry["id"]):
+                    print(color(f"{session_title(entry)} ist in einer anderen Instanz geöffnet.", "yellow"))
                     continue
                 try:
                     index_change(lambda es: [e for e in es if e["id"] != entry["id"]])

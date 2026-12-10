@@ -150,6 +150,19 @@ eine Session aus der Liste, darunter legt „Neue Session" eine an (Ordner aus d
 Name optional). Nur die aktive Session ist mit dem Relay verbunden; nach einem Wechsel folgt die
 Oberfläche von selbst der neuen.
 
+**Mehrere miniCode gleichzeitig** (z.B. zwei tmux-Fenster im selben Startordner) vertragen sich:
+
+- Eine Session ist immer nur in einer Instanz geladen (Sperre unter `~/.minicode/locks/`, die das
+  System beim Beenden oder Absturz freigibt). Andere Instanzen zeigen sie in `/sessions` und am Handy
+  als „in anderer Instanz offen" und öffnen, benennen oder schließen sie nicht; `-c` und `/resume`
+  überspringen sie.
+- Jede Session hat ein eigenes Temp-Verzeichnis `/tmp/minicode-<id>`, das bash als `$TMPDIR` (auch
+  `TMP`/`TEMP`) bekommt; das Modell wird angewiesen, dort statt mit festen Namen unter `/tmp` zu
+  arbeiten. Unbenutzte Temp-Verzeichnisse werden nach 10 Tagen gelöscht.
+- `settings.json` und Memory werden unter einer Sperre und atomar geschrieben. `/save` und
+  `/connect` übernehmen nur, was diese Instanz geändert hat; Änderungen einer anderen Instanz
+  (Favoriten, `/remote setup`, ...) bleiben erhalten.
+
 ### Plan je Sitzung
 
 Bei umfangreichen Aufgaben (mehrere Dateien, viele abhängige Schritte) legt der Agent zuerst eine

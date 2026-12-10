@@ -468,6 +468,19 @@ function renderSessions() {
   const busyNote = () => !info.busy || confirm('miniCode arbeitet gerade. Erst nach diesem Zug ausführen?');
   $('sessions').replaceChildren(...list.map((s) => {
     const buttons = [];
+    if (s.elsewhere) {
+      // in einer anderen miniCode-Instanz geladen: nur dorthin springen, nicht übernehmen
+      const there = (state.agents || []).some((a) => a.id === s.id && a.online);
+      if (there) {
+        buttons.push(button('Anzeigen', '', () => {
+          selectAgent(s.id);
+          closeMenu();
+        }));
+      }
+      const li = item(s.name, `${s.path}${s.updated ? ` · ${s.updated}` : ''} · in anderer Instanz offen`, ...buttons);
+      li.classList.add('elsewhere-session');
+      return li;
+    }
     if (!s.active) {
       buttons.push(button('Öffnen', 'ok', async () => {
         if (!busyNote()) return;
