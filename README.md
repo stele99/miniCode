@@ -310,7 +310,9 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
 - Am PC sendet **Enter**, **Shift+Enter** oder **Strg+Enter** macht eine neue Zeile. Am Handy ist
   Enter der Zeilenumbruch, gesendet wird mit dem Knopf.
 - Ausgaben und Eingaben kommen nach Bruchteilen einer Sekunde an. Das Relay antwortet auf jede
-  Abfrage sofort, Browser und miniCode fragen alle 0,4 s nach. So belegt keine Anfrage länger als
+  Abfrage sofort, Browser und miniCode fragen nach kurzer Pause wieder nach: 0,4 s, solange nur ein
+  Nutzer eine miniCode-Instanz verbunden hat, je weiterem Nutzer 0,5 s mehr, höchstens 2 s
+  (`RELAY_RETRY_MIN_MS`, `RELAY_RETRY_MAX_MS`). So belegt keine Anfrage länger als
   ein paar Millisekunden einen PHP-Thread; mit Long-Polling (eine Anfrage wartet bis zu 20 s auf
   Neues) standen bei wenigen Threads alle anderen Anfragen sekundenlang an. Wer dem Container
   genug Threads gibt (`FRANKENPHP_CONFIG=num_threads 32`), kann mit `RELAY_WAIT_SECONDS=20` wieder

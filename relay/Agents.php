@@ -19,9 +19,31 @@ final class Agents
     private const COMMAND_KINDS = ['prompt', 'answer', 'interrupt'];
     // Wie lange eine Abfrage auf Neues wartet. Jede wartende Abfrage belegt einen PHP-Thread; hat der
     // Container nur wenige (FrankenPHP: 2 je CPU), stehen alle anderen Anfragen sonst Sekunden an.
-    // Standard 0: sofort antworten, die Clients fragen nach RETRY_MS wieder. Mit genug Threads
+    // Standard 0: sofort antworten, die Clients fragen nach retryMs() wieder. Mit genug Threads
     // (FRANKENPHP_CONFIG=num_threads …) kann RELAY_WAIT_SECONDS z.B. 20 sein (Long-Polling).
-    private const RETRY_MS = 400;
+    // Abstand der Abfragen: bei einem Nutzer RELAY_RETRY_MIN_MS (0,4 s), je weiterem Nutzer mit
+    // verbundener miniCode-Instanz länger, höchstens RELAY_RETRY_MAX_MS (2 s). So bleibt es für einen
+    // schnell und die Last wächst bei vielen nicht mit.
+    private const RETRY_MIN_MS = 400;
+    private const RETRY_MAX_MS = 2000;
+    private const RETRY_STEP_MS = 500;
+    private static ?int $retry = null;
+
+    private static function retryMs(): int
+    {
+        if (self::$retry !== null) {
+            return self::$retry;
+        }
+        $min = max(100, (int) (Relay::env('RELAY_RETRY_MIN_MS', '') ?: self::RETRY_MIN_MS));
+        $max = max($min, (int) (Relay::env('RELAY_RETRY_MAX_MS', '') ?: self::RETRY_MAX_MS));
+        try {
+            $users = (int) (Relay::one('SELECT COUNT(DISTINCT user_id) AS n FROM agents WHERE online = 1 AND last_seen > ?',
+                [time() - self::ONLINE_SECONDS])['n'] ?? 0);
+        } catch (\Throwable) {
+            $users = 1;
+        }
+        return self::$retry = min($max, $min + self::RETRY_STEP_MS * max(0, $users - 1));
+    }
 
     private static ?bool $jsonPatch = null;
 
@@ -203,7 +225,7 @@ final class Agents
                 Relay::releaseSlot($deviceSlot);
                 Relay::releaseSlot($agentSlot);
                 $agentSlot = $deviceSlot = null;
-                $waitSecs = 0.0;  // Worker nicht blockieren, Client pollt nach RETRY_MS erneut
+                $waitSecs = 0.0;  // Worker nicht blockieren, Client pollt nach retryMs() erneut
             }
         }
         try {
@@ -231,7 +253,7 @@ final class Agents
                 usleep(150_000);
             } while (microtime(true) < $end && !connection_aborted());
             self::touch($id);
-            Relay::json(['commands' => [], 'retry' => $waitSecs > 0.0 ? 0 : self::RETRY_MS]);
+            Relay::json(['commands' => [], 'retry' => $waitSecs > 0.0 ? 0 : self::retryMs()]);
         } finally {
             Relay::releaseSlot($deviceSlot);
             Relay::releaseSlot($agentSlot);
@@ -383,7 +405,7 @@ final class Agents
         if ($waitSecs > 0.0) {
             $slot = Relay::acquireSlot('user-events:' . $user['id'], self::MAX_EVENT_POLLS_PER_USER);
             if ($slot === null) {
-                $waitSecs = 0.0;  // Worker nicht blockieren, Client pollt nach RETRY_MS erneut
+                $waitSecs = 0.0;  // Worker nicht blockieren, Client pollt nach retryMs() erneut
             }
         }
         try {
@@ -396,7 +418,7 @@ final class Agents
                 usleep(150_000);
             } while (microtime(true) < $end && !connection_aborted());
             Relay::json([
-                'retry' => $rows || $waitSecs > 0.0 ? 0 : self::RETRY_MS,
+                'retry' => $rows || $waitSecs > 0.0 ? 0 : self::retryMs(),
                 'agent' => self::row(self::userAgent($user, $id)),
                 'events' => array_map(static fn (array $r) => [
                     'id' => (int) $r['id'], 'at' => (int) $r['created_at'], 'kind' => $r['kind'],
