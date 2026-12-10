@@ -2474,6 +2474,17 @@ class Remote:
             else:
                 self.emit("out", text=text)
 
+    def refresh_catalog(self, cfg: dict) -> None:
+        """Befehlsliste nach dem Modell-Laden erneut schicken, falls sie sich geaendert hat."""
+        try:
+            catalog = command_catalog(cfg)
+            key = json.dumps(catalog, sort_keys=True)
+            if key != self.sent_catalog:  # nur bei Aenderung (Relay fuehrt den Zustand zusammen)
+                self.sent_catalog = key
+                self.emit("state", commands=catalog)
+        except Exception:
+            pass
+
     def state(self, cfg: dict | None = None, agent=None, **extra) -> None:
         data = {"busy": self.busy, "question": self.open_question, **extra}
         if cfg is not None:
@@ -3102,6 +3113,7 @@ def connect(cfg: dict, provider: str | None = None) -> None:
                      else COMPAT.get(provider, {}).get("model", ""))
     _MODELS.pop(provider, None)  # mit den neuen Zugangsdaten frisch abfragen
     _MODELS_LOADING.discard(provider)
+    _MODELS_RETRY.pop(provider, None)
     _PRICES = {k: v for k, v in _PRICES.items() if k[0] != provider}
     trial = {**cfg, "credentials": {**cfg.get("credentials", {}), provider: creds}}
     model = choose_model(trial, provider, default_model)
@@ -3113,8 +3125,9 @@ def connect(cfg: dict, provider: str | None = None) -> None:
     print(color(f"gespeichert: {CONFIG_PATH}", "dim"))
 
 
-_MODELS: dict = {}       # provider -> vom Anbieter gemeldete Modelle ([] = keine Liste)
+_MODELS: dict = {}       # provider -> vom Anbieter gemeldete Modelle
 _MODELS_LOADING: set = set()
+_MODELS_RETRY: dict = {}  # provider -> fruehester neuer Versuch nach einem Fehlschlag
 _PRICES: dict = {}       # (provider, modell) -> {"prompt": $/Token, "completion": $/Token, ...}
 
 
@@ -3126,17 +3139,43 @@ def fetch_models(cfg: dict, provider: str) -> list[str]:
         except Exception:  # keine Zugangsdaten, offline, Endpunkt fehlt
             found = []
         if not found:  # nichts gemeldet: die Liste aus der Doku, wenn es eine gibt
-            return list(COMPAT.get(provider, {}).get("models", []))
-        _MODELS[provider] = sorted(set(found))
-    return _MODELS[provider]
+            found = COMPAT.get(provider, {}).get("models", [])
+        if found:
+            _MODELS[provider] = sorted(set(found))
+            _MODELS_RETRY.pop(provider, None)
+        elif provider in ("azure", "foundry"):
+            _MODELS[provider] = []  # diese Anbieter liefern keine brauchbare Liste
+        else:
+            # Fehlschlag nicht dauerhaft merken: sonst bliebe das Menue bis zum Neustart leer
+            _MODELS_RETRY[provider] = time.monotonic() + 30
+            return []
+    return _MODELS.get(provider, [])
 
 
 def cached_models(cfg: dict, provider: str) -> list[str]:
     """Wie fetch_models, aber ohne zu warten: laedt im Hintergrund, liefert bis dahin []."""
-    if provider not in _MODELS and provider not in _MODELS_LOADING:
+    if (provider not in _MODELS and provider not in _MODELS_LOADING
+            and time.monotonic() >= _MODELS_RETRY.get(provider, 0)):
         def load():
-            fetch_models(cfg, provider)
-            _MODELS.setdefault(provider, [])  # Fehlschlag nicht bei jedem Tastendruck wiederholen
+            try:
+                found = fetch_models(cfg, provider)
+                if not found and provider not in ("azure", "foundry"):
+                    time.sleep(2)  # erster Verbindungsaufbau kann klemmen: noch ein Versuch
+                    fetch_models(cfg, provider)
+            finally:
+                _MODELS_LOADING.discard(provider)
+            remote = REMOTE
+            if remote is not None:
+                remote.refresh_catalog(cfg)
+            # offenes Menue im Terminal neu aufbauen, wenn die Liste jetzt da ist
+            app = getattr(getattr(UPDATE, "session", None), "app", None)
+            if app is not None and app.is_running:
+                def poke():
+                    buf = app.current_buffer
+                    if buf.complete_state is not None:
+                        buf.complete_state = None  # sonst verwirft start_completion den Aufruf
+                        buf.start_completion()
+                app.loop.call_soon_threadsafe(poke)
         _MODELS_LOADING.add(provider)
         threading.Thread(target=load, daemon=True).start()
     return _MODELS.get(provider, [])
