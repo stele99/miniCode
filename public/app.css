@@ -504,3 +504,28 @@ input[type=radio] { accent-color: var(--accent); }
 .slash-name { font-family: var(--mono); font-size: .9rem; font-weight: 600; }
 .slash-args { font-family: var(--mono); font-size: .8rem; color: var(--dim); }
 .slash-meta { flex-basis: 100%; font-size: .78rem; color: var(--dim); line-height: 1.35; }
+
+/* Ausgabe eines Befehls: 3 Zeilen, Antippen zeigt den Rest der Vorschau */
+.log .out.tool {
+  color: var(--dim);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
+  position: relative;
+}
+.log .out.tool.clamped { cursor: pointer; }
+.log .out.tool.clamped::after {
+  content: "mehr";
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  padding: 0 .1rem 0 2.5rem;
+  font-family: var(--sans);
+  font-size: .75rem;
+  color: var(--accent);
+  background: linear-gradient(90deg, transparent, var(--bg) 2rem);
+}
+.log .out.tool.open { display: block; cursor: pointer; }
+.log .out.tool.open::after { display: none; }

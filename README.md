@@ -275,6 +275,9 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
   Streamen. Tool-Aufrufe und Befehlsausgaben bleiben Terminaltext. miniCode markiert dazu Text des
   Modells (`md: true`); der Renderer (`public/markdown.js`) baut DOM-Knoten statt HTML, eingebettetes
   HTML erscheint als Text, Links nur mit `http`/`https`.
+- **Befehlsausgaben** zeigt das Handy auf 3 Zeilen gekürzt (lange Zeilen brechen dort sonst in viele
+  um); Antippen klappt die Vorschau auf, die auch das Terminal zeigt. miniCode markiert sie dazu
+  (`tool: true`).
 - **Als App (PWA):** Die Oberfläche lässt sich auf den Startbildschirm legen und läuft dann in einem
   eigenen Fenster ohne Browserleiste. Android/Chrome und PC (Chrome, Edge): Menü → **App** →
   „Als App installieren“ (oder das Installieren-Symbol in der Adressleiste). iPhone/iPad: in Safari

@@ -329,10 +329,14 @@ def show_result(body: str, note: str = "", bad: bool = False, limit: int = 4) ->
         parts.append(f"… +{len(lines) - limit} Zeilen")
     if not parts and not note:
         parts = ["(keine Ausgabe)"]
-    for i, part in enumerate(parts):
-        print(color(("  ⎿ " if i == 0 else "    ") + part, "dim"))
-    if note:
-        print(color(("    " if parts else "  ⎿ ") + note, "red" if bad else "dim"))
+    TOOL_OUTPUT.on = True  # Fernsteuerung: Ausgabe eines Befehls, das Handy kuerzt sie auf 3 Zeilen
+    try:
+        for i, part in enumerate(parts):
+            print(color(("  ⎿ " if i == 0 else "    ") + part, "dim"))
+        if note:
+            print(color(("    " if parts else "  ⎿ ") + note, "red" if bad else "dim"))
+    finally:
+        TOOL_OUTPUT.on = False
 
 
 def read_lines(prompt: str) -> str:
@@ -2098,6 +2102,7 @@ def run_subagent(args: dict, cfg: dict, turn: Turn) -> str:
 # --------------------------------------------------------------------------- Fernsteuerung
 
 MODEL_TEXT = threading.local()  # .on: stdout-Schreiben kommt gerade aus dem Text des Modells
+TOOL_OUTPUT = threading.local()  # .on: stdout-Schreiben ist die Vorschau einer Befehlsausgabe (show_result)
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x01\x02]")
 
 
@@ -2307,6 +2312,8 @@ class Remote:
         if text:
             if getattr(MODEL_TEXT, "on", False):
                 self.emit("out", text=text, md=True)
+            elif getattr(TOOL_OUTPUT, "on", False):
+                self.emit("out", text=text, tool=True)
             else:
                 self.emit("out", text=text)
 
@@ -2331,7 +2338,8 @@ class Remote:
         merged: list = []
         for it in items:
             if (it["kind"] == "out" and merged and merged[-1]["kind"] == "out"
-                    and it["data"].get("md") == merged[-1]["data"].get("md")):
+                    and it["data"].get("md") == merged[-1]["data"].get("md")
+                    and it["data"].get("tool") == merged[-1]["data"].get("tool")):
                 merged[-1]["data"]["text"] += it["data"]["text"]
                 merged[-1]["n"] = merged[-1].get("n", 1) + 1
             else:

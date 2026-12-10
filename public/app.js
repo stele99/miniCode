@@ -247,13 +247,17 @@ function apply(ev) {
         break;
       }
       state.md = null;
-      if (!state.outNode) {
+      const tool = !!d.tool;
+      if (!state.outNode || state.outTool !== tool) {
         state.outNode = document.createElement('div');
-        state.outNode.className = 'out';
+        state.outNode.className = tool ? 'out tool' : 'out';
+        state.outTool = tool;
+        if (tool) state.outNode.addEventListener('click', toggleTool);
         append(state.outNode);
       }
       const stick = nearBottom();
       state.outNode.append(d.text || '');
+      if (tool) markClamped(state.outNode);
       if (stick) scrollDown(true);
       break;
     }
@@ -292,6 +296,19 @@ function apply(ev) {
     default:
       break;
   }
+}
+
+/** Ausgabe eines Befehls: auf 3 Zeilen gekürzt, Antippen klappt auf und zu. */
+function markClamped(node) {
+  if (!node.classList.contains('open')) {
+    node.classList.toggle('clamped', node.scrollHeight > node.clientHeight + 2);
+  }
+}
+function toggleTool(ev) {
+  const node = ev.currentTarget;
+  if (!node.classList.contains('clamped') && !node.classList.contains('open')) return;
+  if (getSelection && String(getSelection())) return;   // Text markieren klappt nicht zu
+  node.classList.toggle('open');
 }
 
 /** Text des Modells: als Markdown sammeln und höchstens einmal je Frame neu zeichnen. */
@@ -849,6 +866,7 @@ function setFont(px) {
   $('font-down').disabled = f <= FONT_MIN;
   $('font-up').disabled = f >= FONT_MAX;
   resize();
+  document.querySelectorAll('.out.tool').forEach(markClamped);
   if (stick) scrollDown(true);
 }
 $('font-down').addEventListener('click', () => setFont(fontSize() - 1));
