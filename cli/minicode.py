@@ -1889,6 +1889,7 @@ class Agent:
         self.session_file = session_dir() / f"{stamp}-{os.getpid()}{f'-{n}' if n else ''}.json"
         self.system = self.build_system()
         self.turn_start = 0
+        self.remote_id = uuid.uuid4().hex  # Instanz-ID im Relay, wird mit der Sitzung gespeichert
 
     def build_system(self) -> str:
         """Der Prompt nennt die Plan-Datei des Gespraechs (Subagenten fuehren keinen Plan)."""
@@ -2093,7 +2094,7 @@ def save_session(cfg: dict, agent: "Agent") -> None:
     data = {"version": 1, "saved": datetime.datetime.now().isoformat(timespec="minutes"),
             "provider": cfg["provider"], "model": b.model, "fingerprint": fingerprint(agent),
             "used": b.used, "exact": b.exact, "cost": getattr(b, "cost", 0.0),
-            "messages": b.messages}
+            "remote_id": getattr(agent, "remote_id", ""), "messages": b.messages}
     try:
         ensure_session_dir(strict=True)
         path = agent.session_file
@@ -2196,6 +2197,9 @@ def resume_session(cfg: dict, data: dict, keep: tuple = ()) -> "Agent":
     if data.get("_file"):  # dieselbe Datei weiterschreiben, derselbe Plan (steht im Prompt)
         agent.session_file = data["_file"]
         agent.system = agent.build_system()
+    saved_remote = data.get("remote_id")
+    if isinstance(saved_remote, str) and re.fullmatch(r"[0-9a-f]{32}", saved_remote):
+        agent.remote_id = saved_remote
     b, messages = agent.backend, data["messages"]
     changed = False
     if family(provider) == "anthropic":
@@ -2259,15 +2263,22 @@ class Remote:
     """
     MAX_BACKLOG = 5000  # Ereignisse, die bei fehlender Verbindung gepuffert werden
 
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, agent=None):
         url = (cfg.get("remote_url") or "").rstrip("/")
         token = cfg.get("remote_token") or os.environ.get("MINICODE_REMOTE_TOKEN", "")
         if not url.startswith(("https://", "http://")) or not token:
             raise HarnessError("Fernsteuerung nicht eingerichtet: /remote setup")
         self.url, self.token = url, token
-        # nach einem Selbst-Update dieselbe Instanz weiterfuehren (Handy bleibt drauf)
+        # Nach einem Selbst-Update (MINICODE_REMOTE_ID) oder beim Fortsetzen einer Sitzung
+        # (agent.remote_id) dieselbe Instanz im Relay weiterführen, damit das Handy verbunden bleibt
         reuse = os.environ.pop("MINICODE_REMOTE_ID", "")
-        self.id = reuse if re.fullmatch(r"[0-9a-f]{32}", reuse) else uuid.uuid4().hex
+        saved = getattr(agent, "remote_id", "") if agent is not None else ""
+        if re.fullmatch(r"[0-9a-f]{32}", reuse):
+            self.id = reuse
+        elif re.fullmatch(r"[0-9a-f]{32}", saved):
+            self.id = saved
+        else:
+            self.id = uuid.uuid4().hex
         self.cmd_after = 0                       # letzter schon zugestellter Befehl (vom Relay)
         self.sent_catalog = None                 # zuletzt geschickte Befehlsliste (JSON)
         self.events: queue.Queue = queue.Queue()
@@ -2720,18 +2731,20 @@ def ask_line(prompt: str, question: dict, multi: bool = False) -> str:
         raise
 
 
-def remote_start(cfg: dict, session=None) -> bool:
+def remote_start(cfg: dict, session=None, agent=None) -> bool:
     global REMOTE
     if REMOTE and not REMOTE.stopped.is_set():
         return True
     try:
-        REMOTE = Remote(cfg)
+        REMOTE = Remote(cfg, agent)
         REMOTE.session = session
         REMOTE.start(cfg)
     except HarnessError as e:
         REMOTE = None
         print(color(f"✗ {e}", "red"))
         return False
+    if agent is not None:
+        agent.remote_id = REMOTE.id  # in der Sitzung mit speichern, damit /resume weiter verbindet
     print(color(f"📱 Fernsteuerung an · {cfg['remote_url']}", "dim"))
     return True
 
@@ -3430,7 +3443,7 @@ def main():
     # systemctl stop / kill: wie Ctrl+D beenden, damit das Relay die Instanz abmeldet
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     if a.remote or cfg.get("remote"):
-        if remote_start(cfg, session):  # nach make_session: prompt_toolkit schreibt am Tee vorbei
+        if remote_start(cfg, session, agent):  # nach make_session: prompt_toolkit schreibt am Tee vorbei
             REMOTE.state(cfg, agent)
         elif a.remote and not sys.stdin.isatty():
             sys.exit(1)
@@ -3582,10 +3595,14 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                         remote_stop()
                         remote_setup(cfg)
                         arg = "an"
-                    if arg == "an" and remote_start(cfg, session):
+                    if arg == "an" and remote_start(cfg, session, agent):
+                        cfg["remote"] = True
+                        save_setting("remote", True)
                         REMOTE.state(cfg, agent)
                     elif arg == "aus":
                         remote_stop()
+                        cfg["remote"] = False
+                        save_setting("remote", False)
                     elif arg not in (None, "an"):
                         print(color("/remote [an | aus | setup]", "red"))
                         continue

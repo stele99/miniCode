@@ -139,9 +139,15 @@ async function loadAgents() {
     if (!handleError(e)) setBadge('Relay nicht erreichbar', 'bad');
     return;
   }
-  if (!state.agents.some((a) => a.id === state.agent)) {
+  const current = state.agents.find((a) => a.id === state.agent);
+  if (!current) {
     const first = state.agents.find((a) => a.online) || state.agents[0];
     selectAgent(first ? first.id : '');
+  } else if (!current.online) {
+    // Abgemeldete Sitzung nicht festhalten: ist genau eine Instanz online (z.B. nach CLI-Neustart
+    // oder -Resume mit neuer Instanz-ID), automatisch dorthin wechseln
+    const online = state.agents.filter((a) => a.online);
+    if (online.length === 1) selectAgent(online[0].id);
   }
   const sel = $('agent');
   sel.replaceChildren(...state.agents.map((a) => {
