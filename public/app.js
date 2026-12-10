@@ -501,9 +501,29 @@ function renderActivity() {
   if (!activityTimer) activityTimer = setInterval(draw, 120);
 }
 
+/** Stern neben einer Option: setzt/entfernt den Favoriten, die Karte bleibt offen. */
+async function toggleStar(q, i, star) {
+  const on = !star.classList.contains('on');
+  star.classList.toggle('on', on);
+  star.textContent = on ? '★' : '☆';
+  star.classList.add('pending');
+  try {
+    await api('POST', '/command', { agent: state.agent, kind: 'answer', qid: q.qid, text: `*${i + 1}` });
+  } catch (e) {
+    star.classList.toggle('on', !on);
+    star.textContent = on ? '☆' : '★';
+    star.classList.remove('pending');
+    if (!handleError(e)) alert(e.message);
+  }
+}
+
 function renderQuestion() {
   const box = $('question');
   const q = state.question;
+  // Dieselbe Frage neu gezeigt (z.B. nach einem Stern): Scrollstand und Eingabe behalten
+  const same = q && box.dataset.qid === q.qid;
+  const keep = same ? { top: box.scrollTop, text: (box.querySelector('input') || {}).value || '' } : null;
+  box.dataset.qid = q ? q.qid : '';
   box.replaceChildren();
   box.hidden = !q;
   if (!q) return;
@@ -543,11 +563,26 @@ function renderQuestion() {
     input.placeholder = 'Grund für die Ablehnung (optional)';
   } else {
     row.classList.toggle('list', q.layout === 'list');
-    (q.options || []).forEach((o, i) => row.append(button(o, 'option', () => answer(String(i + 1)))));
+    const starred = Array.isArray(q.starred) ? q.starred : null;
+    (q.options || []).forEach((o, i) => {
+      const pick = button(o, 'option', () => answer(String(i + 1)));
+      if (!starred) { row.append(pick); return; }
+      const wrap = document.createElement('div');
+      wrap.className = 'option-row';
+      const star = button(starred[i] ? '★' : '☆', 'star' + (starred[i] ? ' on' : ''), () => toggleStar(q, i, star));
+      star.title = 'Favorit: steht dann immer oben';
+      star.setAttribute('aria-label', `${o} als Favorit ${starred[i] ? 'entfernen' : 'markieren'}`);
+      wrap.append(pick, star);
+      row.append(wrap);
+    });
     input.placeholder = q.placeholder || (q.options && q.options.length ? 'Eigene Antwort …' : 'Antwort …');
     row.append(button('Senden', 'ok', () => { if (input.value.trim()) answer(input.value.trim()); }));
   }
   box.append(row, input);
+  if (keep) {
+    input.value = keep.text;
+    box.scrollTop = keep.top;
+  }
 }
 
 // ------------------------------------------------------------------ Senden

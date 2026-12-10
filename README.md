@@ -195,11 +195,19 @@ fragt Base-URL (bis vor `/chat/completions`), API-Key und Modell, z.B. `/connect
 `https://openrouter.ai/api/v1`. Danach wechselt man mit `/provider <name>` oder `-p <name>`.
 
 - Die Modelle fragt miniCode beim Anbieter ab (`<Base-URL>/models`, bei DeepSeek also
-  `https://api.deepseek.com/models`) und bietet sie zur Auswahl an: in `/connect` als nummerierte
-  Liste, bei `/model` ohne Name ebenso, im Menü hinter `/model ` als Vorschläge, und nach
-  `/provider <name>`, wenn es das bisherige Modell dort nicht gibt. Dasselbe gilt für `anthropic`
-  (Models-API). Azure und Foundry liefern keine brauchbare Liste; dort tippt man den Namen. Ein Name
-  lässt sich immer auch direkt eingeben.
+  `https://api.deepseek.com/models`) und bietet sie zur Auswahl an: bei `/model` ohne Name, in
+  `/connect`, im Menü hinter `/model ` als Vorschläge, und nach `/provider <name>`, wenn es das
+  bisherige Modell dort nicht gibt. Dasselbe gilt für `anthropic` (Models-API). Azure und Foundry
+  liefern keine brauchbare Liste; dort tippt man den Namen. Ein Name lässt sich immer auch direkt
+  eingeben.
+- **Auswahlliste im Terminal:** ↑/↓ wählen, Enter übernimmt, Tippen filtert die Liste (bei
+  OpenRouter: sucht in allen Modellen), Esc lässt das Modell unverändert.
+- **Favoriten:** In der Auswahl setzt oder entfernt die **Leertaste** den Favoriten (★) für das
+  markierte Modell; am Handy der Stern neben dem Modell. Favoriten stehen bei diesem Anbieter immer
+  oben, auch in den Vorschlägen hinter `/model ` und `/sub `, und auch dann, wenn sie nicht in der
+  Liste des Anbieters stehen (z.B. ein über die Suche gefundenes OpenRouter-Modell). Gespeichert
+  werden sie je Anbieter in `~/.minicode/settings.json` (`favorite_models`). Ohne Auswahlliste
+  (keine Terminal-Eingabe) gilt die nummerierte Liste: `*3` schaltet den Favoriten für Nr. 3 um.
 - Z.ai dokumentiert keinen Endpunkt für die Modellliste. miniCode versucht die Abfrage trotzdem und
   nimmt sonst die Modelle aus der Z.ai-Doku (`glm-5.4`, `glm-5.3`, `glm-5.3-flash`, ... Stand
   12/2026). Für `glm-5.4` ist das Kontextfenster laut Doku (1M) hinterlegt.
@@ -241,9 +249,10 @@ fragt Base-URL (bis vor `/chat/completions`), API-Key und Modell, z.B. `/connect
 (z.B. `anthropic/…`, `google/…`, `openai/…`).
 
 - **Modelle:** `/model` zeigt die **20 beliebtesten** Textmodelle mit Tool-Aufrufen
-  (`/models?sort=most-popular&output_modalities=text&supported_parameters=tools`). Tippt man in der
-  Auswahl statt einer Nummer einen Suchtext, zeigt miniCode alle passenden Modelle zur Auswahl.
-  Jedes andere Modell geht weiterhin mit `/model <id>`.
+  (`/models?sort=most-popular&output_modalities=text&supported_parameters=tools`), in dieser
+  Reihenfolge, deine Favoriten darüber. Tippt man in der Auswahl, sucht miniCode in allen Modellen
+  (Treffer erscheinen unter den passenden der Liste). Jedes andere Modell geht weiterhin mit
+  `/model <id>`.
 - **Kontextfenster:** aus `context_length` der Modellliste.
 - **Denkaufwand:** geht als `reasoning: {"effort": …}` mit; OpenRouter reicht ihn an das Modell
   weiter, Modelle ohne Reasoning ignorieren ihn.

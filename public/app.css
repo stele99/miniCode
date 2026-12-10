@@ -269,6 +269,20 @@ a.button.google { background: var(--text); color: var(--bg); font-weight: 600; }
 .q-buttons .option { text-align: left; border-radius: .9rem; }
 .q-buttons.list { flex-direction: column; flex-wrap: nowrap; }
 .q-buttons.list .option { width: 100%; border-radius: .75rem; }
+.option-row { display: flex; gap: .4rem; align-items: stretch; width: 100%; }
+.option-row .option { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.q-buttons .star {
+  flex: none;
+  width: 2.6rem;
+  padding: 0;
+  border-radius: .75rem;
+  font-size: 1.15rem;
+  line-height: 1;
+  color: var(--dim);
+  background: transparent;
+}
+.q-buttons .star.on { color: var(--warn); }
+.q-buttons .star.pending { opacity: .55; }
 .question input { width: 100%; border-radius: 999px; padding: .55rem 1rem; }
 .q-sent { color: var(--accent); font-size: .85rem; }
 

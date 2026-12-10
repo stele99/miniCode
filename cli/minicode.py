@@ -2652,7 +2652,7 @@ class Remote:
         self.sent_catalog = None                 # zuletzt geschickte Befehlsliste (JSON)
         self.events: queue.Queue = queue.Queue()
         self.inbox: queue.Queue = queue.Queue()  # Prompts vom Handy
-        self.answers: dict = {}                  # Frage-id -> Antwort vom Handy
+        self.answers: dict = {}                  # Frage-id -> Antworten vom Handy (Liste, aelteste zuerst)
         self.open_question = None
         self.busy = False
         self.from_phone = False                  # kam die letzte Eingabe vom Handy?
@@ -2978,7 +2978,7 @@ class Remote:
             with self.lock:
                 q = self.open_question
                 if q and q["qid"] == data.get("qid"):
-                    self.answers[q["qid"]] = str(data.get("text") or "")
+                    self.answers.setdefault(q["qid"], []).append(str(data.get("text") or ""))
         elif kind == "interrupt" and self.busy:
             with PRINT_LOCK:
                 STATUS.clear()
@@ -3008,7 +3008,22 @@ class Remote:
 
     def take_answer(self, qid: str):
         with self.lock:
-            return self.answers.pop(qid, None)
+            waiting = self.answers.get(qid)
+            if not waiting:
+                return None
+            ans = waiting.pop(0)
+            if not waiting:
+                del self.answers[qid]
+            return ans
+
+    def update_question(self, qid: str, question: dict) -> None:
+        """Offene Frage mit neuem Inhalt (z.B. Favoriten-Sterne) erneut zeigen, dieselbe qid."""
+        with self.lock:
+            if not (self.open_question and self.open_question["qid"] == qid):
+                return
+            self.open_question = {"qid": qid, **question}
+        self.emit("question", **self.open_question)
+        self.state()
 
     def resolve(self, qid: str, by: str, text: str) -> None:
         with self.lock:
@@ -3088,14 +3103,19 @@ def answer_label(question: dict, ans: str) -> str:
     return t or "(leer)"
 
 
-def ask_line(prompt: str, question: dict, multi: bool = False) -> str:
+def ask_line(prompt: str, question: dict, multi: bool = False, update=None) -> str:
     """Rueckfrage an den Nutzer: Tastatur oder, bei aktiver Fernsteuerung, das Handy.
 
     Was zuerst kommt, gilt. Ohne Terminal-Eingabe (stdin geschlossen) wartet sie aufs Handy.
+    update(antwort): liefert sie eine Frage zurueck, war die Antwort nur ein Zwischenschritt
+    (z.B. Stern fuer einen Favoriten): die Frage bleibt offen und zeigt den neuen Inhalt.
     """
     r = REMOTE
     if r is None or r.stopped.is_set():
-        return (read_lines(prompt) if multi else input(prompt)).strip()
+        while True:
+            ans = (read_lines(prompt) if multi else input(prompt)).strip()
+            if update is None or update(ans) is None:
+                return ans
     qid = r.ask(question)
     term = r.real_stdout  # Aufforderung und Echo nur im Terminal: das Handy zeigt eine Karte
     term.write(prompt)
@@ -3104,22 +3124,30 @@ def ask_line(prompt: str, question: dict, multi: bool = False) -> str:
     try:
         while True:
             ans = r.take_answer(qid)
-            if ans is not None:
+            by = "handy"
+            if ans is None and stdin_open:
+                try:
+                    ans = _stdin_lines(multi)
+                except EOFError:
+                    stdin_open = False
+                by = "terminal"
+            if ans is None:
+                if not stdin_open:
+                    time.sleep(0.2)
+                continue
+            if update is not None:
+                question_now = update(ans)
+                if question_now is not None:
+                    question = question_now
+                    r.update_question(qid, question)
+                    term.write(prompt)
+                    term.flush()
+                    continue
+            if by == "handy":
                 _drop_typed()
                 print(color(f"{answer_label(question, ans)}   ← Handy", "cyan"), file=term)
-                r.resolve(qid, "handy", ans)
-                return ans.strip()
-            if not stdin_open:
-                time.sleep(0.2)
-                continue
-            try:
-                line = _stdin_lines(multi)
-            except EOFError:
-                stdin_open = False
-                continue
-            if line is not None:
-                r.resolve(qid, "terminal", line)
-                return line.strip()
+            r.resolve(qid, by, ans)
+            return ans.strip()
     except BaseException:
         r.resolve(qid, "abbruch", "")
         raise
@@ -3530,7 +3558,8 @@ def fetch_models(cfg: dict, provider: str) -> list[str]:
         if not found:  # nichts gemeldet: die Liste aus der Doku, wenn es eine gibt
             found = COMPAT.get(provider, {}).get("models", [])
         if found:
-            _MODELS[provider] = sorted(set(found))
+            # OpenRouter liefert schon sortiert (beliebteste zuerst), die anderen ungeordnet
+            _MODELS[provider] = list(dict.fromkeys(found)) if provider == "openrouter" else sorted(set(found))
             _MODELS_RETRY.pop(provider, None)
         elif provider in ("azure", "foundry"):
             _MODELS[provider] = []  # diese Anbieter liefern keine brauchbare Liste
@@ -3580,69 +3609,334 @@ def search_models(cfg: dict, provider: str, query: str) -> list[str]:
         return []
 
 
-def choose_model(cfg: dict, provider: str, default: str = "") -> str:
-    """Modell waehlen: per Nummer aus der Liste des Anbieters oder als Name. '' = keine Eingabe.
+def favorite_models(cfg: dict, provider: str) -> list[str]:
+    """Favoriten des Nutzers fuer diesen Anbieter, in der Reihenfolge, in der sie gesetzt wurden."""
+    names = (cfg.get("favorite_models") or {}).get(provider) or []
+    return [n for n in names if isinstance(n, str) and n]
 
-    Bei OpenRouter sucht ein eingegebener Text in allen Modellen; die Treffer ersetzen dann die
-    Top-20-Liste, bis eine Nummer gewaehlt oder ein neuer Suchtext eingegeben wird.
+
+def with_favorites(cfg: dict, provider: str, models: list[str]) -> list[str]:
+    """Favoriten zuerst (auch solche, die nicht in der Liste des Anbieters stehen), dann der Rest."""
+    favs = favorite_models(cfg, provider)
+    return favs + [m for m in models if m not in favs]
+
+
+def toggle_favorite(cfg: dict, provider: str, model: str) -> bool:
+    """Modell als Favorit setzen oder entfernen (settings.json, je Anbieter). True = jetzt Favorit.
+
+    Liest die Datei neu, damit Favoriten aus einer zweiten laufenden Instanz nicht verloren gehen.
+    """
+    try:
+        saved = json.loads(CONFIG_PATH.read_text()).get("favorite_models") if CONFIG_PATH.exists() else None
+    except (OSError, ValueError):
+        saved = None
+    favs = dict(saved if isinstance(saved, dict) else cfg.get("favorite_models") or {})
+    names = [n for n in favs.get(provider) or [] if isinstance(n, str) and n]
+    on = model not in names
+    names = names + [model] if on else [n for n in names if n != model]
+    if names:
+        favs[provider] = names
+    else:
+        favs.pop(provider, None)
+    cfg["favorite_models"] = favs
+    save_setting("favorite_models", favs)
+    if REMOTE is not None:
+        REMOTE.refresh_catalog(cfg)  # Vorschlaege fuer /sub usw. auf dem Handy
+    return on
+
+
+def model_label(name: str, provider: str) -> str:
+    price = price_label(name, provider)
+    return name + (f"  ({price})" if price else "")
+
+
+def choose_model(cfg: dict, provider: str, default: str = "") -> str:
+    """Modell waehlen. '' nur, wenn es weder Liste noch Eingabe noch Vorgabe gibt.
+
+    Favoriten stehen oben (★). Im Terminal: Auswahlliste mit Pfeiltasten, Leertaste setzt oder
+    entfernt den Favoriten, Tippen filtert (bei OpenRouter: sucht in allen Modellen). Ohne
+    Terminal (oder ohne prompt_toolkit): nummerierte Liste, '*Nummer' fuer den Favoriten.
+    Das Handy zeigt dieselbe Liste als Fragekarte mit Sternen; ein Stern dort ist eine
+    Zwischenantwort '*Nummer', die Karte bleibt offen.
     """
     what = "Deployment-Name" if provider == "azure" else "Modell"
-    models = fetch_models(cfg, provider)
+    models = with_favorites(cfg, provider, fetch_models(cfg, provider))
     if not models:
         return ask_line(f"{what}{f' [{default}]' if default else ''}: ",
                         {"type": "ask", "title": what, "options": []}) or default
+    keep = default  # Esc oder leere Eingabe: Vorgabe bleibt, auch wenn sie nicht in der Liste steht
     if default not in models:
         default = ""
+    search = provider == "openrouter"
+    hint = "Nummer, *Nummer = Favorit, oder Suchtext" if search else "Nummer, *Nummer = Favorit, oder Name"
+    card = {"models": models, "changed": False}  # was das Handy gerade zeigt
 
-    def show(items: list[str]) -> list[str]:
-        width = len(str(len(items)))
-        labels = []
-        for i, name in enumerate(items, 1):
+    def question() -> dict:
+        favs = set(favorite_models(cfg, provider))
+        q = {"type": "ask", "title": f"{what} wählen", "layout": "list",
+             "options": [model_label(m, provider) for m in card["models"]],
+             "starred": [m in favs for m in card["models"]]}
+        if search:  # Suchhinweis auch auf dem Handy: Suche und Freitext gehen dort ebenso
+            q["title"] += " · Nummer oder Suchtext"
+            q["placeholder"] = "Nummer oder Suchtext"
+        return q
+
+    def note(text: str, c: str = "dim") -> None:
+        if card.get("quiet"):  # Auswahlliste im Terminal offen: die zeigt Sterne selbst, kein Druck dazwischen
+            return
+        print(color(f"  {text}", c), file=REMOTE.real_stdout if REMOTE is not None else sys.stdout, flush=True)
+
+    def handle(ans: str):
+        """Antwort auswerten: None = Zwischenschritt (Stern, Suche), sonst das gewaehlte Modell."""
+        t = ans.strip()
+        star = re.fullmatch(r"\*\s*(\d+)", t)
+        if star and 1 <= int(star.group(1)) <= len(card["models"]):
+            name = card["models"][int(star.group(1)) - 1]
+            on = toggle_favorite(cfg, provider, name)
+            note(f"★ {name} ist jetzt Favorit" if on else f"☆ {name} ist kein Favorit mehr", "yellow")
+            return None
+        if t.isdigit() and 1 <= int(t) <= len(card["models"]):
+            return card["models"][int(t) - 1]
+        if search and t and not t.isdigit():
+            found = search_models(cfg, provider, t)
+            if found:
+                favs = favorite_models(cfg, provider)
+                card["models"] = [m for m in found if m in favs] + [m for m in found if m not in favs]
+                card["changed"] = True
+                note(f"{len(found)} Treffer für „{t}“")
+                return None
+            note(f"Keine Treffer für '{t}' – als Modellname übernommen.", "yellow")
+        return t or keep
+
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        try:
+            return pick_model_tty(cfg, provider, models, default, keep, what, question, handle, card)
+        except ImportError:
+            pass  # ohne prompt_toolkit: nummerierte Liste
+
+    def show() -> None:
+        favs = set(favorite_models(cfg, provider))
+        width = len(str(len(card["models"])))
+        for i, name in enumerate(card["models"], 1):
+            line = f"  {i:>{width}}) {'★ ' if name in favs else '  '}{name}"
             price = price_label(name, provider)
-            label = name + (f"  ({price})" if price else "")
-            labels.append(label)
-            line = f"  {i:>{width}}) {name}"
             if price:
                 line += "  " + color(f"({price})", "dim")
             if name == default:
                 line += color("  ← Enter", "dim")
             print(line)
-        return labels
 
-    labels = show(models)
-    hint = "Nummer oder Suchtext" if provider == "openrouter" else "Nummer oder Name"
-    while True:
-        # Der Suchhinweis (z.B. "Nummer oder Suchtext") geht auch in die Fragekarte des Handys,
-        # damit klar ist, dass Suche und Freitext dort moeglich sind.
-        question = {"type": "ask", "title": f"{what} wählen", "options": labels, "layout": "list"}
-        if provider == "openrouter":
-            question["title"] += f" · {hint}"
-            question["placeholder"] = hint
-        ans = ask_line(f"{what} [{hint}]{f' ({default})' if default else ''}: ", question)
-        if ans.isdigit() and 1 <= int(ans) <= len(models):
-            return models[int(ans) - 1]
-        if not ans.isdigit():
-            if provider == "openrouter" and ans:
-                found = search_models(cfg, provider, ans)
-                if found:
-                    models = found
-                    labels = show(models)
-                    continue
-                print(color(f"  Keine Treffer für '{ans}' – als Modellname übernommen.", "yellow"))
-            return ans or default
+    show()
+    picked = {}
+
+    def update(ans: str):
+        result = handle(ans)
+        if result is None:
+            if card["changed"]:
+                card["changed"] = False
+                show()
+            return question()
+        picked["name"] = result
+        return None
+
+    ans = ask_line(f"{what} [{hint}]{f' ({keep})' if keep else ''}: ", question(), update=update)
+    return picked.get("name", ans or keep)
+
+
+def pick_model_tty(cfg: dict, provider: str, models: list[str], default: str, keep: str, what: str,
+                   question, handle, card: dict) -> str:
+    """Auswahlliste im Terminal (prompt_toolkit): Pfeile, Enter, Leertaste = Favorit, Tippen filtert.
+
+    Laeuft die Fernsteuerung, zeigt das Handy gleichzeitig die Fragekarte; wer zuerst waehlt, gilt.
+    """
+    from prompt_toolkit.application import Application
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.keys import Keys
+    from prompt_toolkit.layout import Layout, Window
+    from prompt_toolkit.layout.controls import FormattedTextControl
+    from prompt_toolkit.output.defaults import create_output
+    from prompt_toolkit.styles import Style
+
+    search = provider == "openrouter"
+    card["quiet"] = True
+    st = {"query": "", "cur": models.index(default) if default in models else 0,
+          "extra": [], "searching": False, "gen": 0}
+    r = REMOTE if REMOTE is not None and not REMOTE.stopped.is_set() else None
+    qid = r.ask(question()) if r else None
+    done = threading.Event()
+
+    def visible() -> list[str]:
+        terms = st["query"].casefold().split()
+        if not terms:
+            return models
+        local = [m for m in models if all(t in m.casefold() for t in terms)]
+        return local + [m for m in st["extra"] if m not in local]
+
+    def clamp() -> None:
+        st["cur"] = max(0, min(st["cur"], len(visible()) - 1))
+
+    def render():
+        favs = set(favorite_models(cfg, provider))
+        items = visible()
+        out = [("class:title", f"{what} wählen"),
+               ("class:hint", "   ↑↓ wählen · Enter übernehmen · Leertaste ★ Favorit · "
+                              + ("Tippen sucht" if search else "Tippen filtert") + " · Esc zurück\n"),
+               ("class:query", f"  › {st['query']}"), ("[SetCursorPosition]", ""), ("", "\n")]
+        rows = max(5, min(15, shutil.get_terminal_size().lines - 5))
+        top = min(max(0, st["cur"] - rows // 2), max(0, len(items) - rows))
+        for i in range(top, min(len(items), top + rows)):
+            name = items[i]
+            here = i == st["cur"]
+            out.append(("class:current" if here else "", f"{'❯' if here else ' '} "))
+            out.append(("class:star", "★ ") if name in favs else ("", "  "))
+            out.append(("class:current" if here else "", name))
+            price = price_label(name, provider)
+            if price:
+                out.append(("class:hint", f"  ({price})"))
+            if name == default:
+                out.append(("class:hint", "  ← aktuell"))
+            out.append(("", "\n"))
+        if not items:
+            text = "sucht …" if st["searching"] else (
+                f"keine Treffer – Enter übernimmt „{st['query']}“ als Modellname" if st["query"] else "leer")
+            out.append(("class:hint", f"  {text}\n"))
+        elif len(items) > rows:
+            out.append(("class:hint", f"  {st['cur'] + 1}/{len(items)}"
+                                      + (" · sucht weiter …" if st["searching"] else "") + "\n"))
+        elif st["searching"]:
+            out.append(("class:hint", "  sucht weiter …\n"))
+        return out
+
+    kb = KeyBindings()
+
+    def move(by: int) -> None:
+        st["cur"] += by
+        clamp()
+
+    kb.add("up")(lambda e: move(-1))
+    kb.add("down")(lambda e: move(1))
+    kb.add("pageup")(lambda e: move(-10))
+    kb.add("pagedown")(lambda e: move(10))
+
+    @kb.add("enter")
+    def _(e):
+        items = visible()
+        e.app.exit(result=("terminal", items[st["cur"]] if items else st["query"].strip() or keep))
+
+    @kb.add("escape", eager=True)
+    def _(e):
+        e.app.exit(result=("abbruch", keep))
+
+    @kb.add("c-c")
+    def _(e):
+        e.app.exit(exception=KeyboardInterrupt())
+
+    @kb.add("space")
+    def _(e):
+        items = visible()
+        if items:
+            toggle_favorite(cfg, provider, items[st["cur"]])
+            if r:
+                r.update_question(qid, question())
+
+    def changed_query() -> None:
+        st["cur"], st["extra"] = 0, []
+        st["gen"] += 1
+        if not (search and len(st["query"].strip()) >= 2):
+            st["searching"] = False
+            return
+        gen, query = st["gen"], st["query"]
+        st["searching"] = True
+
+        def run():
+            time.sleep(0.35)  # erst suchen, wenn das Tippen kurz ruht
+            if st["gen"] != gen:
+                return
+            found = search_models(cfg, provider, query)
+            if st["gen"] == gen:
+                st["extra"], st["searching"] = found, False
+                clamp()
+                app.invalidate()
+
+        threading.Thread(target=run, daemon=True).start()
+
+    @kb.add("backspace")
+    def _(e):
+        if st["query"]:
+            st["query"] = st["query"][:-1]
+            changed_query()
+
+    @kb.add("c-u")
+    def _(e):
+        st["query"] = ""
+        changed_query()
+
+    @kb.add(Keys.Any)
+    def _(e):
+        ch = e.data
+        if len(ch) == 1 and ch.isprintable() and ch != " ":
+            st["query"] += ch
+            changed_query()
+
+    style = Style.from_dict({"title": "bold", "hint": "ansibrightblack", "query": "ansicyan",
+                             "current": "ansicyan bold", "star": "ansiyellow"})
+    app = Application(layout=Layout(Window(FormattedTextControl(render, show_cursor=False),
+                                           wrap_lines=False, dont_extend_height=True)),
+                      key_bindings=kb, style=style, full_screen=False, erase_when_done=True,
+                      output=create_output(stdout=sys.__stdout__))
+
+    def watch() -> None:
+        """Antworten vom Handy: Stern/Suche halten die Liste offen, eine Wahl beendet sie."""
+        while not done.wait(0.2):
+            ans = r.take_answer(qid)
+            if ans is None:
+                continue
+            result = handle(ans)
+            if result is None:
+                card["changed"] = False
+                r.update_question(qid, question())
+                app.invalidate()
+                continue
+            loop = getattr(app, "loop", None)
+            if loop is not None:
+                loop.call_soon_threadsafe(lambda: app.exit(result=("handy", result, ans)))
+            return
+
+    if r:
+        threading.Thread(target=watch, daemon=True).start()
+    try:
+        outcome = app.run()
+    except BaseException:
+        done.set()
+        if r:
+            r.resolve(qid, "abbruch", "")
+        raise
+    done.set()
+    by, name = outcome[0], outcome[1]
+    term = r.real_stdout if r else sys.stdout
+    if by == "handy":
+        print(color(f"{answer_label(question(), outcome[2])}   ← Handy", "cyan"), file=term)
+        r.resolve(qid, "handy", outcome[2])
+    elif r:
+        r.resolve(qid, by, name if by == "terminal" else "")
+    if by == "abbruch":
+        print(color(f"{what}: unverändert{f' ({name})' if name else ''}", "dim"), file=term)
+    elif by == "terminal":
+        print(color(f"{what}: {name}", "dim"), file=term)
+    return name
 
 
 def known_models(cfg: dict, provider: str | None = None) -> list[str]:
-    """Vorschlaege fuers Menue: die Liste des Anbieters, sonst die bisher benutzten Namen."""
+    """Vorschlaege fuers Menue: Favoriten, dann die Liste des Anbieters, sonst die benutzten Namen."""
     provider = provider or cfg["provider"]
     listed = cached_models(cfg, provider)
-    if listed:
-        return listed
-    if provider != cfg["provider"]:
-        return [COMPAT[provider]["model"]] if provider in COMPAT else []
-    names = [cfg["model"], cfg["subagent_model"], *cfg.get("context_windows", {}),
-             *cfg.get("azure_chat_only", [])]
-    return sorted({n for n in names if n})
+    if not listed and provider != cfg["provider"]:
+        listed = [COMPAT[provider]["model"]] if provider in COMPAT else []
+    elif not listed:
+        names = [cfg["model"], cfg["subagent_model"], *cfg.get("context_windows", {}),
+                 *cfg.get("azure_chat_only", [])]
+        listed = sorted({n for n in names if n})
+    return with_favorites(cfg, provider, listed)
 
 
 def arg_options(cfg: dict, cmd: str, index: int, words: list[str] = ()) -> list[str]:
@@ -3718,9 +4012,15 @@ def make_session(cfg: dict):
                     yield Completion("weg", start_position=-len(word))
                 yield from paths.get_completions(Document(word, len(word)), complete_event)
                 return
+            favs = set()
+            if head in ("/model", "/sub") and len(words) == 1:
+                favs = set(favorite_models(cfg, cfg["provider"]))
+            elif head == "/guard" and len(words) == 2:
+                favs = set(favorite_models(cfg, words[0]))
             for option in arg_options(cfg, head, len(words) - 1, words):
                 if option.startswith(words[-1]):
-                    yield Completion(option, start_position=-len(words[-1]))
+                    yield Completion(option, start_position=-len(words[-1]),
+                                     display=f"★ {option}" if option in favs else option)
 
     keys = KeyBindings()
 
@@ -3973,6 +4273,8 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                     name = arg or choose_model(cfg, cfg["provider"], cfg["model"])
                 except (EOFError, KeyboardInterrupt):
                     print()
+                    continue
+                if not name:
                     continue
                 cfg["model"] = name  # Verlauf bleibt erhalten
                 agent.backend.set_model(name)
