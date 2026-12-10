@@ -1735,6 +1735,22 @@ class OpenRouterBackend(CompatBackend):
 
     TOP = 20  # so viele Modelle zeigt /model (und das Slash-Menue am Handy)
 
+    def _usable(self, m) -> dict | None:
+        """Daten, wenn das Modell zu miniCode passt (Text + Tools); merkt sich den Preis."""
+        data = m.model_dump()
+        params = data.get("supported_parameters")
+        if isinstance(params, list) and "tools" not in params:
+            return None
+        outputs = (data.get("architecture") or {}).get("output_modalities")
+        if isinstance(outputs, list) and "text" not in outputs:
+            return None
+        pricing = data.get("pricing")
+        if isinstance(pricing, dict):
+            _PRICES[(self.name, m.id)] = {
+                k: float(v) for k, v in pricing.items()
+                if isinstance(v, str) and float(v) >= 0}
+        return data
+
     def list_models(self) -> list[str]:
         """Die beliebtesten Textmodelle mit Tool-Aufrufen (miniCode braucht sie), hoechstens TOP.
 
@@ -1746,20 +1762,21 @@ class OpenRouterBackend(CompatBackend):
         for m in self.client.with_options(timeout=10, max_retries=0).models.list(extra_query=query):
             if len(out) >= self.TOP:
                 break
-            data = m.model_dump()
-            params = data.get("supported_parameters")
-            if isinstance(params, list) and "tools" not in params:
-                continue
-            outputs = (data.get("architecture") or {}).get("output_modalities")
-            if isinstance(outputs, list) and "text" not in outputs:
-                continue
-            pricing = data.get("pricing")
-            if isinstance(pricing, dict):
-                _PRICES[(self.name, m.id)] = {
-                    k: float(v) for k, v in pricing.items()
-                    if isinstance(v, str) and float(v) >= 0}
-            out.append(m.id)
+            if self._usable(m) is not None:
+                out.append(m.id)
         return out
+
+    def search_models(self, query: str) -> list[str]:
+        """Alle brauchbaren Modelle, deren ID oder Name alle Suchbegriffe enthaelt."""
+        if self.name not in _ALL_MODELS:
+            found = []
+            for m in self.client.with_options(timeout=10, max_retries=0).models.list():
+                data = self._usable(m)
+                if data is not None:
+                    found.append((m.id, f"{m.id} {data.get('name') or ''}".casefold()))
+            _ALL_MODELS[self.name] = found
+        terms = query.casefold().split()
+        return [mid for mid, text in _ALL_MODELS[self.name] if all(t in text for t in terms)]
 
 
 def estimate_tokens(system: str, messages: list) -> int:
@@ -3113,6 +3130,7 @@ def connect(cfg: dict, provider: str | None = None) -> None:
     default_model = (cfg["model"] if provider == cfg["provider"]
                      else COMPAT.get(provider, {}).get("model", ""))
     _MODELS.pop(provider, None)  # mit den neuen Zugangsdaten frisch abfragen
+    _ALL_MODELS.pop(provider, None)
     _MODELS_LOADING.discard(provider)
     _MODELS_RETRY.pop(provider, None)
     _PRICES = {k: v for k, v in _PRICES.items() if k[0] != provider}
@@ -3127,6 +3145,7 @@ def connect(cfg: dict, provider: str | None = None) -> None:
 
 
 _MODELS: dict = {}       # provider -> vom Anbieter gemeldete Modelle
+_ALL_MODELS: dict = {}   # provider -> [(modell-id, suchtext)] fuer die Suche (OpenRouter)
 _MODELS_LOADING: set = set()
 _MODELS_RETRY: dict = {}  # provider -> fruehester neuer Versuch nach einem Fehlschlag
 _PRICES: dict = {}       # (provider, modell) -> {"prompt": $/Token, "completion": $/Token, ...}
@@ -3182,8 +3201,22 @@ def cached_models(cfg: dict, provider: str) -> list[str]:
     return _MODELS.get(provider, [])
 
 
+def search_models(cfg: dict, provider: str, query: str) -> list[str]:
+    """Suche nach Modellnamen beim Anbieter (derzeit nur OpenRouter)."""
+    if provider != "openrouter":
+        return []
+    try:
+        return make_backend({**cfg, "provider": provider}, cfg["model"], "low").search_models(query)
+    except Exception:
+        return []
+
+
 def choose_model(cfg: dict, provider: str, default: str = "") -> str:
-    """Modell waehlen: per Nummer aus der Liste des Anbieters oder als Name. '' = keine Eingabe."""
+    """Modell waehlen: per Nummer aus der Liste des Anbieters oder als Name. '' = keine Eingabe.
+
+    Bei OpenRouter sucht ein eingegebener Text in allen Modellen; die Treffer ersetzen dann die
+    Top-20-Liste, bis eine Nummer gewaehlt oder ein neuer Suchtext eingegeben wird.
+    """
     what = "Deployment-Name" if provider == "azure" else "Modell"
     models = fetch_models(cfg, provider)
     if not models:
@@ -3191,24 +3224,37 @@ def choose_model(cfg: dict, provider: str, default: str = "") -> str:
                         {"type": "ask", "title": what, "options": []}) or default
     if default not in models:
         default = ""
-    width = len(str(len(models)))
-    labels = []
-    for i, name in enumerate(models, 1):
-        price = price_label(name, provider)
-        label = name + (f"  ({price})" if price else "")
-        labels.append(label)
-        line = f"  {i:>{width}}) {name}"
-        if price:
-            line += "  " + color(f"({price})", "dim")
-        if name == default:
-            line += color("  ← Enter", "dim")
-        print(line)
+
+    def show(items: list[str]) -> list[str]:
+        width = len(str(len(items)))
+        labels = []
+        for i, name in enumerate(items, 1):
+            price = price_label(name, provider)
+            label = name + (f"  ({price})" if price else "")
+            labels.append(label)
+            line = f"  {i:>{width}}) {name}"
+            if price:
+                line += "  " + color(f"({price})", "dim")
+            if name == default:
+                line += color("  ← Enter", "dim")
+            print(line)
+        return labels
+
+    labels = show(models)
+    hint = "Nummer oder Suchtext" if provider == "openrouter" else "Nummer oder Name"
     while True:
-        ans = ask_line(f"{what} [Nummer oder Name]{f' ({default})' if default else ''}: ",
+        ans = ask_line(f"{what} [{hint}]{f' ({default})' if default else ''}: ",
                        {"type": "ask", "title": f"{what} wählen", "options": labels})
         if ans.isdigit() and 1 <= int(ans) <= len(models):
             return models[int(ans) - 1]
         if not ans.isdigit():
+            if provider == "openrouter" and ans:
+                found = search_models(cfg, provider, ans)
+                if found:
+                    models = found
+                    labels = show(models)
+                    continue
+                print(color(f"  Keine Treffer für '{ans}' – als Modellname übernommen.", "yellow"))
             return ans or default
 
 

@@ -240,8 +240,9 @@ fragt Base-URL (bis vor `/chat/completions`), API-Key und Modell, z.B. `/connect
 (z.B. `anthropic/…`, `google/…`, `openai/…`).
 
 - **Modelle:** `/model` zeigt die **20 beliebtesten** Textmodelle mit Tool-Aufrufen
-  (`/models?sort=most-popular&output_modalities=text&supported_parameters=tools`). Jedes andere
-  Modell geht mit `/model <id>`.
+  (`/models?sort=most-popular&output_modalities=text&supported_parameters=tools`). Tippt man in der
+  Auswahl statt einer Nummer einen Suchtext, zeigt miniCode alle passenden Modelle zur Auswahl.
+  Jedes andere Modell geht weiterhin mit `/model <id>`.
 - **Kontextfenster:** aus `context_length` der Modellliste.
 - **Denkaufwand:** geht als `reasoning: {"effort": …}` mit; OpenRouter reicht ihn an das Modell
   weiter, Modelle ohne Reasoning ignorieren ihn.
