@@ -442,19 +442,82 @@ final class Relay
         echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
     }
 
+    /** Loopback, private Netze (Docker), Link-Local. */
+    private const PRIVATE_NETS = ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16',
+        '100.64.0.0/10', '::1/128', 'fc00::/7', 'fe80::/10'];
+
+    /** https://www.cloudflare.com/ips/ */
+    private const CLOUDFLARE_NETS = [
+        '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22', '141.101.64.0/18',
+        '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20', '197.234.240.0/22', '198.41.128.0/17',
+        '162.158.0.0/15', '104.16.0.0/13', '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
+        '2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32', '2405:8100::/32',
+        '2a06:98c0::/29', '2c0f:f248::/32',
+    ];
+
+    /** Wahr, wenn die Anfrage von einem eigenen Proxy (privates Netz) oder Cloudflare kommt. */
+    public static function fromTrustedProxy(): bool
+    {
+        return self::ipInNets((string) ($_SERVER['REMOTE_ADDR'] ?? ''), [...self::PRIVATE_NETS, ...self::CLOUDFLARE_NETS]);
+    }
+
+    private static function ipInNets(string $ip, array $cidrs): bool
+    {
+        foreach ($cidrs as $cidr) {
+            if (self::ipInNet($ip, $cidr)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static function ipInNet(string $ip, string $cidr): bool
+    {
+        [$net, $bits] = explode('/', $cidr, 2);
+        $a = @inet_pton($ip);
+        $b = @inet_pton($net);
+        if ($a === false || $b === false || strlen($a) !== strlen($b)) {
+            return false;
+        }
+        $bits = (int) $bits;
+        $bytes = intdiv($bits, 8);
+        if (substr($a, 0, $bytes) !== substr($b, 0, $bytes)) {
+            return false;
+        }
+        $rest = $bits % 8;
+        if ($rest === 0) {
+            return true;
+        }
+        $mask = (0xff << (8 - $rest)) & 0xff;
+        return (ord($a[$bytes]) & $mask) === (ord($b[$bytes]) & $mask);
+    }
+
     public static function https(): bool
     {
-        return strtolower($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https'
-            || (($_SERVER['HTTPS'] ?? '') !== '' && ($_SERVER['HTTPS'] ?? '') !== 'off');
+        if (($_SERVER['HTTPS'] ?? '') !== '' && ($_SERVER['HTTPS'] ?? '') !== 'off') {
+            return true;
+        }
+        // X-Forwarded-Proto nur vom eigenen Proxy/Cloudflare glauben.
+        $proto = strtolower(trim(explode(',', (string) ($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? ''))[0]));
+        return $proto === 'https' && self::fromTrustedProxy();
     }
 
     public static function clientIp(): string
     {
-        $ip = $_SERVER['HTTP_CF_CONNECTING_IP'] ?? '';
-        if ($ip === '' && !empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
-            $ip = trim(explode(',', (string) $_SERVER['HTTP_X_FORWARDED_FOR'])[0]);
+        $ip = (string) ($_SERVER['REMOTE_ADDR'] ?? '');
+        if (!self::fromTrustedProxy()) {
+            return substr($ip, 0, 64);
         }
-        return substr($ip !== '' ? $ip : (string) ($_SERVER['REMOTE_ADDR'] ?? ''), 0, 64);
+        $cf = (string) ($_SERVER['HTTP_CF_CONNECTING_IP'] ?? '');
+        if ($cf !== '' && filter_var($cf, FILTER_VALIDATE_IP)) {
+            return substr($cf, 0, 64);
+        }
+        foreach (array_reverse(array_map('trim', explode(',', (string) ($_SERVER['HTTP_X_FORWARDED_FOR'] ?? '')))) as $fwd) {
+            if ($fwd !== '' && filter_var($fwd, FILTER_VALIDATE_IP) && !self::ipInNets($fwd, self::PRIVATE_NETS)) {
+                return substr($fwd, 0, 64);
+            }
+        }
+        return substr($ip, 0, 64);
     }
 
     public static function text(mixed $value, int $max): string
