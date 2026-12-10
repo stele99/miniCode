@@ -9,6 +9,7 @@ OpenAI-kompatible Anbieter (deepseek, zai, gemini, eigene).
 from __future__ import annotations
 
 import argparse
+import base64
 import collections
 import concurrent.futures as cf
 import datetime
@@ -23,12 +24,14 @@ import queue
 import re
 import readline  # noqa: F401  (Zeilen-Editing / History fuer input())
 import select
+import shlex
 import socket
 import shutil
 import signal
 import subprocess
 import sys
 import ssl
+import tempfile
 import threading
 import time
 import urllib.error
@@ -906,6 +909,291 @@ def run_memory(args: dict) -> str:
     return "ok"
 
 
+# --------------------------------------------------------------------------- Bilder
+
+# Bilder (Web-UI, /bild, view_image) gehen als Teil der Nachricht ans Modell. Nach dem Zug ersetzt
+# miniCode sie im Verlauf durch einen Platzhalter mit dem Dateipfad: Sitzungsdateien bleiben klein,
+# folgende Anfragen schicken die Bilddaten nicht immer wieder mit, und das Modell kann ein Bild bei
+# Bedarf mit view_image erneut ansehen. Kopien liegen in ~/.minicode/images (fuer bash in der
+# Sandbox unsichtbar) und werden nach IMAGE_KEEP_DAYS Tagen geloescht.
+IMAGE_DIR = Path.home() / ".minicode" / "images"
+IMAGE_KEEP_DAYS = 10
+MAX_IMAGES = 4                   # je Eingabe
+IMAGE_EDGE = 1568                # laengste Seite; groessere Bilder verkleinert Claude ohnehin
+IMAGE_SEND_BYTES = 3_700_000     # Base64 darf bei Claude 5 MB je Bild nicht ueberschreiten
+IMAGE_READ_BYTES = 40_000_000    # groessere Dateien gar nicht erst lesen
+IMAGE_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
+IMAGE_PATHS: dict = {}           # Fingerabdruck der Bilddaten -> Pfad fuer den Platzhalter
+PENDING_IMAGES: list = []        # gehen mit der naechsten Eingabe mit (/bild, Handy)
+VIEW_NOTE = "(Bilder aus view_image)"
+_IMAGES_PRUNED = [0.0]
+
+
+def sniff_image(head: bytes) -> str | None:
+    """MIME-Typ anhand der ersten Bytes (nicht der Dateiendung)."""
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def prepare_image(raw: bytes, name: str) -> tuple[bytes, str, int, int]:
+    """Prueft ein Bild und verkleinert es bei Bedarf (Pillow). -> (Bytes, MIME, Breite, Hoehe)"""
+    mime = sniff_image(raw[:16])
+    if mime is None:
+        raise HarnessError(f"{name}: kein PNG-, JPEG-, WebP- oder GIF-Bild")
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:  # ohne Pillow: unveraendert, Groesse nur bei PNG/GIF bekannt
+        if len(raw) > IMAGE_SEND_BYTES:
+            raise HarnessError(f"{name}: zu groß ({len(raw) // 1_000_000} MB); zum Verkleinern fehlt Pillow")
+        if mime == "image/png" and len(raw) >= 24:
+            return raw, mime, int.from_bytes(raw[16:20], "big"), int.from_bytes(raw[20:24], "big")
+        if mime == "image/gif":
+            return raw, mime, int.from_bytes(raw[6:8], "little"), int.from_bytes(raw[8:10], "little")
+        return raw, mime, 0, 0
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            w, h = im.size
+            if w * h > 60_000_000:
+                raise HarnessError(f"{name}: zu viele Pixel ({w}×{h})")
+            if max(w, h) <= IMAGE_EDGE and len(raw) <= IMAGE_SEND_BYTES:
+                im.verify()  # beschaedigte Dateien nicht ans Modell schicken
+                return raw, mime, w, h
+            im = ImageOps.exif_transpose(im)  # Handyfotos: Drehung aus den EXIF-Daten anwenden
+            im.thumbnail((IMAGE_EDGE, IMAGE_EDGE))
+            out = io.BytesIO()
+            if mime != "image/jpeg":  # Screenshots: als PNG bleibt Text scharf, wenn es klein genug ist
+                im.save(out, "PNG", optimize=True)
+                if out.tell() <= IMAGE_SEND_BYTES:
+                    return out.getvalue(), "image/png", im.size[0], im.size[1]
+                out = io.BytesIO()
+            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                rgba = im.convert("RGBA")
+                flat = Image.new("RGB", rgba.size, "white")
+                flat.paste(rgba, mask=rgba.getchannel("A"))
+                im = flat
+            else:
+                im = im.convert("RGB")
+            im.save(out, "JPEG", quality=85, optimize=True)
+            return out.getvalue(), "image/jpeg", im.size[0], im.size[1]
+    except HarnessError:
+        raise
+    except Exception as e:
+        raise HarnessError(f"{name}: Bild nicht lesbar ({type(e).__name__})") from e
+
+
+def tilde(path: Path | str) -> str:
+    text, home = str(path), str(Path.home())
+    return "~" + text[len(home):] if text == home or text.startswith(home + os.sep) else text
+
+
+def store_image(data: bytes, mime: str, key: str) -> Path:
+    """Kopie in IMAGE_DIR (nur fuer den Nutzer lesbar)."""
+    IMAGE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = IMAGE_DIR / f"{key}.{IMAGE_EXT[mime]}"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    return path
+
+
+def image_key(b64: str) -> str:
+    return hashlib.sha1(b64.encode()).hexdigest()
+
+
+def make_image(data: bytes, mime: str, w: int, h: int, name: str, path: str, **extra) -> dict:
+    b64 = base64.b64encode(data).decode()
+    IMAGE_PATHS[image_key(b64)] = path
+    return {"name": name, "mime": mime, "w": w, "h": h, "data": b64, "path": path,
+            "bytes": len(data), **extra}
+
+
+def image_from_file(path: str, copy: bool = True) -> dict:
+    """Bild von der Platte. copy: verkleinerte Kopie in IMAGE_DIR, auf die der Platzhalter zeigt
+    (/bild); sonst zeigt er auf die Datei selbst (view_image)."""
+    p = Path(os.path.expanduser(path))
+    try:
+        if p.stat().st_size > IMAGE_READ_BYTES:
+            raise HarnessError(f"{path}: Datei zu groß")
+        raw = p.read_bytes()
+    except OSError as e:
+        raise HarnessError(f"{path}: {e.strerror or e}") from e
+    data, mime, w, h = prepare_image(raw, p.name)
+    where = tilde(store_image(data, mime, uuid.uuid4().hex[:16])) if copy else path
+    return make_image(data, mime, w, h, p.name, where)
+
+
+def image_from_relay(meta: dict) -> dict:
+    """Bild eines Prompts vom Handy: beim Relay abholen und in IMAGE_DIR ablegen."""
+    rid, name = meta["id"], str(meta.get("name") or "bild")[:80]
+    if REMOTE is None:
+        raise HarnessError("Fernsteuerung ist aus")
+    raw = REMOTE.fetch(f"/api/agent/upload?id={rid}")
+    if len(raw) > IMAGE_READ_BYTES:
+        raise HarnessError(f"{name}: zu groß")
+    data, mime, w, h = prepare_image(raw, name)
+    return make_image(data, mime, w, h, name, tilde(store_image(data, mime, rid)), relay_id=rid)
+
+
+def image_label(img: dict, n: int) -> str:
+    size = f" ({img['w']}×{img['h']})" if img.get("w") else ""
+    return f"Bild {n}: {img['name']}{size}"
+
+
+def image_placeholder(b64: str, note: str = "") -> str:
+    if note:
+        return f"[{note}]"
+    path = IMAGE_PATHS.get(image_key(b64))
+    if path:
+        return f"[Bild nicht mehr im Verlauf – erneut ansehen: view_image {path}]"
+    return "[Bild nicht mehr im Verlauf]"
+
+
+def _image_b64(part) -> str | None:
+    """Base64-Daten eines Bild-Teils (Claude: image, Responses: input_image), sonst None."""
+    if not isinstance(part, dict):
+        return None
+    if part.get("type") == "image" and isinstance(part.get("source"), dict):
+        return str(part["source"].get("data") or "")
+    if part.get("type") == "input_image":
+        return str(part.get("image_url") or "").split(",", 1)[-1]
+    return None
+
+
+def _user_parts(messages: list):
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), list):
+            yield m
+
+
+def count_images(messages: list) -> int:
+    n = 0
+    for m in _user_parts(messages):
+        for p in m["content"]:
+            if _image_b64(p) is not None:
+                n += 1
+            elif isinstance(p, dict) and p.get("type") == "tool_result" and isinstance(p.get("content"), list):
+                n += sum(_image_b64(q) is not None for q in p["content"])
+    return n
+
+
+def drop_images(messages: list, note: str = "") -> int:
+    """Ersetzt alle Bilder im Verlauf durch Platzhalter (nach dem Zug). Gibt ihre Zahl zurueck."""
+    n = 0
+
+    def swap(parts: list, text_type: str) -> list:
+        nonlocal n
+        out = []
+        for p in parts:
+            b64 = _image_b64(p)
+            if b64 is None:
+                if isinstance(p, dict) and p.get("type") == "tool_result" and isinstance(p.get("content"), list):
+                    p["content"] = swap(p["content"], "text")
+                out.append(p)
+                continue
+            n += 1
+            out.append({"type": text_type, "text": image_placeholder(b64, note)})
+        return out
+
+    for m in _user_parts(messages):
+        kinds = {p.get("type") for p in m["content"] if isinstance(p, dict)}
+        m["content"] = swap(m["content"], "input_text" if kinds & {"input_text", "input_image"} else "text")
+    return n
+
+
+def rejects_images(e: BaseException) -> bool:
+    """Lehnt der Anbieter die Anfrage ab, weil das Modell keine Bilder kann (oder sie nicht mag)?"""
+    status = getattr(e, "status_code", None)
+    return status in (400, 413, 415, 422) or (status == 404 and "image" in str(e).lower())
+
+
+def prune_images(force: bool = False) -> None:
+    """Lokale Bildkopien nach IMAGE_KEEP_DAYS loeschen (beim Start, dann hoechstens stuendlich)."""
+    now = time.time()
+    if not force and now - _IMAGES_PRUNED[0] < 3600:
+        return
+    _IMAGES_PRUNED[0] = now
+    try:
+        files = list(IMAGE_DIR.iterdir())
+    except OSError:
+        return
+    for f in files:
+        try:
+            if f.is_file() and f.stat().st_mtime < now - IMAGE_KEEP_DAYS * 86400:
+                f.unlink()
+        except OSError:
+            pass
+
+
+def take_images() -> list[dict]:
+    """Angehaengte Bilder fuer die naechste Eingabe (Bilder vom Handy werden jetzt geladen)."""
+    items, PENDING_IMAGES[:] = PENDING_IMAGES[:MAX_IMAGES], []
+    out = []
+    for it in items:
+        if "relay" not in it:
+            out.append(it)
+            continue
+        try:
+            out.append(image_from_relay(it["relay"]))
+        except Exception as e:
+            print(color(f"⚠ Bild {it['relay'].get('name') or ''} nicht geladen: {describe(e)}", "yellow"))
+    prune_images()
+    return out
+
+
+def image_meta(images: list[dict]) -> list[dict]:
+    """Angaben fuers Handy (Vorschau ueber die Relay-id, sonst nur der Name)."""
+    return [{k: v for k, v in (("id", img.get("relay_id")), ("name", img["name"]),
+                               ("width", img["w"]), ("height", img["h"])) if v} for img in images]
+
+
+def run_view_image(args: dict, label: str) -> dict | str:
+    raw_path = str(args.get("path") or "").strip()
+    if not raw_path:
+        return "Fehler: path fehlt."
+    real = os.path.realpath(os.path.expanduser(raw_path))
+    roots = {os.path.realpath(p) for p in (os.getcwd(), tempfile.gettempdir(), "/tmp", str(IMAGE_DIR))}
+    if not any(real == r or real.startswith(r.rstrip(os.sep) + os.sep) for r in roots):
+        return ("Fehler: view_image liest nur Bilder im Projektverzeichnis, in /tmp und in "
+                "~/.minicode/images. Die Datei vorher mit bash dorthin kopieren.")
+    try:
+        img = image_from_file(raw_path, copy=False)
+    except HarnessError as e:
+        gone = real.startswith(os.path.realpath(IMAGE_DIR) + os.sep) and not os.path.exists(real)
+        return f"Fehler: {e}" + (f" (Bilder werden nach {IMAGE_KEEP_DAYS} Tagen gelöscht)" if gone else "")
+    with PRINT_LOCK:
+        show_call(label, "view_image", raw_path)
+        if label == "main":
+            show_result(f"{img['w']}×{img['h']} · {max(1, img['bytes'] // 1024)} KB" if img["w"]
+                        else f"{max(1, img['bytes'] // 1024)} KB")
+    return {"text": f"Bild {img['name']}" + (f" ({img['w']}×{img['h']})" if img["w"] else "")
+                    + " folgt.", "images": [img]}
+
+
+VIEW_IMAGE_TOOL = {
+    "name": "view_image",
+    "description": ("Zeigt dir eine Bilddatei (PNG, JPEG, WebP, GIF), z.B. einen Screenshot, den du "
+                    "mit einem Befehl erzeugt hast, oder ein Bild aus dem Projekt. Erlaubt sind "
+                    "Dateien im Projektverzeichnis, in /tmp und in ~/.minicode/images. Bilder bleiben "
+                    "nur im laufenden Zug sichtbar; danach steht im Verlauf ein Platzhalter mit dem "
+                    "Pfad, und du kannst das Bild bei Bedarf erneut ansehen."),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "Pfad der Bilddatei."},
+        },
+        "required": ["path"],
+        "additionalProperties": False,
+    },
+}
+
+
 BASH_TOOL = {
     "name": "bash",
     "description": ("Fuehrt einen Bash-Befehl im Projektverzeichnis aus und liefert stdout/stderr "
@@ -1236,8 +1524,18 @@ class AnthropicBackend:
     def set_model(self, model: str):
         self.model = model  # Thinking-Bloecke des alten Modells verwirft die API selbst
 
-    def add_user(self, text: str):
-        self.messages.append({"role": "user", "content": text})
+    @staticmethod
+    def image_part(img: dict) -> dict:
+        return {"type": "image", "source": {"type": "base64", "media_type": img["mime"], "data": img["data"]}}
+
+    def add_user(self, text: str, images: list | tuple = ()):
+        if not images:
+            self.messages.append({"role": "user", "content": text})
+            return
+        content: list = []
+        for n, img in enumerate(images, 1):  # Bilder vor dem Text (Empfehlung von Anthropic)
+            content += [{"type": "text", "text": image_label(img, n)}, self.image_part(img)]
+        self.messages.append({"role": "user", "content": content + [{"type": "text", "text": text}]})
 
     def request(self, system: str, tools: list[dict], on_text):
         kwargs = dict(
@@ -1293,9 +1591,14 @@ class AnthropicBackend:
             return [(i, n, {TRUNCATED: True}) for i, n, _ in calls]
         return calls
 
-    def add_tool_results(self, results: list[tuple[str, str]]):
+    def add_tool_results(self, results: list[tuple[str, str | dict]]):
+        def content(r):
+            if isinstance(r, dict):  # Text und Bilder (view_image)
+                return ([{"type": "text", "text": r.get("text") or ""}]
+                        + [self.image_part(img) for img in r.get("images") or []])
+            return r
         self.messages.append({"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": i, "content": r} for i, r in results]})
+            {"type": "tool_result", "tool_use_id": i, "content": content(r)} for i, r in results]})
 
 
 def strip_thinking(messages: list) -> bool:
@@ -1346,8 +1649,13 @@ def items_to_chat(items: list, keep_reasoning: bool = False, keep_extra: bool = 
             msgs.append({"role": "tool", "tool_call_id": it["call_id"], "content": it["output"]})
         elif kind == "message":
             content = it["content"]
-            if isinstance(content, list):
-                content = "".join(p.get("text") or p.get("refusal") or "" for p in content)
+            if isinstance(content, list) and any(p.get("type") == "input_image" for p in content):
+                content = [{"type": "image_url", "image_url": {"url": p["image_url"]}}
+                           if p.get("type") == "input_image" else {"type": "text", "text": p.get("text") or ""}
+                           for p in content]
+            elif isinstance(content, list):
+                sep = "\n\n" if it.get("role") == "user" else ""
+                content = sep.join(p.get("text") or p.get("refusal") or "" for p in content)
             msgs.append({"role": it["role"], "content": content})
             if thought:
                 msgs[-1]["reasoning_content"] = thought
@@ -1446,12 +1754,26 @@ class AzureOpenAIBackend:
             self.messages[:] = [m for m in self.messages if m.get("type") != "reasoning"]
         self.model = model
 
-    def add_user(self, text: str):
-        self.messages.append({"role": "user", "content": text})
+    def add_user(self, text: str, images: list | tuple = ()):
+        if not images:
+            self.messages.append({"role": "user", "content": text})
+            return
+        content: list = []
+        for n, img in enumerate(images, 1):
+            content += [{"type": "input_text", "text": image_label(img, n)},
+                        {"type": "input_image", "detail": "auto",
+                         "image_url": f"data:{img['mime']};base64,{img['data']}"}]
+        self.messages.append({"role": "user", "content": content + [{"type": "input_text", "text": text}]})
 
-    def add_tool_results(self, results: list[tuple[str, str]]):
+    def add_tool_results(self, results: list[tuple[str, str | dict]]):
+        pics = []
         for i, r in results:
+            if isinstance(r, dict):  # Tool-Ausgaben koennen hier keine Bilder tragen: eigene Nachricht
+                pics += r.get("images") or []
+                r = r.get("text") or ""
             self.messages.append({"type": "function_call_output", "call_id": i, "output": r})
+        if pics:
+            self.add_user(VIEW_NOTE, pics)
 
     def step(self, system: str, tools: list[dict], on_text) -> list[tuple[str, str, dict]]:
         mode = self.cfg.get("azure_api", "auto")
@@ -1780,7 +2102,10 @@ class OpenRouterBackend(CompatBackend):
 
 
 def estimate_tokens(system: str, messages: list) -> int:
-    return (len(system) + len(json.dumps(messages, default=str))) // 4
+    raw = json.dumps(messages, default=str)
+    blobs = re.findall(r"[A-Za-z0-9+/]{4000,}={0,2}", raw) if count_images(messages) else []
+    # Bilddaten (Base64) zaehlen nicht nach ihrer Laenge: grob 1600 Tokens je Bild
+    return (len(system) + len(raw) - sum(map(len, blobs))) // 4 + 1600 * len(blobs)
 
 
 def usage_cost(usage) -> float:
@@ -1898,7 +2223,7 @@ class Agent:
         self.backend = make_backend(cfg, model, effort)
         # Subagenten bekommen kein subagent-Tool -> genau eine Ebene
         # Subagenten duerfen weder weitere Subagenten starten noch den Nutzer fragen
-        self.tools = [BASH_TOOL, MEMORY_TOOL] + ([] if is_sub else [SUBAGENT_TOOL, ASK_TOOL])
+        self.tools = [BASH_TOOL, MEMORY_TOOL, VIEW_IMAGE_TOOL] + ([] if is_sub else [SUBAGENT_TOOL, ASK_TOOL])
         # System-Prompt einmal pro Sitzung bauen (stabil -> Prompt-Caching greift)
         # Ein Gespraech = eine Datei, daneben sein Plan; die PID trennt parallele Terminals
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -1948,15 +2273,16 @@ class Agent:
         if share and self.backend.used >= share * self.window()[0]:
             self.compact(turn, mid_turn)
 
-    def run(self, user_text: str, turn: Turn | None = None) -> str:
+    def run(self, user_text: str, turn: Turn | None = None, images: list | tuple = ()) -> str:
         turn = turn or Turn()
         self.turn_start = len(self.backend.messages)  # bis hierher bleibt der Verlauf bei Abbruch
         if not self.is_sub:
             ensure_session_dir()  # dort legt das Modell seinen Plan ab
         self.maybe_compact(turn, False)
-        self.backend.add_user(user_text)
+        self.backend.add_user(user_text, images)
         final_text = []
         rescued = False
+        without_images = False
 
         started = [False]  # hat dieser Schritt schon Text ausgegeben?
 
@@ -2001,6 +2327,17 @@ class Agent:
                     with STATUS.task(thinking, turn):
                         calls = self.backend.step(self.system, self.tools, on_text)
                 except Exception as e:
+                    # Modell ohne Bildverstaendnis (oder Bild abgelehnt): einmal ohne Bilder wiederholen
+                    if (not without_images and not started[0] and not is_overflow(e)
+                            and rejects_images(e) and count_images(self.backend.messages)):
+                        without_images = True
+                        drop_images(self.backend.messages,
+                                    f"Bild nicht gesendet: {self.backend.model} nimmt keine Bilder an")
+                        with PRINT_LOCK:
+                            STATUS.clear()
+                            print(color(f"⚠ {self.backend.model} hat die Bilder abgelehnt "
+                                        f"({cut(describe(e), 160)}) · weiter ohne Bilder", "yellow"))
+                        continue
                     # Fenster kleiner als angenommen: einmal kuerzen, zusammenfassen, weitermachen
                     if rescued or started[0] or not is_overflow(e):
                         raise
@@ -2029,11 +2366,12 @@ class Agent:
                 turn.cancel.set()  # laufende Subagenten und deren bash-Prozesse stoppen
             raise
         finally:
+            drop_images(self.backend.messages)  # Bilder nur fuer diesen Zug, danach Platzhalter
             if not self.is_sub:
                 STATUS.reset()
                 end_line()
 
-    def execute(self, calls, turn: Turn) -> list[tuple[str, str]]:
+    def execute(self, calls, turn: Turn) -> list[tuple[str, str | dict]]:
         def one(call):
             cid, name, args = call
             if TRUNCATED in args:
@@ -2044,6 +2382,8 @@ class Agent:
                     return cid, run_bash(args, self.cfg, self.label, turn)
                 if name == "memory":
                     return cid, run_memory(args)
+                if name == "view_image":
+                    return cid, run_view_image(args, self.label)
                 if name == "subagent" and not self.is_sub:
                     return cid, run_subagent(args, self.cfg, turn, self.backend)
                 if name == "ask_user" and not self.is_sub:
@@ -2170,9 +2510,21 @@ def load_sessions() -> list[dict]:
     return found
 
 
+def prompt_text(m) -> str | None:
+    """Text einer Eingabe des Nutzers (None bei Tool-Ergebnissen und Bildern aus view_image)."""
+    if not isinstance(m, dict) or m.get("role") != "user":
+        return None
+    content = m.get("content")
+    if isinstance(content, list):
+        if any(isinstance(p, dict) and p.get("type") == "tool_result" for p in content):
+            return None
+        texts = [p.get("text") for p in content if isinstance(p, dict) and p.get("type") in ("text", "input_text")]
+        content = texts[-1] if texts else None
+    return content if isinstance(content, str) and content != VIEW_NOTE else None
+
+
 def session_prompts(data: dict) -> list[str]:
-    return [m["content"] for m in data["messages"]
-            if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)]
+    return [t for t in map(prompt_text, data["messages"]) if t is not None]
 
 
 def session_line(data: dict) -> str:
@@ -2344,6 +2696,18 @@ class Remote:
             self.timings.append(time.monotonic() - t0)
         return result
 
+    def fetch(self, path: str, timeout: float = 30) -> bytes:
+        """GET mit Binaerantwort (Bilder vom Relay)."""
+        headers = {"Authorization": f"Bearer {self.token}", "User-Agent": "miniCode-remote/1"}
+        if self.proxied:
+            req = urllib.request.Request(self.url + path, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read(IMAGE_READ_BYTES + 1)
+        status, reason, hdrs, raw = self._request("GET", path, None, headers, timeout)
+        if status >= 400:
+            raise urllib.error.HTTPError(self.url + path, status, reason, hdrs, io.BytesIO(raw))
+        return raw
+
     def _request(self, method: str, path: str, data, headers: dict, timeout: float):
         local = self._local
         for attempt in (1, 2):
@@ -2503,7 +2867,7 @@ class Remote:
             pass
 
     def state(self, cfg: dict | None = None, agent=None, **extra) -> None:
-        data = {"busy": self.busy, "question": self.open_question, **extra}
+        data = {"busy": self.busy, "question": self.open_question, "images": MAX_IMAGES, **extra}
         if cfg is not None:
             data["status"] = status(cfg, agent)
             try:
@@ -2602,9 +2966,11 @@ class Remote:
     def handle(self, kind: str, data: dict) -> None:
         if kind == "prompt":
             text = str(data.get("text") or "").strip()
-            if not text:
+            images = [m for m in data.get("images") or []
+                      if isinstance(m, dict) and re.fullmatch(r"[0-9a-f]{32}", str(m.get("id") or ""))]
+            if not text and not images:
                 return
-            self.inbox.put(text)
+            self.inbox.put({"text": text, "images": images[:MAX_IMAGES]})
             if self.busy:
                 self.emit("notice", text="Kommt nach dem laufenden Zug dran.")
             self.wake()
@@ -3018,6 +3384,7 @@ COMMANDS = [
     ("/timeout", "<sek>", "Zeitlimit je bash-Befehl"),
     ("/yolo", "", "Rückfrage vor bash-Befehlen an/aus"),
     ("/guard", "[an|aus|decision|anbieter] [modell]", "Sicherheitsprüfung: wer kritische Befehle erkennt"),
+    ("/bild", "<pfad …|weg>", "Bild an die nächste Eingabe hängen (bis zu 4); weg: wieder entfernen"),
     ("/remote", "[an|aus|setup]", "Fernsteuerung übers Handy (Relay auf dem eigenen Server)"),
     ("/update", "[an|aus]", "nach neuer Version suchen und aktualisieren; an/aus: automatisch"),
     ("/memory", "", "Memory anzeigen"),
@@ -3054,6 +3421,8 @@ def status(cfg: dict, agent: "Agent | None" = None, full: bool = False) -> str:
         parts.append(f"Timeout {cfg['bash_timeout']:g}s")
     if full or cfg["subagent_model"] or cfg["subagent_effort"] != DEFAULTS["subagent_effort"]:
         parts.append(f"Sub {cfg['subagent_model'] or '='}/{cfg['subagent_effort']}")
+    if PENDING_IMAGES:
+        parts.append(f"📎 {len(PENDING_IMAGES)}")
     if REMOTE is not None:
         parts.append("📱" if REMOTE.online else "📱 getrennt")
     found = project_instructions()
@@ -3290,6 +3659,8 @@ def arg_options(cfg: dict, cmd: str, index: int, words: list[str] = ()) -> list[
         return ["an", "aus", "decision", *provider_names(cfg)]
     if cmd == "/remote" and index == 0:
         return ["an", "aus", "setup"]
+    if cmd == "/bild" and index == 0:
+        return ["weg"]
     return []
 
 
@@ -3317,12 +3688,15 @@ def make_session(cfg: dict):
         return None
     try:
         from prompt_toolkit import PromptSession
-        from prompt_toolkit.completion import Completer, Completion
+        from prompt_toolkit.completion import Completer, Completion, PathCompleter
+        from prompt_toolkit.document import Document
         from prompt_toolkit.history import FileHistory
         from prompt_toolkit.key_binding import KeyBindings
         from prompt_toolkit.styles import Style
     except ImportError:
         return None
+
+    paths = PathCompleter(expanduser=True)
 
     class Slash(Completer):
         def get_completions(self, document, complete_event):
@@ -3338,6 +3712,12 @@ def make_session(cfg: dict):
                                          display=f"{name} {args}".strip(), display_meta=desc)
                 return
             words = rest.split(" ")
+            if head == "/bild":
+                word = words[-1]
+                if "weg".startswith(word) and len(words) == 1:
+                    yield Completion("weg", start_position=-len(word))
+                yield from paths.get_completions(Document(word, len(word)), complete_event)
+                return
             for option in arg_options(cfg, head, len(words) - 1, words):
                 if option.startswith(words[-1]):
                     yield Completion(option, start_position=-len(words[-1]))
@@ -3386,11 +3766,16 @@ def remote_prompt() -> str | None:
     if REMOTE is None:
         return None
     try:
-        text = REMOTE.inbox.get_nowait()
+        item = REMOTE.inbox.get_nowait()
     except queue.Empty:
         return None
+    text, images = (item["text"], item["images"]) if isinstance(item, dict) else (item, [])
+    PENDING_IMAGES.extend({"relay": meta} for meta in images)
+    if not text and images:
+        text = "Siehe Bild." if len(images) == 1 else "Siehe Bilder."
+    clip = color(f"  📎 {len(images)}", "cyan") if images else ""
     # nur im Terminal: aufs Handy geht der Prompt als eigenes Ereignis (wie bei getippten)
-    print("\n" + color("❯ ", "cyan") + text + color("   ← Handy", "cyan"), file=REMOTE.real_stdout)
+    print("\n" + color("❯ ", "cyan") + text + clip + color("   ← Handy", "cyan"), file=REMOTE.real_stdout)
     REMOTE.from_phone = True
     return text
 
@@ -3465,6 +3850,7 @@ def main():
     a = ap.parse_args()
 
     migrate_memory()
+    prune_images(force=True)
     try:
         cfg = load_config()
     except ValueError as e:
@@ -3551,6 +3937,7 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
         more = f" (+{len(sessions) - 1} ältere)" if len(sessions) > 1 else ""
         print(color(f"↻ Letzte Sitzung: {session_line(saved)}{more} · /resume setzt fort", "dim"))
     while True:
+        prune_images()  # laeuft miniCode wochenlang (tmux), trotzdem nach 10 Tagen aufraeumen
         if UPDATE.ready:
             apply_update(cfg, agent)
         if REMOTE is not None:
@@ -3589,6 +3976,33 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                     continue
                 cfg["model"] = name  # Verlauf bleibt erhalten
                 agent.backend.set_model(name)
+            elif cmd == "/bild":
+                try:
+                    paths = shlex.split(line)[1:]
+                except ValueError:
+                    paths = rest
+                if paths in (["weg"], ["-"]):
+                    PENDING_IMAGES.clear()
+                    print(color("Angehängte Bilder entfernt.", "dim"))
+                    continue
+                for path in paths:
+                    if len(PENDING_IMAGES) >= MAX_IMAGES:
+                        print(color(f"Höchstens {MAX_IMAGES} Bilder je Eingabe.", "yellow"))
+                        break
+                    try:
+                        img = image_from_file(path)
+                    except HarnessError as e:
+                        print(color(f"✗ {e}", "red"))
+                        continue
+                    PENDING_IMAGES.append(img)
+                    size = f" ({img['w']}×{img['h']})" if img["w"] else ""
+                    print(color(f"📎 {img['name']}{size} angehängt · geht mit der nächsten Eingabe mit", "dim"))
+                if not paths:
+                    names = [it.get("name") or (it.get("relay") or {}).get("name") or "Bild" for it in PENDING_IMAGES]
+                    print(color(f"📎 {', '.join(names)} · /bild weg entfernt sie" if names
+                                else "/bild <pfad …> hängt Bilder an die nächste Eingabe (Datei hierher ziehen fügt den Pfad ein)", "dim"))
+                prune_images()
+                continue
             elif cmd == "/effort" and arg in EFFORTS:
                 cfg["effort"] = arg
                 agent.backend.set_effort(arg)
@@ -3765,12 +4179,15 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
             if session is None or cmd == "/status":  # sonst zeigt es die Fusszeile der Eingabe
                 print(color(status(cfg, agent, full=cmd == "/status"), "dim"))
             continue
+        images = take_images()
+        if images and not (REMOTE is not None and REMOTE.from_phone):
+            print(color("  📎 " + ", ".join(img["name"] for img in images), "dim"))
         if REMOTE is not None:
-            REMOTE.emit("prompt", text=line)
+            REMOTE.emit("prompt", text=line, **({"images": image_meta(images)} if images else {}))
             REMOTE.busy = True
             REMOTE.state(cfg, agent)
         try:
-            agent.run(line)
+            agent.run(line, images=images)
             save_session(cfg, agent)  # nur nach einem abgeschlossenen Zug: der Verlauf ist dann gueltig
             if agent.backend.used and session is None:
                 print(color(context_line(agent), "dim"))

@@ -198,6 +198,9 @@ final class Agents
             $db->exec('ROLLBACK');
             throw $e;
         }
+        if (random_int(1, 200) === 1) {
+            Uploads::cleanup();  // Bilder nach 10 Tagen, auch wenn niemand Neues hochlädt
+        }
         if (random_int(1, 50) === 1) {
             Relay::exec('DELETE FROM events WHERE agent_id = ? AND id <= (
                              SELECT id FROM events WHERE agent_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?)',
@@ -258,6 +261,12 @@ final class Agents
             Relay::releaseSlot($deviceSlot);
             Relay::releaseSlot($agentSlot);
         }
+    }
+
+    /** GET /api/agent/upload?id=…: Bild eines Prompts (nur Bilder des Nutzers, dem das Gerät gehört). */
+    public static function upload(): void
+    {
+        Uploads::fetch(self::device());
     }
 
     public static function bye(): void
@@ -448,8 +457,14 @@ final class Agents
         if ($kind === 'answer') {
             $data['qid'] = Relay::text($b['qid'] ?? '', 64);
         }
-        if ($kind === 'prompt' && trim($data['text']) === '') {
-            throw new HttpError('Leere Anweisung', 400);
+        if ($kind === 'prompt') {
+            $images = Uploads::forPrompt($user, $b['images'] ?? null);
+            if ($images) {
+                $data['images'] = $images;
+            }
+            if (trim($data['text']) === '' && !$images) {
+                throw new HttpError('Leere Anweisung', 400);
+            }
         }
         Relay::exec('INSERT INTO commands (agent_id, created_at, kind, data) VALUES (?, ?, ?, ?)',
             [$id, time(), $kind, json_encode($data, JSON_UNESCAPED_UNICODE)]);

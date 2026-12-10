@@ -15,6 +15,7 @@ const state = {
   outNode: null,       // letzter Textblock, an den weitere Ausgabe angehängt wird
   md: null,            // laufender Markdown-Block des Modells: {node, src}
   activity: [],        // was in miniCode gerade läuft: [{text, start (ms)}]
+  attachments: [],     // Bilder für die nächste Anweisung: {file, url, status, id, name, error}
 };
 const MAX_LOG_NODES = 1500;
 
@@ -244,6 +245,51 @@ function line(cls, text) {
   append(div);
 }
 
+/** Eigene Anweisung als Blase, mit Vorschau der Bilder (vom Handy) oder ihrem Namen (/bild am Terminal). */
+function promptLine(d) {
+  const div = document.createElement('div');
+  div.className = 'prompt';
+  const images = Array.isArray(d.images) ? d.images : [];
+  if (images.length) {
+    const thumbs = document.createElement('div');
+    thumbs.className = 'thumbs';
+    for (const im of images) {
+      if (typeof im.id === 'string' && /^[a-f0-9]{32}$/.test(im.id)) {
+        const img = document.createElement('img');
+        img.src = '/api/upload?id=' + im.id;
+        img.alt = im.name || 'Bild';
+        img.loading = 'lazy';
+        img.addEventListener('click', () => openLightbox(img.src));
+        img.addEventListener('error', () => {
+          const chip = document.createElement('span');
+          chip.className = 'chip';
+          chip.textContent = '📎 ' + (im.name || 'Bild') + ' (gelöscht)';
+          img.replaceWith(chip);
+        }, { once: true });
+        thumbs.append(img);
+      } else {
+        const chip = document.createElement('span');
+        chip.className = 'chip';
+        chip.textContent = '📎 ' + (im.name || 'Bild');
+        thumbs.append(chip);
+      }
+    }
+    div.append(thumbs);
+  }
+  if (d.text) div.append(d.text);
+  state.outNode = null;
+  state.md = null;
+  append(div);
+}
+
+function openLightbox(src) {
+  const box = $('lightbox');
+  box.querySelector('img').src = src;
+  box.hidden = false;
+}
+$('lightbox').addEventListener('click', () => { $('lightbox').hidden = true; });
+document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') $('lightbox').hidden = true; });
+
 function apply(ev) {
   const d = ev.data || {};
   switch (ev.kind) {
@@ -268,7 +314,7 @@ function apply(ev) {
       break;
     }
     case 'prompt':
-      line('prompt', d.text || '');
+      promptLine(d);
       break;
     case 'notice':
       line('notice', d.text || '');
@@ -391,6 +437,7 @@ function renderState() {
   else setBadge('bereit', 'ok');
   $('status').textContent = info.status || '';
   $('stop').hidden = !(info.busy && state.online);
+  $('attach').hidden = !info.images;   // ältere miniCode-Versionen können keine Bilder
   renderActivity();
   const opt = [...$('agent').options].find((o) => o.value === state.agent);
   const a = state.agents.find((x) => x.id === state.agent);
@@ -512,7 +559,9 @@ function resize() {
   if (typeof updateSend === 'function') updateSend();
 }
 function updateSend() {
-  $('submit').disabled = !text.value.trim() || !state.agent;
+  const ready = state.attachments.filter((a) => a.status === 'ready').length;
+  const loading = state.attachments.some((a) => a.status === 'loading');
+  $('submit').disabled = (!text.value.trim() && !ready) || loading || !state.agent;
 }
 text.addEventListener('input', () => { resize(); updateSend(); slash.dismissed = false; renderSlash(); });
 text.addEventListener('focus', () => renderSlash());
@@ -547,11 +596,14 @@ $('send').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   stopDictation();
   const value = text.value.trim();
-  if (!value || !state.agent) return;
+  const images = state.attachments.filter((a) => a.status === 'ready').map((a) => a.id);
+  if ((!value && !images.length) || !state.agent) return;
+  if (state.attachments.some((a) => a.status === 'loading')) return;
   $('submit').disabled = true;
   try {
-    await api('POST', '/command', { agent: state.agent, kind: 'prompt', text: value });
+    await api('POST', '/command', { agent: state.agent, kind: 'prompt', text: value, images });
     text.value = '';
+    clearAttachments();
     resize();
     hideSlash();
   } catch (e) {
@@ -568,6 +620,168 @@ $('stop').addEventListener('click', async () => {
   } catch (e) {
     if (!handleError(e)) alert(e.message);
   }
+});
+
+// ------------------------------------------------------------------ Bilder anhängen
+
+const MAX_IMAGES = 4;
+const IMAGE_EDGE = 1568;          // längste Seite (größere verkleinert Claude ohnehin)
+const KEEP_BYTES = 1500000;       // kleine PNG/WebP/GIF unverändert hochladen (Text bleibt scharf)
+
+function maxImages() {
+  const n = (state.info || {}).images;
+  return typeof n === 'number' && n > 0 ? Math.min(n, MAX_IMAGES) : MAX_IMAGES;
+}
+
+async function decodeImage(file) {
+  try {
+    return await createImageBitmap(file, { imageOrientation: 'from-image' });
+  } catch (_) {
+    const url = URL.createObjectURL(file);
+    try {
+      const img = new Image();
+      img.src = url;
+      await img.decode();
+      return img;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+}
+
+function toBlob(canvas, type, quality) {
+  return new Promise((resolve) => canvas.toBlob(resolve, type, quality));
+}
+
+/** Verkleinert ein Bild im Browser und speichert es neu (ohne EXIF/GPS). Kleine Screenshots bleiben, wie sie sind. */
+async function shrinkImage(file) {
+  let bmp;
+  try {
+    bmp = await decodeImage(file);
+  } catch (_) {
+    throw new Error('Kein lesbares Bild');
+  }
+  const w = bmp.width, h = bmp.height;
+  if (!w || !h) throw new Error('Bild nicht lesbar');
+  const scale = Math.min(1, IMAGE_EDGE / Math.max(w, h));
+  if (scale === 1 && file.size <= KEEP_BYTES && /^image\/(png|webp|gif)$/.test(file.type)) {
+    if (bmp.close) bmp.close();
+    return { blob: file, name: file.name || 'bild.png' };
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(w * scale));
+  canvas.height = Math.max(1, Math.round(h * scale));
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff';                  // Transparenz auf Weiß (JPEG kennt keine)
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+  if (bmp.close) bmp.close();
+  const base = (file.name || 'bild').replace(/\.[^.]*$/, '') || 'bild';
+  if (file.type === 'image/png') {
+    const png = await toBlob(canvas, 'image/png');
+    if (png && png.size <= KEEP_BYTES) return { blob: png, name: base + '.png' };
+  }
+  const jpg = await toBlob(canvas, 'image/jpeg', 0.85);
+  if (!jpg) throw new Error('Bild nicht umwandelbar');
+  return { blob: jpg, name: base + '.jpg' };
+}
+
+function renderAttachments() {
+  const box = $('attachments');
+  box.replaceChildren();
+  box.hidden = !state.attachments.length;
+  for (const a of state.attachments) {
+    const tile = document.createElement('div');
+    tile.className = 'att ' + a.status;
+    tile.title = a.error || a.name;
+    if (a.status !== 'error') {
+      const img = document.createElement('img');
+      img.src = a.url;
+      img.alt = a.name;
+      tile.append(img);
+    } else {
+      const msg = document.createElement('span');
+      msg.className = 'att-msg';
+      msg.textContent = a.error;
+      tile.append(msg);
+    }
+    const x = document.createElement('button');
+    x.type = 'button';
+    x.className = 'x';
+    x.setAttribute('aria-label', 'Bild entfernen');
+    x.textContent = '×';
+    x.addEventListener('click', () => removeAttachment(a));
+    tile.append(x);
+    box.append(tile);
+  }
+  updateSend();
+}
+
+function removeAttachment(a) {
+  state.attachments = state.attachments.filter((x) => x !== a);
+  URL.revokeObjectURL(a.url);
+  renderAttachments();
+}
+
+function clearAttachments() {
+  for (const a of state.attachments) URL.revokeObjectURL(a.url);
+  state.attachments = [];
+  renderAttachments();
+}
+
+async function addImages(files) {
+  const images = [...files].filter((f) => f && /^image\//.test(f.type));
+  if (!images.length) return;
+  const room = maxImages() - state.attachments.length;
+  if (images.length > room) alert(`Höchstens ${maxImages()} Bilder je Anweisung.`);
+  for (const file of images.slice(0, Math.max(0, room))) {
+    const a = { file, url: URL.createObjectURL(file), status: 'loading', id: '', name: file.name || 'bild', error: '' };
+    state.attachments.push(a);
+    renderAttachments();
+    (async () => {
+      try {
+        const { blob, name } = await shrinkImage(file);
+        const form = new FormData();
+        form.append('image', blob, name);
+        const res = await api('POST', '/upload', form);
+        Object.assign(a, { status: 'ready', id: res.id, name: res.name });
+      } catch (e) {
+        if (handleError(e)) return;
+        Object.assign(a, { status: 'error', error: e.message || 'Fehler' });
+      }
+      if (state.attachments.includes(a)) renderAttachments();
+    })();
+  }
+}
+
+$('attach').addEventListener('click', () => $('attach-file').click());
+$('attach-file').addEventListener('change', (ev) => {
+  addImages(ev.target.files);
+  ev.target.value = '';
+});
+// Einfügen (Strg+V / Screenshot aus der Zwischenablage) und Hineinziehen
+text.addEventListener('paste', (ev) => {
+  if ($('attach').hidden) return;
+  const files = [...(ev.clipboardData ? ev.clipboardData.items : [])]
+    .filter((it) => it.kind === 'file' && /^image\//.test(it.type)).map((it) => it.getAsFile());
+  if (!files.length) return;
+  ev.preventDefault();
+  addImages(files);
+});
+const hasFiles = (ev) => ev.dataTransfer && [...ev.dataTransfer.types].includes('Files');
+$('app').addEventListener('dragover', (ev) => {
+  if ($('attach').hidden || !hasFiles(ev)) return;
+  ev.preventDefault();
+  $('send').classList.add('dropping');
+});
+$('app').addEventListener('dragleave', (ev) => {
+  if (!ev.relatedTarget || !$('app').contains(ev.relatedTarget)) $('send').classList.remove('dropping');
+});
+$('app').addEventListener('drop', (ev) => {
+  $('send').classList.remove('dropping');
+  if ($('attach').hidden || !hasFiles(ev)) return;
+  ev.preventDefault();
+  addImages(ev.dataTransfer.files);
 });
 
 // ------------------------------------------------------------------ Slash-Menü

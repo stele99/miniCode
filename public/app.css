@@ -531,3 +531,90 @@ input[type=radio] { accent-color: var(--accent); }
 }
 .log .out.tool.open { display: block; cursor: pointer; }
 .log .out.tool.open::after { display: none; }
+
+/* Bilder: Anhänge im Eingabefeld, Vorschau in der Blase, Großansicht */
+.attachments { display: flex; flex-wrap: wrap; gap: .5rem; padding: .15rem 0 .35rem; }
+.att {
+  position: relative;
+  width: 4rem;
+  height: 4rem;
+  border-radius: .75rem;
+  overflow: hidden;
+  background: var(--soft);
+  box-shadow: 0 0 0 1px var(--line);
+  flex-shrink: 0;
+}
+.att img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.att.loading img { opacity: .45; }
+.att.loading::after {
+  content: "";
+  position: absolute;
+  inset: calc(50% - .6rem);
+  border: 2px solid var(--accent);
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: att-spin .8s linear infinite;
+}
+@keyframes att-spin { to { transform: rotate(360deg); } }
+.att.error { box-shadow: 0 0 0 2px var(--bad); }
+.att.error img { opacity: .35; }
+.att .att-msg {
+  position: absolute;
+  inset: auto 0 0 0;
+  max-height: 100%;
+  overflow: hidden;
+  padding: .1rem .25rem;
+  font-size: .6rem;
+  line-height: 1.2;
+  color: #fff;
+  background: color-mix(in srgb, var(--bad) 85%, transparent);
+}
+.att .x {
+  position: absolute;
+  top: .2rem;
+  right: .2rem;
+  width: 1.35rem;
+  height: 1.35rem;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: rgba(0, 0, 0, .6);
+  color: #fff;
+  font-size: .85rem;
+  line-height: 1;
+}
+button.attach svg { width: 1.25rem; height: 1.25rem; }
+.composer.dropping { box-shadow: 0 0 0 2px var(--accent), var(--shadow); }
+.log .prompt .thumbs { display: flex; flex-wrap: wrap; gap: .4rem; margin: .1rem 0 .4rem; }
+.log .prompt .thumbs:last-child { margin-bottom: .1rem; }
+.log .prompt .thumbs img:only-child { height: 7rem; max-width: min(100%, 14rem); }
+.log .prompt .thumbs img {
+  height: 4.5rem;
+  max-width: 7.5rem;
+  border-radius: .75rem;
+  object-fit: cover;
+  cursor: zoom-in;
+  background: var(--soft);
+}
+.log .prompt .chip {
+  display: inline-block;
+  padding: .15rem .55rem;
+  border-radius: 999px;
+  font-size: .78rem;
+  background: var(--panel);
+  color: var(--dim);
+}
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  padding: max(1rem, env(safe-area-inset-top)) 1rem max(1rem, env(safe-area-inset-bottom));
+  background: rgba(0, 0, 0, .85);
+  cursor: zoom-out;
+}
+.lightbox[hidden] { display: none; }
+.lightbox img { max-width: 100%; max-height: 100%; border-radius: .5rem; }

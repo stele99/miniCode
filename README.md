@@ -1,10 +1,11 @@
 # miniCode
 
-Minimales Coding-Harness für die Kommandozeile. Das Modell hat genau vier Tools:
+Minimales Coding-Harness für die Kommandozeile. Das Modell hat genau fünf Tools:
 
 - **bash**: Befehle im Projektverzeichnis ausführen. Standardmäßig mit Rückfrage: Enter = ja, `n` = nein, `a` = ab jetzt immer akzeptieren (für die Sitzung), anderer Text = Ablehnung mit Begründung. `--yolo` startet ohne Rückfrage, dauerhaft geht es mit `"confirm_bash": false` in `settings.json`.
 - **memory**: dauerhaftes Gedächtnis, `~/.minicode/MEMORY.md` (global) und `~/.minicode/projects/<pfad>/MEMORY.md` (je Arbeitsverzeichnis, `/` im Pfad wird zu `-`), wird bei jedem Start in den System-Prompt geladen
-- **subagent**: Subagent mit frischem Kontext, genau eine Ebene (Subagenten haben nur bash und memory). Mehrere Subagenten in einem Zug laufen parallel.
+- **view_image**: eine Bilddatei ansehen (Projektverzeichnis, `/tmp`, `~/.minicode/images`), z.B. einen selbst erzeugten Screenshot; siehe [Bilder](#bilder)
+- **subagent**: Subagent mit frischem Kontext, genau eine Ebene (Subagenten haben nur bash, memory und view_image). Mehrere Subagenten in einem Zug laufen parallel.
 - **ask_user**: Rückfrage an den Nutzer, optional mit Auswahl per Nummer. Eine eigene Antwort ist immer möglich: als letzte Nummer „Eigene Antwort eingeben" oder direkt als Text (nur der Hauptagent)
 
 ## Aufbau des Repos
@@ -324,6 +325,8 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
 - **Mehrere Nutzer:** Anmeldung mit Google. Jeder sieht und steuert nur die miniCode-Instanzen der
   Geräte, die er selbst verknüpft hat.
 - **Diktieren:** Mikrofon-Knopf neben dem Eingabefeld (siehe unten).
+- **Bilder:** Büroklammer 📎 im Eingabefeld, am PC auch Einfügen (Strg+V) oder Hineinziehen
+  (siehe unten).
 
 ### Nutzer und Freigabe
 
@@ -429,6 +432,47 @@ verfügbar sind):
 
 Das Mikrofon braucht HTTPS (auf `localhost` geht es auch so).
 
+### Bilder
+
+Screenshots und Fotos gehen mit der Anweisung ans Modell, bis zu 4 je Anweisung. Das Modell muss
+Bilder verstehen (Claude, GPT, Gemini, viele OpenRouter-Modelle). Lehnt der Anbieter sie ab,
+ersetzt miniCode sie durch einen Hinweis, meldet das und schickt die Anweisung ohne Bilder noch
+einmal.
+
+- **Handy/Browser:** 📎 im Eingabefeld (Galerie oder Kamera), am PC auch Einfügen aus der
+  Zwischenablage (Strg+V) oder Hineinziehen. Die Oberfläche verkleinert Bilder vorher auf höchstens
+  1568 px an der längsten Seite und speichert sie neu (ohne EXIF/GPS); kleine Screenshots bleiben
+  unverändert PNG. Vorschau mit × zum Entfernen; in der Blase der Anweisung erscheinen die Bilder
+  klein, Antippen zeigt sie groß. Senden geht auch nur mit Bild, ohne Text.
+- **Terminal:** `/bild <pfad> [pfad …]` hängt Bilder an die nächste Eingabe (Pfade mit Leerzeichen in
+  Anführungszeichen; eine Datei ins Terminal ziehen fügt ihren Pfad ein), `/bild` zeigt sie,
+  `/bild weg` entfernt sie. Die Fußzeile zeigt `📎 2`. Ohne Pillow werden große Bilder nicht
+  verkleinert, sondern abgelehnt.
+- **Das Modell selbst:** Tool `view_image <pfad>` für Bilder im Projektverzeichnis, in `/tmp` und in
+  `~/.minicode/images`, z.B. einen Screenshot, den es mit Playwright erzeugt hat. Andere Orte
+  erreicht es nur, indem es die Datei mit bash dorthin kopiert (mit den üblichen Rückfragen).
+- **Nur für einen Zug:** Nach dem Zug ersetzt miniCode jedes Bild im Verlauf durch einen Platzhalter
+  mit dem Pfad seiner Kopie (`[Bild nicht mehr im Verlauf – erneut ansehen: view_image
+  ~/.minicode/images/….png]`). Folgende Anfragen schicken die Bilddaten also nicht immer wieder mit,
+  gespeicherte Sitzungen enthalten keine Bilder, und das Modell kann ein Bild bei Bedarf erneut
+  ansehen.
+
+Wo die Bilder liegen und wann sie gelöscht werden:
+
+| Ort | Inhalt | gelöscht |
+|---|---|---|
+| Relay: `/data/uploads/<uid>/image.<png\|jpg\|webp\|gif>`, Tabelle `uploads` | hochgeladene Bilder; die Tabelle verknüpft Ordner und Nutzer | nach 10 Tagen (Zeile und Ordner) |
+| miniCode: `~/.minicode/images/` | verkleinerte Kopien (vom Handy, `/bild`) | nach 10 Tagen, beim Start und danach stündlich |
+
+- Das Relay prüft das Format am Dateianfang (PNG, JPEG, WebP, GIF), höchstens 8 MB und 10000 px je
+  Seite, je Nutzer höchstens 300 Bilder bzw. 500 MB innerhalb der 10 Tage. Ein Bild sehen nur sein
+  Nutzer (`GET /api/upload?id=…`) und dessen verknüpfte miniCode-Geräte
+  (`GET /api/agent/upload?id=…`); Anweisungen nehmen nur eigene Bild-ids an.
+- `~/.minicode/images` ist für bash in der Sandbox ausgeblendet (wie der ganze Ordner `~/.minicode`);
+  nur miniCode selbst liest dort.
+- Ältere miniCode-Versionen kennen keine Bilder; die Oberfläche zeigt 📎 erst, wenn die verbundene
+  Instanz sie unterstützt.
+
 ### Sicherheit
 
 - Handy: Google-Anmeldung (Authorization Code mit PKCE, `state` und `nonce` geprüft, nur bestätigte
@@ -468,6 +512,7 @@ Befehle:
 - `/timeout <sek>`: Zeitlimit je bash-Befehl
 - `/context [tokens]`, `/compact`: Kontextfenster zeigen oder je Modell festlegen, Verlauf zusammenfassen
 - `/resume [nr]`: gespeicherte Sitzung dieses Verzeichnisses fortsetzen
+- `/bild <pfad …>`, `/bild weg`: Bilder an die nächste Eingabe hängen bzw. wieder entfernen
 - `/remote [an|aus|setup]`: Fernsteuerung übers Handy (siehe oben)
 - `/yolo`, `/memory`, `/save` (Einstellungen als Default), `/clear`, `/exit`
 

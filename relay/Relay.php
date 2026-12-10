@@ -217,6 +217,7 @@ final class Relay
             'POST /agent/events' => Agents::events(),
             'GET /agent/poll' => Agents::poll(),
             'POST /agent/bye' => Agents::bye(),
+            'GET /agent/upload' => Agents::upload(),
             // Verknüpfen: miniCode startet und fragt ab, der Nutzer bestätigt den Code
             'POST /pair/start' => Agents::pairStart(),
             'POST /pair/poll' => Agents::pairPoll(),
@@ -230,6 +231,8 @@ final class Relay
             'GET /devices' => Agents::devices(),
             'POST /devices/remove' => Agents::removeDevice(),
             'POST /transcribe' => Transcribe::handle(),
+            'POST /upload' => Uploads::upload(),
+            'GET /upload' => Uploads::view(),
             // Admin
             'GET /admin/users' => Auth::users(),
             'POST /admin/users' => Auth::setStatus(),
@@ -255,7 +258,7 @@ final class Relay
     private static function securityHeaders(): void
     {
         header("Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; "
-            . "img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; manifest-src 'self'; "
+            . "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; manifest-src 'self'; "
             . "base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
         header('X-Content-Type-Options: nosniff');
         header('Referrer-Policy: no-referrer');
@@ -341,8 +344,11 @@ final class Relay
     <section id="question" class="question" hidden></section>
     <div id="slash" class="slash" role="listbox" aria-label="Slash-Befehle" hidden></div>
     <form id="send" class="composer">
+      <div id="attachments" class="attachments" hidden></div>
       <textarea id="text" rows="1" placeholder="Anweisung an miniCode …" enterkeyhint="enter"></textarea>
       <div class="composer-row">
+        <button id="attach" type="button" class="icon attach" aria-label="Bild anhängen" title="Bild anhängen (auch einfügen oder hierher ziehen)" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 11.5 12 20a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.5 8.6a1.8 1.8 0 0 1-2.6-2.6L15 7"/></svg></button>
+        <input id="attach-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
         <span class="hint" id="hint"></span>
         <button id="mic" type="button" class="icon mic" aria-label="Diktieren" hidden></button>
         <button id="stop" type="button" class="round stop" aria-label="Stopp" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg></button>
@@ -351,6 +357,7 @@ final class Relay
     </form>
   </div>
 </main>
+<div id="lightbox" class="lightbox" hidden><img alt=""></div>
 <aside id="menu" class="menu" hidden>
   <div class="drawer">
   <div class="menu-head">
@@ -530,5 +537,6 @@ final class Relay
         self::exec('DELETE FROM commands WHERE (delivered_at IS NOT NULL AND delivered_at < ?) OR created_at < ?',
             [$now - 86400, $now - 86400]);
         self::exec('DELETE FROM agents WHERE last_seen < ?', [$now - Agents::KEEP_DAYS * 86400]);
+        Uploads::cleanup();
     }
 }

@@ -1,0 +1,204 @@
+<?php
+declare(strict_types=1);
+
+namespace MiniCode\Relay;
+
+/**
+ * Bilder für Prompts (Screenshots, Fotos). Das Web-UI verkleinert sie vor dem Hochladen; das Relay
+ * prüft Format und Größe, legt die Datei in einen eigenen Ordner je Bild (UID) und verknüpft sie in
+ * der Tabelle uploads mit dem Nutzer. miniCode holt sie mit seinem Geräte-Token ab. Nach KEEP_DAYS
+ * Tagen werden Zeile und Ordner gelöscht.
+ */
+final class Uploads
+{
+    public const KEEP_DAYS = 10;
+    public const MAX_PER_PROMPT = 4;
+    private const MAX_BYTES = 8 * 1024 * 1024;     // je Bild (das Web-UI schickt meist < 1 MB)
+    private const MAX_PIXELS = 10000;               // je Seite
+    private const QUOTA_FILES = 300;                // je Nutzer innerhalb von KEEP_DAYS
+    private const QUOTA_BYTES = 500 * 1024 * 1024;
+    /** Erkennung am Dateianfang, nicht an der Angabe des Browsers */
+    private const TYPES = ['image/png' => 'png', 'image/jpeg' => 'jpg', 'image/gif' => 'gif', 'image/webp' => 'webp'];
+
+    public static function dir(): string
+    {
+        return Relay::dataDir() . '/uploads';
+    }
+
+    private static function uploadId(mixed $id): string
+    {
+        $id = is_string($id) ? $id : '';
+        if (!preg_match('/^[a-f0-9]{32}$/', $id)) {
+            throw new HttpError('Ungültige Bild-id', 400);
+        }
+        return $id;
+    }
+
+    /** MIME-Typ anhand der ersten Bytes, sonst null. */
+    public static function sniff(string $head): ?string
+    {
+        return match (true) {
+            str_starts_with($head, "\x89PNG\r\n\x1a\n") => 'image/png',
+            str_starts_with($head, "\xff\xd8\xff") => 'image/jpeg',
+            str_starts_with($head, 'GIF87a'), str_starts_with($head, 'GIF89a') => 'image/gif',
+            strlen($head) >= 12 && substr($head, 0, 4) === 'RIFF' && substr($head, 8, 4) === 'WEBP' => 'image/webp',
+            default => null,
+        };
+    }
+
+    /** Anzeigename: nur der Dateiname, ohne Steuerzeichen, höchstens 80 Zeichen. */
+    private static function displayName(string $name, string $ext): string
+    {
+        $name = basename(str_replace('\\', '/', $name));
+        $name = trim((string) preg_replace('/[\x00-\x1f\x7f<>:"|?*]+/u', '', $name));
+        $name = mb_substr($name, 0, 80);
+        return $name !== '' && $name !== '.' && $name !== '..' ? $name : 'bild.' . $ext;
+    }
+
+    /** POST /api/upload (Web-UI): Feld "image". */
+    public static function upload(): void
+    {
+        $user = Auth::require(true);
+        Relay::limit('upload:' . $user['id'], 120, 3600, 'Zu viele Bilder, bitte später erneut.');
+        $file = $_FILES['image'] ?? null;
+        if (!is_array($file) || ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || !is_uploaded_file((string) $file['tmp_name'])) {
+            $tooBig = is_array($file) && in_array($file['error'] ?? 0, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true);
+            throw new HttpError($tooBig ? 'Bild zu groß' : 'Kein Bild erhalten', 400);
+        }
+        $size = (int) $file['size'];
+        if ($size <= 0 || $size > self::MAX_BYTES) {
+            throw new HttpError('Bild zu groß (höchstens 8 MB)', 400);
+        }
+        $tmp = (string) $file['tmp_name'];
+        $mime = self::sniff((string) file_get_contents($tmp, false, null, 0, 16));
+        if ($mime === null) {
+            throw new HttpError('Nur PNG, JPEG, WebP oder GIF', 400);
+        }
+        $info = @getimagesize($tmp);
+        $w = is_array($info) ? (int) $info[0] : 0;
+        $h = is_array($info) ? (int) $info[1] : 0;
+        if ($w <= 0 || $h <= 0 || ($info['mime'] ?? '') !== $mime) {
+            throw new HttpError('Bild ist beschädigt oder kein ' . $mime, 400);
+        }
+        if ($w > self::MAX_PIXELS || $h > self::MAX_PIXELS) {
+            throw new HttpError('Bild zu groß oder beschädigt (höchstens 10000 Pixel je Seite)', 400);
+        }
+        self::cleanup();
+        $used = Relay::one('SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM uploads WHERE user_id = ?', [$user['id']]);
+        if ((int) ($used['n'] ?? 0) >= self::QUOTA_FILES || (int) ($used['bytes'] ?? 0) + $size > self::QUOTA_BYTES) {
+            throw new HttpError('Zu viele Bilder gespeichert; sie werden nach ' . self::KEEP_DAYS . ' Tagen gelöscht.', 429);
+        }
+
+        $ext = self::TYPES[$mime];
+        $id = bin2hex(random_bytes(16));
+        $folder = self::dir() . '/' . $id;
+        $stored = 'image.' . $ext;
+        if (!@mkdir($folder, 0700, true) && !is_dir($folder)) {
+            error_log('miniCode-Relay: Upload-Ordner nicht anlegbar: ' . $folder);
+            throw new HttpError('Bild konnte nicht gespeichert werden', 500);
+        }
+        if (!@move_uploaded_file($tmp, $folder . '/' . $stored)) {
+            @rmdir($folder);
+            throw new HttpError('Bild konnte nicht gespeichert werden', 500);
+        }
+        @chmod($folder . '/' . $stored, 0600);
+        $name = self::displayName((string) ($file['name'] ?? ''), $ext);
+        try {
+            Relay::exec('INSERT INTO uploads (id, user_id, name, file, mime, size, width, height, created_at)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                [$id, $user['id'], $name, $stored, $mime, $size, $w, $h, time()]);
+        } catch (\Throwable $e) {
+            self::removeFolder($id);
+            throw $e;
+        }
+        Relay::json(['id' => $id, 'name' => $name, 'mime' => $mime, 'size' => $size, 'width' => $w, 'height' => $h]);
+    }
+
+    /** GET /api/upload?id=… (Web-UI): eigenes Bild anzeigen. */
+    public static function view(): void
+    {
+        $user = Auth::require();
+        $row = Relay::one('SELECT * FROM uploads WHERE id = ? AND user_id = ?', [self::uploadId($_GET['id'] ?? null), $user['id']]);
+        self::send($row);
+    }
+
+    /** GET /api/agent/upload?id=… (miniCode): Bild eines Prompts abholen, nur vom selben Nutzer. */
+    public static function fetch(array $device): void
+    {
+        $row = Relay::one('SELECT * FROM uploads WHERE id = ? AND user_id = ?', [self::uploadId($_GET['id'] ?? null), $device['user_id']]);
+        self::send($row);
+    }
+
+    private static function send(?array $row): void
+    {
+        $path = $row !== null ? self::dir() . '/' . $row['id'] . '/' . basename((string) $row['file']) : '';
+        if ($row === null || !is_file($path)) {
+            throw new HttpError('Bild nicht (mehr) vorhanden', 404);
+        }
+        header('Content-Type: ' . $row['mime']);
+        header('Content-Length: ' . (string) filesize($path));
+        header('Cache-Control: private, max-age=86400, immutable');
+        header("Content-Disposition: inline; filename=\"image\"; filename*=UTF-8''" . rawurlencode((string) $row['name']));
+        readfile($path);
+    }
+
+    /**
+     * Bilder des Nutzers zu einem Prompt (höchstens MAX_PER_PROMPT) mit den Angaben, die miniCode
+     * und das Web-UI brauchen. Unbekannte oder fremde ids sind ein Fehler.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public static function forPrompt(array $user, mixed $ids): array
+    {
+        if ($ids === null || $ids === []) {
+            return [];
+        }
+        if (!is_array($ids) || !array_is_list($ids) || count($ids) > self::MAX_PER_PROMPT) {
+            throw new HttpError('Höchstens ' . self::MAX_PER_PROMPT . ' Bilder je Anweisung', 400);
+        }
+        $out = [];
+        foreach (array_unique(array_map(self::uploadId(...), $ids)) as $id) {
+            $row = Relay::one('SELECT id, name, mime, size, width, height FROM uploads WHERE id = ? AND user_id = ?', [$id, $user['id']]);
+            if ($row === null) {
+                throw new HttpError('Bild nicht (mehr) vorhanden', 400);
+            }
+            $out[] = ['id' => $row['id'], 'name' => $row['name'], 'mime' => $row['mime'], 'size' => (int) $row['size'],
+                'width' => (int) $row['width'], 'height' => (int) $row['height']];
+        }
+        return $out;
+    }
+
+    /** Nach KEEP_DAYS: Zeilen und Ordner löschen, dazu Ordner ohne Zeile (z.B. gelöschte Nutzer). */
+    public static function cleanup(): void
+    {
+        $limit = time() - self::KEEP_DAYS * 86400;
+        foreach (Relay::all('SELECT id FROM uploads WHERE created_at < ? LIMIT 500', [$limit]) as $row) {
+            self::removeFolder((string) $row['id']);
+            Relay::exec('DELETE FROM uploads WHERE id = ?', [$row['id']]);
+        }
+        // Waisen nur gelegentlich suchen (liest das ganze Verzeichnis)
+        if (random_int(1, 20) !== 1 || !is_dir(self::dir())) {
+            return;
+        }
+        foreach (scandir(self::dir()) ?: [] as $name) {
+            if (!preg_match('/^[a-f0-9]{32}$/', $name) || @filemtime(self::dir() . '/' . $name) > time() - 3600) {
+                continue;
+            }
+            if (Relay::one('SELECT 1 FROM uploads WHERE id = ?', [$name]) === null) {
+                self::removeFolder($name);
+            }
+        }
+    }
+
+    private static function removeFolder(string $id): void
+    {
+        if (!preg_match('/^[a-f0-9]{32}$/', $id)) {
+            return;
+        }
+        $folder = self::dir() . '/' . $id;
+        foreach (glob($folder . '/*') ?: [] as $f) {
+            @unlink($f);
+        }
+        @rmdir($folder);
+    }
+}
