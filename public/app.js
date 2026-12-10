@@ -130,7 +130,8 @@ async function boot() {
 
 function agentLabel(a) {
   const dir = a.cwd.split('/').filter(Boolean).pop() || a.cwd || '/';
-  return `${dir} · ${a.host}${a.online ? '' : ' (getrennt)'}`;
+  const name = (a.state && a.state.name) || dir;
+  return `${name} · ${a.host}${a.online ? '' : ' (getrennt)'}`;
 }
 
 async function loadAgents() {
@@ -151,7 +152,9 @@ async function loadAgents() {
     if (online.length === 1) selectAgent(online[0].id);
   }
   const sel = $('agent');
-  sel.replaceChildren(...state.agents.map((a) => {
+  // Pausierte Sessions (abgemeldet) erscheinen in der Session-Liste im Menü, nicht hier
+  const shown = state.agents.filter((a) => a.online || a.id === state.agent);
+  sel.replaceChildren(...(shown.length ? shown : state.agents.slice(0, 1)).map((a) => {
     const o = document.createElement('option');
     o.value = a.id;
     o.textContent = agentLabel(a);
@@ -199,6 +202,7 @@ async function pollEvents() {
       const initial = state.after === 0;
       const data = await api('GET', `/events?agent=${agent}&after=${state.after}&wait=${initial ? 0 : 1}`, undefined, ctrl.signal);
       if (ctrl.signal.aborted) return;
+      state.replaying = initial;   // Verlauf nachladen: einem alten Session-Wechsel nicht folgen
       for (const ev of data.events) {
         state.after = Math.max(state.after, ev.id);
         apply(ev);
@@ -338,6 +342,10 @@ function apply(ev) {
       renderActivity();
       break;
     }
+    case 'switched':
+      line('notice', `⇄ Session gewechselt: ${d.name || ''}`);
+      if (!state.replaying && d.to) followSession(d.to);
+      break;
     case 'state':
       state.info = { ...(state.info || {}), ...d };
       if (!d.busy) state.activity = [];
@@ -430,6 +438,84 @@ function setBadge(text, cls) {
   b.className = 'badge ' + cls;
 }
 
+/** miniCode hat die Session gewechselt: der neuen Instanz folgen, sobald sie angemeldet ist. */
+async function followSession(id) {
+  for (let i = 0; i < 40; i++) {
+    await loadAgents();
+    const a = state.agents.find((x) => x.id === id);
+    if (a && a.online) { selectAgent(id); loadAgents(); return; }
+    await sleep(500);
+  }
+}
+
+async function sendLine(value) {
+  try {
+    await api('POST', '/command', { agent: state.agent, kind: 'prompt', text: value });
+    return true;
+  } catch (e) {
+    if (!handleError(e)) alert(e.message);
+    return false;
+  }
+}
+
+/** Sessions der Instanz (state.sessions): wechseln, umbenennen, aus der Liste nehmen, neu anlegen. */
+function renderSessions() {
+  const info = state.info || {};
+  const list = Array.isArray(info.sessions) ? info.sessions : null;
+  $('sessions-section').hidden = !list || !state.online;
+  if (!list) return;
+  $('sessions-root').textContent = info.root ? `unter ${info.root}` : '';
+  const busyNote = () => !info.busy || confirm('miniCode arbeitet gerade. Erst nach diesem Zug ausführen?');
+  $('sessions').replaceChildren(...list.map((s) => {
+    const buttons = [];
+    if (!s.active) {
+      buttons.push(button('Öffnen', 'ok', async () => {
+        if (!busyNote()) return;
+        if (await sendLine(`/sessions @${s.id}`)) closeMenu();
+      }));
+    }
+    const rename = button('✎', '', async () => {
+      const name = prompt('Name der Session', s.name);
+      if (name && name.trim() && name.trim() !== s.name) await sendLine(`/name @${s.id} ${name.trim()}`);
+    });
+    rename.setAttribute('aria-label', `${s.name} umbenennen`);
+    buttons.push(rename);
+    if (!s.active) {
+      const close = button('✕', 'danger', async () => {
+        if (confirm(`„${s.name}“ aus der Liste nehmen? Das Gespräch bleibt im Projektordner gespeichert.`)) {
+          await sendLine(`/schliessen @${s.id}`);
+        }
+      });
+      close.setAttribute('aria-label', `${s.name} schließen`);
+      buttons.push(close);
+    }
+    const li = item(s.name, `${s.path}${s.updated ? ` · ${s.updated}` : ''}${s.active ? ' · aktiv' : ''}`, ...buttons);
+    if (s.active) li.classList.add('active-session');
+    return li;
+  }));
+  const cmd = (Array.isArray(info.commands) ? info.commands : []).find((c) => c.name === '/neu');
+  const folders = cmd && cmd.options ? cmd.options[0] : ['.'];
+  $('new-session-folders').replaceChildren(...folders.map((f) => {
+    const o = document.createElement('option');
+    o.value = f;
+    return o;
+  }));
+}
+
+const quoteArg = (v) => (/^[^\s"'\\]+$/.test(v) ? v : `"${v.replace(/(["\\])/g, '\\$1')}"`);
+
+$('new-session').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const folder = $('new-session-path').value.trim() || '.';
+  const name = $('new-session-name').value.trim();
+  if ((state.info || {}).busy && !confirm('miniCode arbeitet gerade. Erst nach diesem Zug ausführen?')) return;
+  if (await sendLine(`/neu ${quoteArg(folder)}${name ? ' ' + name : ''}`)) {
+    $('new-session-path').value = '';
+    $('new-session-name').value = '';
+    closeMenu();
+  }
+});
+
 function renderState() {
   const info = state.info || {};
   if (!state.online) setBadge('getrennt', 'bad');
@@ -438,6 +524,7 @@ function renderState() {
   $('status').textContent = info.status || '';
   $('stop').hidden = !(info.busy && state.online);
   $('attach').hidden = !info.images;   // ältere miniCode-Versionen können keine Bilder
+  renderSessions();
   renderActivity();
   const opt = [...$('agent').options].find((o) => o.value === state.agent);
   const a = state.agents.find((x) => x.id === state.agent);

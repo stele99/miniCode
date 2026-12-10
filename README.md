@@ -121,6 +121,35 @@ Verlaufsformat passt (Claude-Anbieter untereinander, Azure und OpenAI-kompatible
 Claude gelten die Denk-Blöcke nur für den unveränderten System-Prompt; hat er sich seit dem Speichern
 geändert (Memory, Datum, Einstellungen), setzt miniCode ohne sie fort, Text und Tool-Aufrufe bleiben.
 
+### Mehrere Sessions
+
+Eine Session ist ein Gespräch mit Namen und eigenem Projektordner. miniCode hat immer genau eine
+geladen; ein Wechsel speichert die aktuelle, wechselt in den Ordner der anderen und lädt deren
+Verlauf, Anbieter und Modell. Projekt-Memory, `AGENTS.md`/`CLAUDE.md`, bash und Sandbox gelten dann
+für den neuen Ordner. Es läuft nie mehr als eine Session gleichzeitig (dafür zwei miniCode starten).
+
+Der Ordner, in dem miniCode gestartet wird, ist der **Startordner**. Neue Sessions laufen dort oder in
+einem Unterordner davon, nie darüber; so kann z.B. in `~/projects` eine Haupt-Session laufen und je
+Projekt eine Session in `~/projects/<projekt>`.
+
+- `/sessions` zeigt die Sessions unter dem Startordner (● = aktiv) und fragt, wohin; `/sessions 2`
+  oder `/sessions api` wechselt direkt (Nummer oder Name)
+- `/neu [ordner] [name]`: neue Session, Ordner relativ zum Startordner (`.` = der Startordner selbst,
+  ohne Angabe ebenso); ohne Name heißt sie wie der Ordner
+- `/name <text>`: aktuelle Session benennen; der Name steht vorne in der Fußzeile
+- `/schliessen <nr|name>`: Session aus der Liste nehmen, das Gespräch bleibt im Projektordner liegen
+
+Gewechselt wird nur zwischen zwei Zügen (Befehle vom Handy warten, bis der laufende Zug fertig ist).
+Angehängte, noch nicht gesendete Bilder bleiben bei ihrer Session. Das Verzeichnis der Sessions liegt
+in `~/.minicode/sessions.json`, die Gespräche wie bisher unter `<ordner>/.minicode/sessions/`.
+Ältere Gespräche (vor den Sessions) erscheinen nicht in der Liste; `/resume` lädt sie weiterhin in die
+aktuelle Session.
+
+Am Handy steht die Liste im Menü (☰) unter „Sessions": **Öffnen** wechselt, ✎ benennt um, ✕ nimmt
+eine Session aus der Liste, darunter legt „Neue Session" eine an (Ordner aus der Vorschlagsliste,
+Name optional). Nur die aktive Session ist mit dem Relay verbunden; nach einem Wechsel folgt die
+Oberfläche von selbst der neuen.
+
 ### Plan je Sitzung
 
 Bei umfangreichen Aufgaben (mehrere Dateien, viele abhängige Schritte) legt der Agent zuerst eine
@@ -521,6 +550,8 @@ Befehle:
 - `/timeout <sek>`: Zeitlimit je bash-Befehl
 - `/context [tokens]`, `/compact`: Kontextfenster zeigen oder je Modell festlegen, Verlauf zusammenfassen
 - `/resume [nr]`: gespeicherte Sitzung dieses Verzeichnisses fortsetzen
+- `/sessions [nr|name]`, `/neu [ordner] [name]`, `/name <text>`, `/schliessen <nr>`: mehrere
+  Sessions (siehe „Mehrere Sessions")
 - `/bild <pfad …>`, `/bild weg`: Bilder an die nächste Eingabe hängen bzw. wieder entfernen
 - `/remote [an|aus|setup]`: Fernsteuerung übers Handy (siehe oben)
 - `/yolo`, `/memory`, `/save` (Einstellungen als Default), `/clear`, `/exit`

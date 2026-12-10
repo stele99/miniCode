@@ -364,6 +364,16 @@ final class Relay
     <div class="me"><span class="avatar" id="avatar"></span><b id="me"></b></div>
     <button id="menu-close" type="button" class="icon" aria-label="Schließen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
   </div>
+  <section id="sessions-section" hidden>
+    <h2>Sessions <span id="sessions-root" class="dim"></span></h2>
+    <ul id="sessions" class="list"></ul>
+    <form id="new-session" class="new-session">
+      <input id="new-session-path" list="new-session-folders" placeholder="Ordner (. = Startordner)" autocomplete="off" autocapitalize="none" spellcheck="false">
+      <input id="new-session-name" placeholder="Name (optional)" autocomplete="off">
+      <button type="submit" class="ok">Neue Session</button>
+    </form>
+    <datalist id="new-session-folders"></datalist>
+  </section>
   <section>
     <h2>Darstellung</h2>
     <div class="setting">

@@ -424,6 +424,10 @@ input[type=radio] { accent-color: var(--accent); }
 .list li:last-child { border-bottom: 0; padding-bottom: 0; }
 .list li > div:first-child { min-width: 0; overflow-wrap: anywhere; }
 .actions { display: flex; gap: .4rem; flex-shrink: 0; }
+.list li.active-session > div:first-child > div:first-child::before { content: "● "; color: var(--ok); }
+.new-session { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem; margin-top: .75rem; }
+.new-session input { min-width: 0; }
+.new-session button { grid-column: 1 / -1; border-radius: 999px; }
 .actions button { padding: .35rem .75rem; font-size: .8rem; border-radius: 999px; }
 
 /* Markdown im Text des Modells */

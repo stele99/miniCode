@@ -12,6 +12,7 @@ import argparse
 import base64
 import collections
 import concurrent.futures as cf
+import fcntl
 import datetime
 import getpass
 import hashlib
@@ -45,11 +46,16 @@ from pathlib import Path
 # Einstellungen UND Zugangsdaten (Datei wird mit Modus 600 geschrieben)
 CONFIG_PATH = Path.home() / ".minicode" / "settings.json"
 GLOBAL_MEMORY = Path.home() / ".minicode" / "MEMORY.md"
-# Projekt-Memory liegt ebenfalls unter ~/.minicode, je Arbeitsverzeichnis ein Ordner
-# (/home/u/proj -> ~/.minicode/projects/-home-u-proj/MEMORY.md)
-PROJECT_MEMORY = (Path.home() / ".minicode" / "projects"
-                  / str(Path.cwd().resolve()).replace(os.sep, "-") / "MEMORY.md")
-LEGACY_PROJECT_MEMORY = Path.cwd() / ".minicode" / "MEMORY.md"  # frueherer Ort, wird uebernommen
+# Sessions: Verzeichnis aller Sessions; eine Instanz zeigt die unter ihrem Startordner (ROOT)
+SESSION_INDEX = Path.home() / ".minicode" / "sessions.json"
+ROOT = Path.cwd().resolve()  # Startordner: neue Sessions laufen hier oder in einem Unterordner
+
+
+def project_memory() -> Path:
+    """Projekt-Memory liegt unter ~/.minicode, je Arbeitsverzeichnis ein Ordner
+    (/home/u/proj -> ~/.minicode/projects/-home-u-proj/MEMORY.md). Folgt dem Session-Wechsel."""
+    return (Path.home() / ".minicode" / "projects"
+            / str(Path.cwd().resolve()).replace(os.sep, "-") / "MEMORY.md")
 
 DEFAULTS = {
     "provider": "azure",          # azure | foundry | anthropic | deepseek | zai | gemini | eigener
@@ -854,12 +860,12 @@ def run_bash(args: dict, cfg: dict, label: str, turn: Turn) -> str:
 
 
 def memory_file(scope: str) -> Path:
-    return GLOBAL_MEMORY if scope == "global" else PROJECT_MEMORY
+    return GLOBAL_MEMORY if scope == "global" else project_memory()
 
 
 def migrate_memory() -> None:
     """Uebernimmt ein Projekt-Memory vom frueheren Ort (<projekt>/.minicode/MEMORY.md)."""
-    old, new = LEGACY_PROJECT_MEMORY, PROJECT_MEMORY
+    old, new = Path.cwd() / ".minicode" / "MEMORY.md", project_memory()  # frueherer Ort
     if old.is_file() and not new.exists() and old.resolve() != GLOBAL_MEMORY.resolve():
         new.parent.mkdir(parents=True, exist_ok=True)
         old.replace(new)
@@ -2231,7 +2237,8 @@ class Agent:
         self.session_file = session_dir() / f"{stamp}-{os.getpid()}{f'-{n}' if n else ''}.json"
         self.system = self.build_system()
         self.turn_start = 0
-        self.remote_id = uuid.uuid4().hex  # Instanz-ID im Relay, wird mit der Sitzung gespeichert
+        self.remote_id = uuid.uuid4().hex  # Session-ID = Instanz-ID im Relay, wird mit gespeichert
+        self.name = ""                     # Name der Session (/name)
 
     def build_system(self) -> str:
         """Der Prompt nennt die Plan-Datei des Gespraechs (Subagenten fuehren keinen Plan)."""
@@ -2451,7 +2458,8 @@ def save_session(cfg: dict, agent: "Agent") -> None:
     data = {"version": 1, "saved": datetime.datetime.now().isoformat(timespec="minutes"),
             "provider": cfg["provider"], "model": b.model, "fingerprint": fingerprint(agent),
             "used": b.used, "exact": b.exact, "cost": getattr(b, "cost", 0.0),
-            "remote_id": getattr(agent, "remote_id", ""), "messages": b.messages}
+            "remote_id": getattr(agent, "remote_id", ""), "name": getattr(agent, "name", ""),
+            "cwd": os.getcwd(), "messages": b.messages}
     try:
         ensure_session_dir(strict=True)
         path = agent.session_file
@@ -2460,9 +2468,11 @@ def save_session(cfg: dict, agent: "Agent") -> None:
         with os.fdopen(fd, "w") as f:
             json.dump(data, f, default=_plain)
         os.replace(tmp, path)
+        register_session(agent)
         keep = max(1, int(cfg.get("session_keep", 5)))
+        listed = {e.get("file") for e in index_read()}  # Gespraeche anderer Sessions bleiben
         for old in session_files()[keep:]:
-            if old != path:
+            if old != path and str(old) not in listed:
                 old.unlink(missing_ok=True)
                 old.with_suffix(".plan.md").unlink(missing_ok=True)
     except (OSError, TypeError, ValueError) as e:
@@ -2569,6 +2579,7 @@ def resume_session(cfg: dict, data: dict, keep: tuple = ()) -> "Agent":
     saved_remote = data.get("remote_id")
     if isinstance(saved_remote, str) and re.fullmatch(r"[0-9a-f]{32}", saved_remote):
         agent.remote_id = saved_remote
+    agent.name = str(data.get("name") or "")[:80]
     b, messages = agent.backend, data["messages"]
     changed = False
     if family(provider) == "anthropic":
@@ -2590,6 +2601,232 @@ def resume_session(cfg: dict, data: dict, keep: tuple = ()) -> "Agent":
     else:
         b.used, b.exact = estimate_tokens(agent.system, messages), False
     return agent
+
+
+# --------------------------------------------------------------------------- Sessions
+# Eine Session = ein Gespraech mit Name, Projektordner und fester ID (zugleich die Instanz-ID im
+# Relay). Immer nur eine ist geladen; /sessions speichert sie, wechselt in den Ordner der anderen
+# und laedt deren Verlauf. Nur die geladene Session spricht mit dem Relay. Verzeichnis:
+# ~/.minicode/sessions.json (alle Instanzen); jede Instanz zeigt die unter ihrem Startordner.
+
+SESSION_IMAGES: dict = {}  # Session-ID -> angehaengte, noch nicht gesendete Bilder
+
+
+def index_read() -> list[dict]:
+    try:
+        data = json.loads(SESSION_INDEX.read_text())
+    except (OSError, ValueError):
+        return []
+    entries = data.get("sessions") if isinstance(data, dict) else None
+    return [e for e in entries or [] if isinstance(e, dict) and isinstance(e.get("cwd"), str)
+            and re.fullmatch(r"[0-9a-f]{32}", str(e.get("id", "")))]
+
+
+def index_change(change) -> list[dict]:
+    """Verzeichnis lesen, aendern, schreiben: gesperrt, falls mehrere Instanzen laufen."""
+    SESSION_INDEX.parent.mkdir(parents=True, exist_ok=True)
+    with open(SESSION_INDEX.with_suffix(".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        entries = change(index_read())
+        tmp = SESSION_INDEX.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"version": 1, "sessions": entries}, f, indent=1)
+        os.replace(tmp, SESSION_INDEX)
+    return entries
+
+
+def register_session(agent: "Agent", touch: bool = True) -> None:
+    """Session (neu) eintragen oder aktualisieren: Name, Ordner, Gespraechsdatei."""
+    entry = {"id": agent.remote_id, "name": agent.name, "cwd": os.getcwd(), "file": str(agent.session_file),
+             "updated": datetime.datetime.now().isoformat(timespec="seconds")}
+
+    def change(entries: list[dict]) -> list[dict]:
+        old = next((e for e in entries if e["id"] == entry["id"]), None)
+        if old is not None and not touch:
+            entry["updated"] = old.get("updated", entry["updated"])
+        return [entry] + [e for e in entries if e["id"] != entry["id"]]
+    try:
+        index_change(change)
+    except OSError as e:
+        print(color(f"⚠ Session-Verzeichnis nicht gespeichert ({describe(e)})", "yellow"))
+
+
+def in_root_of(root: Path, path: Path) -> bool:
+    try:
+        root, p = root.resolve(), path.resolve()
+    except (OSError, RuntimeError):
+        return False
+    return p == root or root in p.parents
+
+
+def in_root(path) -> bool:
+    try:
+        p = Path(path).resolve()
+    except (OSError, RuntimeError):
+        return False
+    return p == ROOT or ROOT in p.parents
+
+
+def subfolders() -> list[str]:
+    """Vorschlaege fuer /neu: der Startordner selbst und seine Unterordner (eine Ebene)."""
+    try:
+        names = sorted(d.name for d in ROOT.iterdir() if d.is_dir() and not d.name.startswith("."))
+    except OSError:
+        names = []
+    return ["."] + names[:200]
+
+
+def root_sessions(agent: "Agent") -> list[dict]:
+    """Sessions unter dem Startordner, die geladene zuerst, dann die zuletzt benutzten."""
+    entries = [e for e in index_read() if in_root(e["cwd"])]
+    current = next((e for e in entries if e["id"] == agent.remote_id), None)
+    if current is None:  # noch nie gespeichert (leer, ohne Namen): trotzdem anzeigen
+        current = {"id": agent.remote_id, "name": agent.name, "cwd": os.getcwd(),
+                   "file": str(agent.session_file), "updated": ""}
+    else:
+        current = {**current, "name": agent.name, "cwd": os.getcwd()}
+    others = sorted((e for e in entries if e["id"] != agent.remote_id),
+                    key=lambda e: e.get("updated", ""), reverse=True)
+    return [current] + others
+
+
+def session_folder(e: dict) -> str:
+    rel = os.path.relpath(e["cwd"], ROOT)
+    return "./" if rel == "." else rel
+
+
+def session_title(e: dict) -> str:
+    return e.get("name") or Path(e["cwd"]).name or e["cwd"]
+
+
+def session_when(e: dict) -> str:
+    try:
+        return datetime.datetime.fromisoformat(e.get("updated", "")).strftime("%d.%m. %H:%M")
+    except ValueError:
+        return ""
+
+
+def sessions_state(agent: "Agent") -> list[dict]:
+    """Liste fuers Handy (state.sessions)."""
+    return [{"id": e["id"], "name": session_title(e), "path": session_folder(e),
+             "active": e["id"] == agent.remote_id, "updated": session_when(e)}
+            for e in root_sessions(agent)[:50]]
+
+
+def find_session(found: list[dict], arg: str) -> dict | None:
+    """Nummer aus der Liste, @<id> oder Name (genau oder eindeutiger Anfang)."""
+    arg = arg.strip()
+    if arg.isdigit():
+        return found[int(arg) - 1] if 1 <= int(arg) <= len(found) else None
+    if arg.startswith("@"):
+        return next((e for e in found if e["id"] == arg[1:]), None)
+    low = arg.casefold()
+    exact = [e for e in found if session_title(e).casefold() == low]
+    if exact:
+        return exact[0]
+    hits = [e for e in found if session_title(e).casefold().startswith(low)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def load_session_entry(cfg: dict, entry: dict) -> "Agent":
+    """Agent fuer eine Session laden (im bereits gewechselten Arbeitsverzeichnis)."""
+    data = None
+    f = Path(entry.get("file") or "")
+    if entry.get("file") and f.is_file():
+        try:
+            data = json.loads(f.read_text())
+        except (OSError, ValueError):
+            data = None
+    if (isinstance(data, dict) and data.get("version") == 1 and data.get("provider")
+            and isinstance(data.get("messages"), list) and data["messages"]):
+        data["_file"] = f
+        agent = resume_session(cfg, data)
+    else:
+        agent = Agent(cfg)
+        if entry.get("file"):
+            agent.session_file = f
+            agent.system = agent.build_system()
+    agent.remote_id, agent.name = entry["id"], entry.get("name") or ""
+    return agent
+
+
+def same_session(new: "Agent", old: "Agent") -> "Agent":
+    """Neues Gespraech in derselben Session (/clear, /provider, /connect, /resume): ID und Name bleiben."""
+    new.remote_id, new.name = old.remote_id, old.name
+    return new
+
+
+def remote_follow(cfg: dict, agent: "Agent") -> None:
+    """Fernsteuerung auf die geladene Session umstellen: die alte meldet sich ab (das Handy folgt
+    dem Ereignis 'switched'), die neue mit ihrer eigenen ID an."""
+    r = REMOTE
+    if r is None or r.stopped.is_set():
+        return
+    if r.id != agent.remote_id:
+        r.emit("switched", to=agent.remote_id, name=session_title({"name": agent.name, "cwd": os.getcwd()}))
+        session = r.session
+        remote_stop()
+        if not remote_start(cfg, session, agent, quiet=True):
+            return
+    REMOTE.state(cfg, agent)
+
+
+def switch_session(cfg: dict, agent: "Agent", entry: dict) -> "Agent":
+    """Aktuelle Session sichern, in den Ordner der anderen wechseln und sie laden."""
+    target = Path(entry["cwd"])
+    if not in_root(target):
+        raise HarnessError(f"{target} liegt nicht unter dem Startordner {tilde(str(ROOT))}.")
+    if not target.is_dir():
+        raise HarnessError(f"Ordner {tilde(str(target))} gibt es nicht (mehr).")
+    if agent.backend.messages:
+        save_session(cfg, agent)
+    else:
+        # auch leer in der Liste behalten (z.B. die Haupt-Session im Startordner); fruehere leere,
+        # unbenannte Sessions desselben Ordners ersetzt sie, damit sich keine Leichen sammeln
+        here = os.getcwd()
+        try:
+            index_change(lambda es: [e for e in es if e["id"] == agent.remote_id or e.get("name")
+                                     or e["cwd"] != here or Path(e.get("file") or "").is_file()])
+        except OSError:
+            pass
+        register_session(agent, touch=False)
+    SESSION_IMAGES[agent.remote_id] = list(PENDING_IMAGES)
+    before = os.getcwd()
+    try:
+        os.chdir(target)
+        new = load_session_entry(cfg, entry)
+    except BaseException:
+        os.chdir(before)
+        raise
+    PENDING_IMAGES[:] = SESSION_IMAGES.pop(new.remote_id, [])
+    if not new.backend.messages:
+        register_session(new, touch=entry.get("updated") is None)
+    remote_follow(cfg, new)
+    return new
+
+
+def new_session(cfg: dict, agent: "Agent", args: list[str]) -> "Agent":
+    """/neu [ordner] [name]: Ordner relativ zum Startordner ('.' = der Startordner selbst)."""
+    folder = args[0] if args else "."
+    target = Path(folder).expanduser()
+    target = (target if target.is_absolute() else ROOT / target).resolve()
+    if not in_root(target):
+        raise HarnessError(f"Neue Sessions nur im Startordner {tilde(str(ROOT))} oder darunter.")
+    if not target.is_dir():
+        raise HarnessError(f"Ordner {tilde(str(target))} gibt es nicht.")
+    name = " ".join(args[1:]).strip()[:80] or target.name or str(target)
+    return switch_session(cfg, agent, {"id": uuid.uuid4().hex, "name": name, "cwd": str(target), "file": ""})
+
+
+def print_sessions(found: list[dict], agent: "Agent") -> None:
+    print(color(f"Sessions unter {tilde(str(ROOT))}:", "dim"))
+    width = len(str(len(found)))
+    for i, e in enumerate(found, 1):
+        here = e["id"] == agent.remote_id
+        line = f"  {i:>{width}}) {'● ' if here else '  '}{session_title(e)}"
+        meta = f"  {session_folder(e)}" + (f" · {session_when(e)}" if session_when(e) else "")
+        print((color(line, "cyan") if here else line) + color(meta + ("  ← aktiv" if here else ""), "dim"))
 
 
 def show_resumed(data: dict, agent: "Agent") -> None:
@@ -2868,6 +3105,13 @@ class Remote:
 
     def state(self, cfg: dict | None = None, agent=None, **extra) -> None:
         data = {"busy": self.busy, "question": self.open_question, "images": MAX_IMAGES, **extra}
+        if agent is not None and not getattr(agent, "is_sub", False):
+            try:
+                data["name"] = agent.name or Path.cwd().name
+                data["sessions"] = sessions_state(agent)
+                data["root"] = ROOT.name or str(ROOT)
+            except Exception:
+                pass
         if cfg is not None:
             data["status"] = status(cfg, agent)
             try:
@@ -3153,7 +3397,7 @@ def ask_line(prompt: str, question: dict, multi: bool = False, update=None) -> s
         raise
 
 
-def remote_start(cfg: dict, session=None, agent=None) -> bool:
+def remote_start(cfg: dict, session=None, agent=None, quiet: bool = False) -> bool:
     global REMOTE
     if REMOTE and not REMOTE.stopped.is_set():
         return True
@@ -3167,7 +3411,8 @@ def remote_start(cfg: dict, session=None, agent=None) -> bool:
         return False
     if agent is not None:
         agent.remote_id = REMOTE.id  # in der Sitzung mit speichern, damit /resume weiter verbindet
-    print(color(f"📱 Fernsteuerung an · {cfg['remote_url']}", "dim"))
+    if not quiet:
+        print(color(f"📱 Fernsteuerung an · {cfg['remote_url']}", "dim"))
     return True
 
 
@@ -3380,7 +3625,8 @@ def apply_update(cfg: dict, agent: "Agent") -> None:
     if agent.backend.messages:
         save_session(cfg, agent)
     env = dict(os.environ, MINICODE_UPDATED=f"{UPDATE.current[:7]} → {new[:7]}",
-               MINICODE_RESUME=str(agent.session_file) if agent.backend.messages else "")
+               MINICODE_RESUME=str(agent.session_file) if agent.backend.messages else "",
+               MINICODE_ROOT=str(ROOT), MINICODE_SESSION=agent.remote_id)
     argv = [exe, "-p", cfg["provider"], "-m", cfg["model"], "-e", cfg["effort"],
             "--timeout", str(cfg["bash_timeout"])]
     if not cfg["confirm_bash"]:
@@ -3409,6 +3655,10 @@ COMMANDS = [
     ("/compact", "", "Verlauf jetzt zusammenfassen"),
     ("/clear", "", "neues Gespräch beginnen"),
     ("/resume", "[nr]", "gespeicherte Sitzung dieses Verzeichnisses fortsetzen"),
+    ("/sessions", "[nr|name]", "Sessions unter dem Startordner zeigen und wechseln"),
+    ("/neu", "[ordner] [name]", "neue Session im Startordner oder einem Unterordner davon"),
+    ("/name", "<text>", "aktuelle Session benennen"),
+    ("/schliessen", "<nr>", "Session aus der Liste nehmen (Gespräch bleibt gespeichert)"),
     ("/timeout", "<sek>", "Zeitlimit je bash-Befehl"),
     ("/yolo", "", "Rückfrage vor bash-Befehlen an/aus"),
     ("/guard", "[an|aus|decision|anbieter] [modell]", "Sicherheitsprüfung: wer kritische Befehle erkennt"),
@@ -3431,6 +3681,8 @@ def status(cfg: dict, agent: "Agent | None" = None, full: bool = False) -> str:
     """
     sandbox = sandbox_state(cfg)
     parts = [f"{cfg['model']} · {cfg['effort']} · {cfg['provider']}"]
+    if agent is not None and getattr(agent, "name", ""):
+        parts[0] = f"{agent.name} │ {parts[0]}"
     if agent and agent.backend.used:
         parts.append(context_line(agent))
     if not cfg["confirm_bash"]:
@@ -3955,6 +4207,8 @@ def arg_options(cfg: dict, cmd: str, index: int, words: list[str] = ()) -> list[
         return ["an", "aus", "setup"]
     if cmd == "/bild" and index == 0:
         return ["weg"]
+    if cmd == "/neu" and index == 0:
+        return subfolders()
     return []
 
 
@@ -4149,6 +4403,11 @@ def main():
     ap.add_argument("prompt", nargs="*", help="einmaliger Prompt (ohne: interaktiv)")
     a = ap.parse_args()
 
+    global ROOT
+    root = os.environ.pop("MINICODE_ROOT", "")  # Neustart nach Selbst-Update: Startordner behalten
+    if root and Path(root).is_dir() and in_root_of(Path(root), Path.cwd()):
+        ROOT = Path(root).resolve()
+    session_id = os.environ.pop("MINICODE_SESSION", "")
     migrate_memory()
     prune_images(force=True)
     try:
@@ -4196,6 +4455,9 @@ def main():
             agent = Agent(cfg)
         except (HarnessError, EOFError, KeyboardInterrupt) as e2:
             sys.exit(f"\n{describe(e2) if not isinstance(e2, EOFError) else 'abgebrochen'}")
+    entry = next((e for e in index_read() if e["id"] == (session_id or agent.remote_id)), None)
+    if entry is not None and Path(entry["cwd"]).resolve() == Path.cwd().resolve():
+        agent.remote_id, agent.name = entry["id"], entry.get("name") or agent.name
     if a.prompt:
         try:
             agent.run(" ".join(a.prompt))
@@ -4312,7 +4574,7 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                 backup = json.dumps(cfg)
                 try:
                     connect(cfg, arg)
-                    agent = Agent(cfg)
+                    agent = same_session(Agent(cfg), agent)
                 except (HarnessError, EOFError, KeyboardInterrupt) as e:
                     cfg.clear()
                     cfg.update(json.loads(backup))
@@ -4323,7 +4585,7 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
             elif cmd == "/provider" and arg in provider_names(cfg):
                 # Nachrichtenformate sind providerspezifisch -> neues Gespraech
                 try:
-                    agent = Agent({**cfg, "provider": arg})
+                    agent = same_session(Agent({**cfg, "provider": arg}), agent)
                 except HarnessError as e:
                     print(color(f"{e} Mit /connect {arg} einrichten.", "red"))
                     continue
@@ -4453,7 +4715,7 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                 print(color(f"gespeichert: {CONFIG_PATH}", "dim"))
                 continue
             elif cmd == "/clear":
-                agent = Agent(cfg)
+                agent = same_session(Agent(cfg), agent)
                 print(color("(neues Gespraech)", "dim"))
             elif cmd == "/resume":
                 found = load_sessions()
@@ -4469,12 +4731,103 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                     print(color(f"/resume [1-{len(found)}]", "red"))
                     continue
                 try:
-                    agent = resume_session(cfg, data)
+                    agent = same_session(resume_session(cfg, data), agent)
                 except HarnessError as e:
                     print(color(f"✗ {e}", "red"))
                     continue
                 show_resumed(data, agent)
                 continue
+            elif cmd == "/sessions":
+                found = root_sessions(agent)
+                choice = line.split(None, 1)[1].strip() if arg else ""
+                if not choice:
+                    print_sessions(found, agent)
+                    if len(found) < 2:
+                        print(color("Nur diese Session. /neu [ordner] [name] legt eine an.", "dim"))
+                        continue
+                    labels = [f"{'● ' if e['id'] == agent.remote_id else ''}{session_title(e)} · {session_folder(e)}"
+                              for e in found]
+                    try:
+                        choice = ask_line("Session [Nummer] (Enter = bleiben): ",
+                                          {"type": "ask", "title": "Session wechseln", "options": labels,
+                                           "layout": "list"})
+                    except (EOFError, KeyboardInterrupt):
+                        print()
+                        continue
+                    if not choice:
+                        continue
+                entry = find_session(found, choice)
+                if entry is None:
+                    print(color(f"Keine Session '{choice}' · /sessions zeigt die Liste.", "red"))
+                    continue
+                if entry["id"] == agent.remote_id:
+                    print(color(f"{session_title(entry)} ist schon aktiv.", "dim"))
+                    continue
+                try:
+                    agent = switch_session(cfg, agent, entry)
+                except HarnessError as e:
+                    print(color(f"✗ {e}", "red"))
+                    continue
+                n = len(session_prompts({"messages": agent.backend.messages}))
+                print(color(f"⇄ Session {session_title(entry)} · {tilde(os.getcwd())}"
+                            + (f" · {n} {'Eingabe' if n == 1 else 'Eingaben'}" if n else " · neu"), "cyan"))
+                if agent.backend.used:
+                    print(color(context_line(agent), "dim"))
+                continue
+            elif cmd == "/neu":
+                try:
+                    args = shlex.split(line)[1:]
+                except ValueError:
+                    args = rest
+                try:
+                    agent = new_session(cfg, agent, args)
+                except HarnessError as e:
+                    print(color(f"✗ {e}", "red"))
+                    continue
+                print(color(f"✚ Neue Session {agent.name} · {tilde(os.getcwd())}", "cyan"))
+                continue
+            elif cmd == "/name":
+                text = line.split(None, 1)[1].strip() if arg else ""
+                target = None
+                if text.startswith("@"):
+                    sid, _, text = text.partition(" ")
+                    target = find_session(root_sessions(agent), sid)
+                    if target is None:
+                        print(color(f"Keine Session {sid}.", "red"))
+                        continue
+                    text = text.strip()
+                text = " ".join(text.split())[:80]
+                if not text:
+                    print(color(f"Session: {session_title({'name': agent.name, 'cwd': os.getcwd()})} · /name <text> benennt sie", "dim"))
+                    continue
+                if target is None or target["id"] == agent.remote_id:
+                    agent.name = text
+                    register_session(agent, touch=False)
+                else:
+                    try:
+                        index_change(lambda es: [{**e, "name": text} if e["id"] == target["id"] else e for e in es])
+                    except OSError as e:
+                        print(color(f"✗ {describe(e)}", "red"))
+                        continue
+                print(color(f"✎ Session heißt jetzt {text}", "dim"))
+            elif cmd == "/schliessen":
+                found = root_sessions(agent)
+                choice = line.split(None, 1)[1].strip() if arg else ""
+                entry = find_session(found, choice) if choice else None
+                if entry is None:
+                    print_sessions(found, agent)
+                    print(color("/schliessen <nr|name> nimmt eine Session aus der Liste.", "dim"))
+                    continue
+                if entry["id"] == agent.remote_id:
+                    print(color("Die aktive Session lässt sich nicht schließen; erst mit /sessions wechseln.", "yellow"))
+                    continue
+                try:
+                    index_change(lambda es: [e for e in es if e["id"] != entry["id"]])
+                except OSError as e:
+                    print(color(f"✗ {describe(e)}", "red"))
+                    continue
+                print(color(f"Session {session_title(entry)} aus der Liste genommen"
+                            f" (Gespräch bleibt unter {tilde(entry['cwd'])}/.minicode).", "dim"))
             else:
                 print(HELP)
                 continue
