@@ -1753,6 +1753,11 @@ class OpenRouterBackend(CompatBackend):
             outputs = (data.get("architecture") or {}).get("output_modalities")
             if isinstance(outputs, list) and "text" not in outputs:
                 continue
+            pricing = data.get("pricing")
+            if isinstance(pricing, dict):
+                _PRICES[(self.name, m.id)] = {
+                    k: float(v) for k, v in pricing.items()
+                    if isinstance(v, str) and float(v) >= 0}
             out.append(m.id)
         return out
 
@@ -1781,6 +1786,20 @@ def usage_cost(usage) -> float:
 
 def fmt_cost(cost: float) -> str:
     return f"${cost:,.4f}"
+
+
+def price_label(model: str, provider: str) -> str:
+    """Preis je 1M Tokens zur Modellauswahl, aus /models (OpenRouter), sonst ''."""
+    p = _PRICES.get((provider, model)) or {}
+    def per1m(key: str) -> str:
+        try:
+            return f"${float(p[key]) * 1e6:g}/1M"
+        except (KeyError, TypeError, ValueError):
+            return ""
+    inp, outp = per1m("prompt"), per1m("completion")
+    if not (inp or outp):
+        return ""
+    return f"{inp}{' · ' + outp if outp else ''}"
 
 
 _WINDOWS: dict = {}  # (provider, modell) -> von der API erfragtes Fenster oder None
@@ -3070,6 +3089,7 @@ def connect(cfg: dict, provider: str | None = None) -> None:
                      else COMPAT.get(provider, {}).get("model", ""))
     _MODELS.pop(provider, None)  # mit den neuen Zugangsdaten frisch abfragen
     _MODELS_LOADING.discard(provider)
+    _PRICES = {k: v for k, v in _PRICES.items() if k[0] != provider}
     trial = {**cfg, "credentials": {**cfg.get("credentials", {}), provider: creds}}
     model = choose_model(trial, provider, default_model)
     if not model:
@@ -3082,6 +3102,7 @@ def connect(cfg: dict, provider: str | None = None) -> None:
 
 _MODELS: dict = {}       # provider -> vom Anbieter gemeldete Modelle ([] = keine Liste)
 _MODELS_LOADING: set = set()
+_PRICES: dict = {}       # (provider, modell) -> {"prompt": $/Token, "completion": $/Token, ...}
 
 
 def fetch_models(cfg: dict, provider: str) -> list[str]:
@@ -3119,7 +3140,13 @@ def choose_model(cfg: dict, provider: str, default: str = "") -> str:
         default = ""
     width = len(str(len(models)))
     for i, name in enumerate(models, 1):
-        print(f"  {i:>{width}}) {name}" + (color("  ← Enter", "dim") if name == default else ""))
+        price = price_label(name, provider)
+        line = f"  {i:>{width}}) {name}"
+        if price:
+            line += "  " + color(f"({price})", "dim")
+        if name == default:
+            line += color("  ← Enter", "dim")
+        print(line)
     while True:
         ans = ask_line(f"{what} [Nummer oder Name]{f' ({default})' if default else ''}: ",
                        {"type": "ask", "title": f"{what} wählen", "options": models})
