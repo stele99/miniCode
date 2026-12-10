@@ -3085,6 +3085,7 @@ def describe(e: BaseException) -> str:
 
 def connect(cfg: dict, provider: str | None = None) -> None:
     """Fragt Zugangsdaten und Modell interaktiv ab und speichert sie in settings.json."""
+    global _PRICES
     if not provider:
         names = provider_names(cfg)
         ans = input(f"Provider [{'/'.join(names)} oder neuer Name] ({cfg['provider']}): ").strip()
