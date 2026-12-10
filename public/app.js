@@ -1193,6 +1193,39 @@ $('menu-close').addEventListener('click', closeMenu);
 $('menu').addEventListener('click', (ev) => { if (ev.target === $('menu')) closeMenu(); });
 document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && !$('menu').hidden) closeMenu(); });
 
+// ------------------------------------------------------------------ Info-Popup
+
+/** Details zu Modell, Kontext, Reasoning und Kosten – als Liste, je Status-Block eine Zeile. */
+function renderInfo() {
+  const el = $('info');
+  const info = state.info || {};
+  const parts = (info.status || '').split('│').map((p) => p.trim()).filter(Boolean);
+  el.replaceChildren();
+  if (!state.online || !parts.length) {
+    const row = document.createElement('div');
+    row.className = 'info-row dim';
+    row.textContent = 'Keine verbundene miniCode-Instanz oder noch keine Details.';
+    el.append(row);
+    return;
+  }
+  el.append(...parts.map((p) => {
+    const row = document.createElement('div');
+    row.className = 'info-row';
+    row.textContent = p;
+    return row;
+  }));
+}
+
+$('info-open').addEventListener('click', (ev) => {
+  ev.stopPropagation();
+  const el = $('info');
+  if (el.hidden) { renderInfo(); el.hidden = false; }
+  else el.hidden = true;
+});
+$('info').addEventListener('click', (ev) => ev.stopPropagation());
+document.addEventListener('click', () => { $('info').hidden = true; });
+document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') $('info').hidden = true; });
+
 // ------------------------------------------------------------------ Darstellung: Schriftgröße, Design
 
 const FONT_MIN = 12, FONT_MAX = 26, FONT_DEFAULT = 16;

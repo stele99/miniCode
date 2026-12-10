@@ -135,6 +135,7 @@ a.button.google { background: var(--text); color: var(--bg); font-weight: 600; }
 }
 
 .top {
+  position: relative;
   display: flex;
   align-items: center;
   gap: .25rem;
@@ -172,6 +173,26 @@ a.button.google { background: var(--text); color: var(--bg); font-weight: 600; }
 .badge.bad::before { background: var(--bad); }
 .status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .badge:not(:empty) + .status:not(:empty)::before { content: "· "; }
+
+/* Info-Popup: Details zu Modell, Kontext und Kosten, rechts unter dem Knopf */
+.info {
+  position: absolute;
+  top: calc(100% + .25rem);
+  right: .5rem;
+  z-index: 40;
+  width: min(20rem, calc(100vw - 1rem));
+  max-height: min(70vh, 24rem);
+  overflow-y: auto;
+  background: var(--panel);
+  border-radius: 1rem;
+  box-shadow: var(--shadow);
+  padding: .8rem 1rem;
+  font-size: .85rem;
+  line-height: 1.45;
+  animation: rise .15s ease-out;
+}
+.info-row { padding: .2rem 0; overflow-wrap: anywhere; }
+.info-row + .info-row { border-top: 1px solid var(--line); padding-top: .45rem; }
 
 /* Verlauf */
 .log {

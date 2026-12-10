@@ -336,7 +336,8 @@ final class Relay
       <label class="agent-pick"><select id="agent" aria-label="miniCode-Instanz"></select><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></label>
       <div class="sub"><span id="badge" class="badge"></span><span id="status" class="status"></span></div>
     </div>
-    <span class="icon-spacer"></span>
+    <button id="info-open" type="button" class="icon" aria-label="Details" title="Kontext, Modell und Kosten ansehen"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg></button>
+    <div id="info" class="info" hidden></div>
   </header>
   <div id="log" class="log" aria-live="polite"></div>
   <div class="dock">
