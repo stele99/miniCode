@@ -3243,8 +3243,13 @@ def choose_model(cfg: dict, provider: str, default: str = "") -> str:
     labels = show(models)
     hint = "Nummer oder Suchtext" if provider == "openrouter" else "Nummer oder Name"
     while True:
-        ans = ask_line(f"{what} [{hint}]{f' ({default})' if default else ''}: ",
-                       {"type": "ask", "title": f"{what} wählen", "options": labels})
+        # Der Suchhinweis (z.B. "Nummer oder Suchtext") geht auch in die Fragekarte des Handys,
+        # damit klar ist, dass Suche und Freitext dort moeglich sind.
+        question = {"type": "ask", "title": f"{what} wählen", "options": labels}
+        if provider == "openrouter":
+            question["title"] += f" · {hint}"
+            question["placeholder"] = hint
+        ans = ask_line(f"{what} [{hint}]{f' ({default})' if default else ''}: ", question)
         if ans.isdigit() and 1 <= int(ans) <= len(models):
             return models[int(ans) - 1]
         if not ans.isdigit():
