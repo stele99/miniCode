@@ -116,6 +116,10 @@ COMPAT = {
             "models": ["glm-5.4", "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx", "glm-5.2", "glm-5.1",
                        "glm-5", "glm-4.7", "glm-4.6"],
             "windows": {"glm-5.4": 1_000_000}},
+    # OpenRouter: viele Anbieter hinter einer API (OpenRouterBackend: reasoning-Objekt,
+    # reasoning_details zurueckgeben, Modellliste nur mit Tool-Unterstuetzung)
+    "openrouter": {"base_url": "https://openrouter.ai/api/v1", "model": "~anthropic/claude-sonnet-latest",
+                   "env": "OPENROUTER_API_KEY", "effort": True, "usage": True},
     # Google Gemini ueber die OpenAI-kompatible Schnittstelle (GeminiBackend: Thought Signatures,
     # Modellliste ohne "models/", Fenster aus der nativen API)
     "gemini": {"base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
@@ -1305,12 +1309,14 @@ def strip_thinking(messages: list) -> bool:
     return changed
 
 
-def items_to_chat(items: list, keep_reasoning: bool = False, keep_extra: bool = False) -> list:
+def items_to_chat(items: list, keep_reasoning: bool = False, keep_extra: bool = False,
+                  keep_details: bool = False) -> list:
     """Wandelt den Verlauf (Responses-Format) in Chat-Completions-Nachrichten um.
 
     keep_reasoning gibt reasoning_content der Assistenten-Nachrichten unveraendert zurueck
     (DeepSeek, Z.ai: das Modell denkt zwischen Tool-Aufrufen weiter). keep_extra gibt das
-    extra_content der Tool-Aufrufe zurueck (Gemini: Thought Signatures).
+    extra_content der Tool-Aufrufe zurueck (Gemini: Thought Signatures). keep_details gibt die
+    reasoning_details der Assistenten-Nachrichten unveraendert zurueck (OpenRouter).
     """
     msgs: list = []
     for it in items:
@@ -1318,6 +1324,7 @@ def items_to_chat(items: list, keep_reasoning: bool = False, keep_extra: bool = 
         if kind == "reasoning":
             continue  # verschluesseltes Responses-Reasoning kann Chat Completions nicht zurueckgeben
         thought = it.get("reasoning_content") if keep_reasoning else None
+        details = it.get("reasoning_details") if keep_details else None
         if kind == "function_call":
             call = {"id": it["call_id"], "type": "function",
                     "function": {"name": it["name"], "arguments": it["arguments"]}}
@@ -1329,6 +1336,8 @@ def items_to_chat(items: list, keep_reasoning: bool = False, keep_extra: bool = 
                 msgs.append({"role": "assistant", "content": "", "tool_calls": [call]})
                 if thought:
                     msgs[-1]["reasoning_content"] = thought
+                if details:
+                    msgs[-1]["reasoning_details"] = details
         elif kind == "function_call_output":
             msgs.append({"role": "tool", "tool_call_id": it["call_id"], "content": it["output"]})
         elif kind == "message":
@@ -1338,7 +1347,32 @@ def items_to_chat(items: list, keep_reasoning: bool = False, keep_extra: bool = 
             msgs.append({"role": it["role"], "content": content})
             if thought:
                 msgs[-1]["reasoning_content"] = thought
+            if details:
+                msgs[-1]["reasoning_details"] = details
     return msgs
+
+
+def merge_reasoning_details(acc: list, pieces) -> None:
+    """Gestreamte reasoning_details (OpenRouter) zusammensetzen.
+
+    Ein Block kommt in mehreren Stuecken mit gleichem index und type: Text wird aneinandergehaengt,
+    signature/format/id gilt das letzte nicht-leere. Verschluesselte Bloecke bleiben einzeln.
+    """
+    for p in pieces or []:
+        if not isinstance(p, dict):
+            continue
+        last = acc[-1] if acc else None
+        same = (last is not None and p.get("type") != "reasoning.encrypted"
+                and last.get("type") == p.get("type") and last.get("index") == p.get("index")
+                and (not p.get("id") or not last.get("id") or p.get("id") == last.get("id")))
+        if not same:
+            acc.append(dict(p))
+            continue
+        for key, value in p.items():
+            if key in ("text", "summary") and isinstance(value, str):
+                last[key] = (last.get(key) or "") + value
+            elif value not in (None, ""):
+                last[key] = value
 
 
 class AzureOpenAIBackend:
@@ -1351,6 +1385,7 @@ class AzureOpenAIBackend:
     name = "Azure"
     keep_reasoning = False
     keep_extra = False   # extra_content der Tool-Aufrufe zurueckgeben (Gemini)
+    keep_details = False  # reasoning_details zurueckgeben (OpenRouter)
     send_usage = True    # stream_options.include_usage mitsenden?
     used, exact = 0, True
 
@@ -1501,7 +1536,7 @@ class AzureOpenAIBackend:
             **({"stream_options": {"include_usage": True}} if self.send_usage else {}),
             **self.chat_extra(),
         )
-        text, thought, calls, finish, usage = "", "", {}, None, None
+        text, thought, calls, finish, usage, details = "", "", {}, None, None, []
         with stream:
             for chunk in stream:
                 usage = getattr(chunk, "usage", None) or usage
@@ -1514,6 +1549,10 @@ class AzureOpenAIBackend:
                     text += piece
                     on_text(piece)
                 thought += (getattr(d, "reasoning_content", None) or "") if d else ""
+                if d is not None and self.keep_details:
+                    more = getattr(d, "model_extra", None) or {}
+                    thought += more.get("reasoning") or ""
+                    merge_reasoning_details(details, more.get("reasoning_details"))
                 for tc in (d.tool_calls or []) if d else []:
                     # Ohne index (oder mit neuer id am selben index) beginnt ein neuer Aufruf
                     at = tc.index if tc.index is not None else len(calls)
@@ -1539,6 +1578,8 @@ class AzureOpenAIBackend:
             on_text("\n[Ausgabelimit erreicht]\n")
         # Reasoning haengt an der ersten Nachricht des Schritts (Text, sonst erster Tool-Aufruf)
         extra = {"reasoning_content": thought} if thought and self.keep_reasoning else {}
+        if details:
+            extra["reasoning_details"] = details
         if text or (extra and not calls):
             self.messages.append({"type": "message", "role": "assistant", "content": text, **extra})
             extra = {}
@@ -1554,7 +1595,7 @@ class AzureOpenAIBackend:
         return out
 
     def chat_messages(self) -> list:
-        return items_to_chat(self.messages, self.keep_reasoning, self.keep_extra)
+        return items_to_chat(self.messages, self.keep_reasoning, self.keep_extra, self.keep_details)
 
     @staticmethod
     def parse_args(raw: str, truncated: bool) -> dict:
@@ -1661,6 +1702,52 @@ class GeminiBackend(CompatBackend):
         return limit if isinstance(limit, int) and limit > 0 else None
 
 
+class OpenRouterBackend(CompatBackend):
+    """OpenRouter (https://openrouter.ai/api/v1): viele Anbieter hinter einer OpenAI-kompatiblen API.
+
+    Denkaufwand geht als reasoning-Objekt mit; die reasoning_details der Antwort (verschluesselte
+    oder signierte Gedanken, z.B. von Claude oder Gemini) gehen unveraendert und in derselben
+    Reihenfolge zurueck, sonst bricht das Denken zwischen Tool-Aufrufen ab. Die Modellliste nennt
+    nur Modelle mit Tool-Aufrufen; das Fenster kommt aus context_length.
+    """
+    keep_reasoning = False  # OpenRouter nimmt reasoning_details statt reasoning_content
+    keep_details = True
+
+    def __init__(self, provider: str, model: str, effort: str, cfg: dict):
+        super().__init__(provider, model, effort, cfg)
+        # Zuordnung in der OpenRouter-Statistik; bewusst ohne Nutzer- oder Projektdaten
+        self.client = self.client.with_options(default_headers={"X-Title": "miniCode"})
+
+    def chat_extra(self) -> dict:
+        body = {"usage": {"include": True}} if self.send_usage else {}
+        if self.send_effort:
+            body["reasoning"] = {"effort": self.effort}
+        return {"extra_body": body} if body else {}
+
+    TOP = 20  # so viele Modelle zeigt /model (und das Slash-Menue am Handy)
+
+    def list_models(self) -> list[str]:
+        """Die beliebtesten Textmodelle mit Tool-Aufrufen (miniCode braucht sie), hoechstens TOP.
+
+        OpenRouter sortiert und filtert serverseitig (sort=most-popular); die Filter laufen hier
+        zur Sicherheit noch einmal. Andere Modelle gehen weiter mit /model <id>.
+        """
+        out = []
+        query = {"sort": "most-popular", "output_modalities": "text", "supported_parameters": "tools"}
+        for m in self.client.with_options(timeout=10, max_retries=0).models.list(extra_query=query):
+            if len(out) >= self.TOP:
+                break
+            data = m.model_dump()
+            params = data.get("supported_parameters")
+            if isinstance(params, list) and "tools" not in params:
+                continue
+            outputs = (data.get("architecture") or {}).get("output_modalities")
+            if isinstance(outputs, list) and "text" not in outputs:
+                continue
+            out.append(m.id)
+        return out
+
+
 def estimate_tokens(system: str, messages: list) -> int:
     return (len(system) + len(json.dumps(messages, default=str))) // 4
 
@@ -1720,6 +1807,8 @@ def make_backend(cfg: dict, model: str, effort: str):
         return AzureOpenAIBackend(model, effort, cfg)
     if provider == "gemini":
         return GeminiBackend(provider, model, effort, cfg)
+    if provider == "openrouter":
+        return OpenRouterBackend(provider, model, effort, cfg)
     if provider in COMPAT or cfg.get("credentials", {}).get(provider, {}).get("base_url"):
         return CompatBackend(provider, model, effort, cfg)
     if provider in ("anthropic", "foundry"):
@@ -2125,6 +2214,7 @@ class Remote:
         reuse = os.environ.pop("MINICODE_REMOTE_ID", "")
         self.id = reuse if re.fullmatch(r"[0-9a-f]{32}", reuse) else uuid.uuid4().hex
         self.cmd_after = 0                       # letzter schon zugestellter Befehl (vom Relay)
+        self.sent_catalog = None                 # zuletzt geschickte Befehlsliste (JSON)
         self.events: queue.Queue = queue.Queue()
         self.inbox: queue.Queue = queue.Queue()  # Prompts vom Handy
         self.answers: dict = {}                  # Frage-id -> Antwort vom Handy
@@ -2246,6 +2336,7 @@ class Remote:
         try:
             res = self.call("POST", "/api/agent/hello", info)
             self.cmd_after = int(res.get("after") or 0)
+            self.sent_catalog = None  # neue Anmeldung: Befehlsliste wieder mitschicken
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 raise HarnessError("Dieses Gerät ist nicht (mehr) verknüpft: /remote setup") from e
@@ -2322,7 +2413,10 @@ class Remote:
         if cfg is not None:
             data["status"] = status(cfg, agent)
             try:
-                data["commands"] = command_catalog(cfg)
+                catalog = command_catalog(cfg)
+                key = json.dumps(catalog, sort_keys=True)
+                if key != self.sent_catalog:  # nur bei Aenderung (Relay fuehrt den Zustand zusammen)
+                    data["commands"], self.sent_catalog = catalog, key
             except Exception:
                 pass
         self.emit("state", **data)
@@ -2392,6 +2486,7 @@ class Remote:
                     try:
                         self.call("POST", "/api/agent/hello", {"id": self.id, "host": socket.gethostname(),
                                                                "cwd": os.getcwd(), "pid": os.getpid()})
+                        self.sent_catalog = None  # neu angelegt: Befehlsliste wieder mitschicken
                     except Exception:
                         pass
                 self.online, self.error = False, f"HTTP {e.code}"
@@ -3184,7 +3279,7 @@ def read_prompt_remote(session, toolbar: str) -> str:
 def main():
     ap = argparse.ArgumentParser(description="miniCode - minimales Coding-Harness")
     ap.add_argument("-p", "--provider",
-                    help="azure, foundry, anthropic, deepseek, zai, gemini oder eigener")
+                    help="azure, foundry, anthropic, deepseek, zai, gemini, openrouter oder eigener")
     ap.add_argument("-m", "--model")
     ap.add_argument("-e", "--effort", choices=EFFORTS)
     ap.add_argument("--yolo", action="store_true", help="bash ohne Rueckfrage ausfuehren")

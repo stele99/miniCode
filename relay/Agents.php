@@ -23,6 +23,21 @@ final class Agents
     // (FRANKENPHP_CONFIG=num_threads …) kann RELAY_WAIT_SECONDS z.B. 20 sein (Long-Polling).
     private const RETRY_MS = 400;
 
+    private static ?bool $jsonPatch = null;
+
+    /** Kann die SQLite des Servers json_patch (JSON1)? Sonst wird der Zustand überschrieben. */
+    private static function jsonPatch(\PDO $db): bool
+    {
+        if (self::$jsonPatch === null) {
+            try {
+                self::$jsonPatch = $db->query("SELECT json_patch('{}', '{}')")->fetchColumn() === '{}';
+            } catch (\Throwable) {
+                self::$jsonPatch = false;
+            }
+        }
+        return self::$jsonPatch;
+    }
+
     private static function waitSeconds(): float
     {
         return max(0.0, min(25.0, (float) (Relay::env('RELAY_WAIT_SECONDS', '0') ?: 0)));
@@ -111,7 +126,10 @@ final class Agents
         $db = Relay::db();
         $now = time();
         $insert = $db->prepare('INSERT INTO events (agent_id, created_at, kind, data) VALUES (?, ?, ?, ?)');
-        $state = $db->prepare('UPDATE agents SET state = ? WHERE id = ?');
+        // Zustand zusammenführen: miniCode schickt z.B. die Befehlsliste nur, wenn sie sich ändert
+        $state = $db->prepare(self::jsonPatch($db)
+            ? "UPDATE agents SET state = json_patch(COALESCE(NULLIF(state, ''), '{}'), ?) WHERE id = ?"
+            : 'UPDATE agents SET state = ? WHERE id = ?');
         $db->exec('BEGIN IMMEDIATE');
         try {
             foreach ($events as $ev) {

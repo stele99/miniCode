@@ -182,6 +182,7 @@ im Klartext). Exports oder Dateipflege sind nicht nötig; Umgebungsvariablen gre
 | `deepseek` | Base-URL (vorbelegt: `https://api.deepseek.com`), API-Key | z.B. `deepseek-v4-pro`, `deepseek-flash` | `DEEPSEEK_API_KEY` |
 | `zai` (Z.ai / GLM) | Base-URL (vorbelegt: `https://api.z.ai/api/paas/v4/`), API-Key | z.B. `glm-5.4` | `ZAI_API_KEY` |
 | `gemini` (Google) | Base-URL (vorbelegt: `https://generativelanguage.googleapis.com/v1beta/openai/`), API-Key aus Google AI Studio | z.B. `gemini-3.1-pro-preview`, `gemini-3.8-flash` | `GEMINI_API_KEY` |
+| `openrouter` | Base-URL (vorbelegt: `https://openrouter.ai/api/v1`), API-Key | `anbieter/modell`, Auswahl: Top 20 nach Beliebtheit | `OPENROUTER_API_KEY` |
 | eigener Name | Base-URL, API-Key | Modellname des Anbieters | `<NAME>_API_KEY` |
 
 ### Weitere Anbieter (OpenAI-kompatibel)
@@ -231,6 +232,25 @@ fragt Base-URL (bis vor `/chat/completions`), API-Key und Modell, z.B. `/connect
   Wie Google das auf Thinking-Level oder -Budget abbildet, hängt vom Modell ab.
 - Das Reasoning bleibt bei Gemini über die Signaturen erhalten. Ein `reasoning_content` wird nicht
   geschickt.
+
+### OpenRouter
+
+`/connect openrouter` fragt nur den API-Key (openrouter.ai → Keys); Base-URL und Modell mit Enter
+übernehmen. Alternativ `OPENROUTER_API_KEY` setzen. Modell-IDs haben die Form `anbieter/modell`
+(z.B. `anthropic/…`, `google/…`, `openai/…`).
+
+- **Modelle:** `/model` zeigt die **20 beliebtesten** Textmodelle mit Tool-Aufrufen
+  (`/models?sort=most-popular&output_modalities=text&supported_parameters=tools`). Jedes andere
+  Modell geht mit `/model <id>`.
+- **Kontextfenster:** aus `context_length` der Modellliste.
+- **Denkaufwand:** geht als `reasoning: {"effort": …}` mit; OpenRouter reicht ihn an das Modell
+  weiter, Modelle ohne Reasoning ignorieren ihn.
+- **Reasoning über Tool-Aufrufe:** Die `reasoning_details` der Antwort (z.B. signierte Gedanken von
+  Claude, verschlüsselte von Gemini) setzt miniCode aus den gestreamten Stücken zusammen und schickt
+  sie im nächsten Schritt unverändert und in derselben Reihenfolge zurück, auch in fortgesetzten
+  Sitzungen.
+- **Verbrauch:** kommt mit `usage: {"include": true}` am Ende jeder Antwort (Tokens im Status).
+- Als App-Name geht `X-Title: miniCode` mit, sonst nichts über Nutzer oder Projekt.
 
 ### Azure-Schnittstelle
 
