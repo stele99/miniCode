@@ -1799,7 +1799,7 @@ def price_label(model: str, provider: str) -> str:
     inp, outp = per1m("prompt"), per1m("completion")
     if not (inp or outp):
         return ""
-    return f"{inp}{' · ' + outp if outp else ''}"
+    return inp if outp == inp else f"{inp} · {outp}"
 
 
 _WINDOWS: dict = {}  # (provider, modell) -> von der API erfragtes Fenster oder None
@@ -3139,8 +3139,11 @@ def choose_model(cfg: dict, provider: str, default: str = "") -> str:
     if default not in models:
         default = ""
     width = len(str(len(models)))
+    labels = []
     for i, name in enumerate(models, 1):
         price = price_label(name, provider)
+        label = name + (f"  ({price})" if price else "")
+        labels.append(label)
         line = f"  {i:>{width}}) {name}"
         if price:
             line += "  " + color(f"({price})", "dim")
@@ -3149,7 +3152,7 @@ def choose_model(cfg: dict, provider: str, default: str = "") -> str:
         print(line)
     while True:
         ans = ask_line(f"{what} [Nummer oder Name]{f' ({default})' if default else ''}: ",
-                       {"type": "ask", "title": f"{what} wählen", "options": models})
+                       {"type": "ask", "title": f"{what} wählen", "options": labels})
         if ans.isdigit() and 1 <= int(ans) <= len(models):
             return models[int(ans) - 1]
         if not ans.isdigit():
