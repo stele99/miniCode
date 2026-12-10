@@ -44,6 +44,9 @@ final class Agents
     }
     private const ONLINE_SECONDS = 60;     // ohne Lebenszeichen gilt eine Instanz als getrennt
     private const KEEP_EVENTS = 20000;     // Ereignisse je Instanz, ältere fallen weg
+    private const MAX_AGENTS_PER_DEVICE = 20;
+    private const MAX_POLLS_PER_DEVICE = 8;
+    private const MAX_EVENT_POLLS_PER_USER = 2;
     private const PAIR_SECONDS = 600;      // so lange gilt ein Verknüpfungscode
     private const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -101,6 +104,23 @@ final class Agents
             throw new HttpError('Instanz gehört zu einem anderen Gerät', 403);
         }
         $now = time();
+        if ($existing === null) {
+            $count = (int) (Relay::one('SELECT COUNT(*) AS n FROM agents WHERE device_id = ?', [$device['id']])['n'] ?? 0);
+            if ($count >= self::MAX_AGENTS_PER_DEVICE) {
+                $excess = $count - self::MAX_AGENTS_PER_DEVICE + 1;
+                Relay::exec(
+                    'DELETE FROM agents WHERE id IN (
+                         SELECT id FROM agents WHERE device_id = ? AND (online = 0 OR last_seen < ?)
+                         ORDER BY last_seen ASC LIMIT ?
+                     )',
+                    [$device['id'], $now - self::ONLINE_SECONDS, $excess]
+                );
+                $count = (int) (Relay::one('SELECT COUNT(*) AS n FROM agents WHERE device_id = ?', [$device['id']])['n'] ?? 0);
+                if ($count >= self::MAX_AGENTS_PER_DEVICE) {
+                    throw new HttpError('Zu viele aktive Instanzen für dieses Gerät', 429);
+                }
+            }
+        }
         Relay::exec('INSERT INTO agents (id, device_id, user_id, host, cwd, pid, provider, model, started_at, last_seen, online)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                      ON CONFLICT(id) DO UPDATE SET last_seen = excluded.last_seen, online = 1, pid = excluded.pid,
@@ -173,31 +193,49 @@ final class Agents
         self::touch($id);
         $db = Relay::db();
         $stmt = $db->prepare('SELECT id, kind, data FROM commands WHERE agent_id = ? AND id > ? ORDER BY id LIMIT 50');
-        $end = microtime(true) + self::waitSeconds();
-        $touched = time();
-        do {
-            $stmt->execute([$id, $after]);
-            $rows = $stmt->fetchAll();
-            if ($rows) {
-                $ids = array_column($rows, 'id');
-                $marks = implode(',', array_fill(0, count($ids), '?'));
-                $db->prepare("UPDATE commands SET delivered_at = ? WHERE id IN ($marks)")->execute([time(), ...$ids]);
-                Relay::json(['commands' => array_map(static fn (array $r) => [
-                    'id' => (int) $r['id'], 'kind' => $r['kind'], 'data' => json_decode($r['data'], true),
-                ], $rows)]);
-                return;
+        $waitSecs = self::waitSeconds();
+        $agentSlot = null;
+        $deviceSlot = null;
+        if ($waitSecs > 0.0) {
+            $agentSlot = Relay::acquireSlot('agent-poll:' . $id, 1);
+            $deviceSlot = $agentSlot !== null ? Relay::acquireSlot('device-poll:' . $device['id'], self::MAX_POLLS_PER_DEVICE) : null;
+            if ($agentSlot === null || $deviceSlot === null) {
+                Relay::releaseSlot($deviceSlot);
+                Relay::releaseSlot($agentSlot);
+                $agentSlot = $deviceSlot = null;
+                $waitSecs = 0.0;  // Worker nicht blockieren, Client pollt nach RETRY_MS erneut
             }
-            if (microtime(true) >= $end) {
-                break;
-            }
-            if (time() - $touched >= 10) {
-                self::touch($id);
-                $touched = time();
-            }
-            usleep(150_000);
-        } while (microtime(true) < $end && !connection_aborted());
-        self::touch($id);
-        Relay::json(['commands' => [], 'retry' => self::waitSeconds() > 0 ? 0 : self::RETRY_MS]);
+        }
+        try {
+            $end = microtime(true) + $waitSecs;
+            $touched = time();
+            do {
+                $stmt->execute([$id, $after]);
+                $rows = $stmt->fetchAll();
+                if ($rows) {
+                    $ids = array_column($rows, 'id');
+                    $marks = implode(',', array_fill(0, count($ids), '?'));
+                    $db->prepare("UPDATE commands SET delivered_at = ? WHERE id IN ($marks)")->execute([time(), ...$ids]);
+                    Relay::json(['commands' => array_map(static fn (array $r) => [
+                        'id' => (int) $r['id'], 'kind' => $r['kind'], 'data' => json_decode($r['data'], true),
+                    ], $rows)]);
+                    return;
+                }
+                if (microtime(true) >= $end) {
+                    break;
+                }
+                if (time() - $touched >= 10) {
+                    self::touch($id);
+                    $touched = time();
+                }
+                usleep(150_000);
+            } while (microtime(true) < $end && !connection_aborted());
+            self::touch($id);
+            Relay::json(['commands' => [], 'retry' => $waitSecs > 0.0 ? 0 : self::RETRY_MS]);
+        } finally {
+            Relay::releaseSlot($deviceSlot);
+            Relay::releaseSlot($agentSlot);
+        }
     }
 
     public static function bye(): void
@@ -340,27 +378,40 @@ final class Agents
             return Relay::all('SELECT id, created_at, kind, data FROM events
                                WHERE agent_id = ? AND id > ? ORDER BY id LIMIT 1000', [$id, $after]);
         };
-        $end = microtime(true) + ($wait ? self::waitSeconds() : 0);
-        do {
-            $rows = $load();
-            if ($rows || !$wait || microtime(true) >= $end) {
-                break;
+        $waitSecs = $wait ? self::waitSeconds() : 0.0;
+        $slot = null;
+        if ($waitSecs > 0.0) {
+            $slot = Relay::acquireSlot('user-events:' . $user['id'], self::MAX_EVENT_POLLS_PER_USER);
+            if ($slot === null) {
+                $waitSecs = 0.0;  // Worker nicht blockieren, Client pollt nach RETRY_MS erneut
             }
-            usleep(150_000);
-        } while (microtime(true) < $end && !connection_aborted());
-        Relay::json([
-            'retry' => $rows || self::waitSeconds() > 0 ? 0 : self::RETRY_MS,
-            'agent' => self::row(self::userAgent($user, $id)),
-            'events' => array_map(static fn (array $r) => [
-                'id' => (int) $r['id'], 'at' => (int) $r['created_at'], 'kind' => $r['kind'],
-                'data' => json_decode($r['data'], true),
-            ], $rows),
-        ]);
+        }
+        try {
+            $end = microtime(true) + $waitSecs;
+            do {
+                $rows = $load();
+                if ($rows || $waitSecs <= 0.0 || microtime(true) >= $end) {
+                    break;
+                }
+                usleep(150_000);
+            } while (microtime(true) < $end && !connection_aborted());
+            Relay::json([
+                'retry' => $rows || $waitSecs > 0.0 ? 0 : self::RETRY_MS,
+                'agent' => self::row(self::userAgent($user, $id)),
+                'events' => array_map(static fn (array $r) => [
+                    'id' => (int) $r['id'], 'at' => (int) $r['created_at'], 'kind' => $r['kind'],
+                    'data' => json_decode($r['data'], true),
+                ], $rows),
+            ]);
+        } finally {
+            Relay::releaseSlot($slot);
+        }
     }
 
     public static function command(): void
     {
         $user = Auth::require(true);
+        Relay::limit('cmd:' . $user['id'], 120, 60, 'Zu viele Befehle, bitte kurz warten.');
         $b = Relay::body();
         $id = self::agentId($b['agent'] ?? null);
         $kind = is_string($b['kind'] ?? null) ? $b['kind'] : '';

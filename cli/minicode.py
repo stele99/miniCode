@@ -581,12 +581,11 @@ def guard_check(command: str, cfg: dict, label: str, turn: Turn) -> str | None:
     """
     if not cfg.get("guard", True) or command in GUARD_SAFE:
         return None
-    shown = command
-    if len(shown) > GUARD_MAX_CHARS:  # Anfang und Ende behalten, die Mitte ist meist Dateiinhalt
-        half = GUARD_MAX_CHARS // 2
-        shown = f"{shown[:half]}\n[... {len(command) - GUARD_MAX_CHARS} characters omitted ...]\n{shown[-half:]}"
+    if len(command) > GUARD_MAX_CHARS:  # zu lang zum vollstaendigen Pruefen -> immer nachfragen
+        return (f"Befehl zu lang für automatische Sicherheitsprüfung "
+                f"({len(command)} > {GUARD_MAX_CHARS} Zeichen)")
     state = (f"Working directory: {os.getcwd()}\nHome directory: {Path.home()}\n"
-             f"Shell command to judge:\n{shown}")
+             f"Shell command to judge:\n{command}")
     provider = cfg.get("guard_provider") or "decision"
     if provider != "decision":
         try:
@@ -660,12 +659,15 @@ def clean_env(cfg: dict) -> dict:
 def sandbox_prefix(cfg: dict) -> list[str]:
     """bwrap-Aufruf: alles nur lesbar, beschreibbar sind Projektverzeichnis, /tmp und sandbox_write.
 
-    Kein eigener PID-Namensraum: im Hintergrund gestartete Server sollen den Befehl ueberleben.
-    Das Netzwerk bleibt offen (Paketinstallation, git fetch).
+    Eigener PID-Namensraum mit eigenem /proc: Prozesse in der Sandbox sehen weder den
+    miniCode-Elternprozess noch dessen /proc/<pid>/environ (API-Keys). Das Netzwerk bleibt offen
+    (Paketinstallation, git fetch).
     """
     real = lambda p: os.path.realpath(os.path.expanduser(p))
     cwd = os.getcwd()
-    argv = ["bwrap", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--bind", "/tmp", "/tmp"]
+    argv = ["bwrap", "--unshare-pid", "--die-with-parent",
+            "--ro-bind", "/", "/", "--proc", "/proc",
+            "--dev-bind", "/dev", "/dev", "--bind", "/tmp", "/tmp"]
     for p in [cwd, *map(real, cfg.get("sandbox_write") or [])]:
         if os.path.isdir(p):
             argv += ["--bind", p, p]

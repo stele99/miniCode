@@ -487,6 +487,38 @@ final class Relay
         self::exec('INSERT INTO hits (key, created_at) VALUES (?, ?)', [$key, time()]);
     }
 
+    /**
+     * Begrenzt gleichzeitige langlaufende Anfragen je Schlüssel (Long-Polling, Transkription).
+     * Gibt ein Lock-Handle für releaseSlot() zurück oder null, wenn alle $max Slots belegt sind.
+     */
+    public static function acquireSlot(string $key, int $max): mixed
+    {
+        $dir = self::dataDir() . '/locks';
+        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+            return null;
+        }
+        $prefix = $dir . '/' . self::hash($key) . '-';
+        for ($i = 0; $i < $max; $i++) {
+            $fp = @fopen($prefix . $i . '.lock', 'c');
+            if ($fp === false) {
+                continue;
+            }
+            if (@flock($fp, LOCK_EX | LOCK_NB)) {
+                return $fp;
+            }
+            @fclose($fp);
+        }
+        return null;
+    }
+
+    public static function releaseSlot(mixed $handle): void
+    {
+        if (is_resource($handle)) {
+            @flock($handle, LOCK_UN);
+            @fclose($handle);
+        }
+    }
+
     /** Aufräumen, gelegentlich bei Anmeldung und Verknüpfung. */
     public static function cleanup(): void
     {
@@ -495,6 +527,8 @@ final class Relay
         self::exec('DELETE FROM oauth_states WHERE created_at < ?', [$now - 600]);
         self::exec('DELETE FROM pairings WHERE expires_at < ?', [$now - 600]);
         self::exec('DELETE FROM hits WHERE created_at < ?', [$now - 86400]);
+        self::exec('DELETE FROM commands WHERE (delivered_at IS NOT NULL AND delivered_at < ?) OR created_at < ?',
+            [$now - 86400, $now - 86400]);
         self::exec('DELETE FROM agents WHERE last_seen < ?', [$now - Agents::KEEP_DAYS * 86400]);
     }
 }
