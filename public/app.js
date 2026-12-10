@@ -616,6 +616,7 @@ function slashSuggestions() {
   }
   const cmd = catalog.find((c) => c.name === value.slice(0, space));
   if (!cmd || !cmd.options) return [];
+  if (cmd.name === '/model') return [];   // Modellwahl über die Fragekarte: Liste + Suche + Preise
   const words = value.slice(space + 1).split(' ');
   const opts = cmd.options[words.length - 1];
   if (!opts) return [];
