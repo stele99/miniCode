@@ -1593,6 +1593,110 @@ def browser_note(cfg: dict) -> str:
     return note
 
 
+# Fester Ordner, ueber den miniCode Playwright installiert: Playwright raeumt Browser weg, auf die kein
+# vorhandenes Projekt mehr verweist; dieser Ordner verweist dauerhaft auf den gemeinsamen Chromium.
+BROWSER_BASE = Path.home() / ".local" / "share" / "playwright-base"
+
+
+def browser_status() -> str:
+    """Fuer /browser: gefundene Browser und fehlende Systembibliotheken."""
+    browsers = find_browsers()
+    if not browsers:
+        hint = ("/browser install installiert Chromium" if shutil.which("node") and shutil.which("npm")
+                else "zum Installieren fehlt Node.js (node, npm)")
+        return color(f"Kein Headless-Browser gefunden · {hint}", "yellow")
+    lines = [color("Headless-Browser:", "dim")] + [f"  {label}  {color(tilde(path), 'dim')}" for label, path in browsers]
+    missing = missing_libs(browsers[0][1])
+    if missing:
+        lines.append(color(f"  Es fehlen Systembibliotheken ({', '.join(missing[:6])}"
+                           f"{', …' if len(missing) > 6 else ''}) · /browser install richtet sie mit sudo ein", "yellow"))
+    lines.append(color("  /browser install: neueste Version installieren oder aktualisieren", "dim"))
+    return "\n".join(lines)
+
+
+def install_browser() -> bool:
+    """Playwright-Chromium nach ~/.cache/ms-playwright (ueber BROWSER_BASE), danach fehlende
+    Systembibliotheken mit sudo (playwright install-deps). Ausgabe direkt im Terminal."""
+    node, npm = shutil.which("node"), shutil.which("npm")
+    if not node or not npm:
+        print(color("Node.js (node, npm) fehlt; ohne Node.js lässt sich Playwright nicht installieren.", "red"))
+        return False
+    cli = BROWSER_BASE / "node_modules" / "playwright" / "cli.js"
+    try:
+        BROWSER_BASE.mkdir(parents=True, exist_ok=True)
+        if not (BROWSER_BASE / "package.json").exists():
+            (BROWSER_BASE / "package.json").write_text(
+                '{"name": "minicode-playwright-base", "private": true, "description": '
+                '"Haelt den gemeinsamen Playwright-Browser von miniCode fest"}\n')
+        print(color(f"Playwright nach {tilde(BROWSER_BASE)} …", "dim"))
+        if subprocess.run([npm, "install", "--no-fund", "--no-audit", "--loglevel=error", "playwright@latest"],
+                          cwd=BROWSER_BASE).returncode != 0 or not cli.is_file():
+            print(color("✗ npm install playwright ist fehlgeschlagen.", "red"))
+            return False
+        print(color("Chromium herunterladen (einige hundert MB) …", "dim"))
+        if subprocess.run([node, str(cli), "install", "chromium"], cwd=BROWSER_BASE).returncode != 0:
+            print(color("✗ playwright install chromium ist fehlgeschlagen.", "red"))
+            return False
+    except (OSError, KeyboardInterrupt) as e:
+        print(color(f"\n✗ abgebrochen{f': {e}' if isinstance(e, OSError) else ''}", "red"))
+        return False
+    browsers = find_browsers()
+    if not browsers:
+        print(color("✗ Chromium ist installiert, wird aber nicht gefunden (PLAYWRIGHT_BROWSERS_PATH?).", "red"))
+        return False
+    _MISSING_LIBS.clear()
+    missing = missing_libs(browsers[0][1])
+    if missing:
+        root = os.geteuid() == 0
+        cmd = [node, str(cli), "install-deps", "chromium"]
+        if not root and not shutil.which("sudo"):
+            print(color(f"Es fehlen Systembibliotheken ({', '.join(missing[:4])} …); als root: "
+                        f"`{' '.join(cmd)}`", "yellow"))
+            return True
+        cmd = cmd if root else ["sudo", *cmd]
+        print(color(f"Chromium fehlen Systembibliotheken ({', '.join(missing[:4])}"
+                    f"{' …' if len(missing) > 4 else ''}).", "yellow"))
+        try:
+            ans = input("  Jetzt mit sudo installieren (playwright install-deps)? [Enter=ja · n=nein] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            ans = "n"
+            print()
+        if ans in ("", "y", "yes", "j", "ja"):
+            try:
+                subprocess.run(cmd, cwd=BROWSER_BASE)
+            except (OSError, KeyboardInterrupt):
+                pass
+            _MISSING_LIBS.clear()
+            missing = missing_libs(browsers[0][1])
+        if missing:
+            print(color(f"  Noch offen, als root: {' '.join(cmd[1:] if cmd[0] == 'sudo' else cmd)}", "yellow"))
+    print(color(f"✓ Headless-Browser bereit: {tilde(browsers[0][1])}", "green"))
+    return True
+
+
+def ensure_browser(cfg: dict) -> None:
+    """Beim Start: fehlt ein Headless-Browser, einmal die Installation anbieten (wie bei bubblewrap).
+    Ein Nein wird gemerkt; /browser install geht jederzeit. Ohne Terminal oder Node.js: nichts."""
+    if (cfg.get("browser_install_declined") or not sys.stdin.isatty() or not sys.platform.startswith("linux")
+            or not shutil.which("node") or not shutil.which("npm") or find_browsers()):
+        return
+    print(color("Kein Headless-Browser gefunden. Projekte brauchen ihn für Tests mit Playwright, Puppeteer "
+                "oder Selenium; einmal installiert nutzen ihn alle Sessions.", "yellow"))
+    try:
+        ans = input("  Chromium jetzt installieren (~/.cache/ms-playwright, einige hundert MB)? "
+                    "[Enter=ja · n=nein] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return
+    if ans not in ("", "y", "yes", "j", "ja"):
+        cfg["browser_install_declined"] = True
+        save_setting("browser_install_declined", True)
+        print(color("  Später: /browser install\n", "dim"))
+        return
+    install_browser()
+    print()
+
+
 def system_prompt(is_sub: bool, cfg: dict, plan: str = "") -> str:
     environment = (f"# Umgebung\n"
                    f"Arbeitsverzeichnis: {os.getcwd()}\n"
@@ -3953,7 +4057,7 @@ def apply_update(cfg: dict, agent: "Agent") -> None:
 
 # Slash-Befehle, die vom Handy aus nicht gehen: Zugangsdaten eingeben, die Verbindung selbst
 # trennen oder miniCode beenden (vom Handy aus liesse es sich nicht wieder starten)
-TERMINAL_ONLY = {"/connect", "/remote", "/exit", "/quit"}
+TERMINAL_ONLY = {"/connect", "/remote", "/browser", "/exit", "/quit"}
 
 COMMANDS = [
     ("/model", "[name]", "Modell wechseln, Verlauf bleibt; ohne Name: Liste des Anbieters"),
@@ -3975,6 +4079,7 @@ COMMANDS = [
     ("/bild", "<pfad …|weg>", "Bild an die nächste Eingabe hängen (bis zu 4); weg: wieder entfernen"),
     ("/remote", "[an|aus|setup]", "Fernsteuerung übers Handy (Relay auf dem eigenen Server)"),
     ("/update", "[an|aus]", "nach neuer Version suchen und aktualisieren; an/aus: automatisch"),
+    ("/browser", "[install]", "Headless-Browser zeigen; install: Chromium installieren/aktualisieren"),
     ("/memory", "", "Memory anzeigen"),
     ("/save", "", "aktuelle Einstellungen als Default speichern"),
     ("/status", "", "alle Einstellungen zeigen"),
@@ -4524,6 +4629,8 @@ def arg_options(cfg: dict, cmd: str, index: int, words: list[str] = ()) -> list[
         return ["an", "aus", "setup"]
     if cmd == "/bild" and index == 0:
         return ["weg"]
+    if cmd == "/browser" and index == 0:
+        return ["install"]
     if cmd == "/neu" and index == 0:
         return subfolders()
     return []
@@ -4742,6 +4849,7 @@ def main():
             sys.exit("--timeout muss groesser als 0 sein.")
         cfg["bash_timeout"] = a.timeout
     ensure_sandbox(cfg)  # vor dem Agenten: der System-Prompt haengt vom Sandbox-Zustand ab
+    ensure_browser(cfg)  # ebenso: der Prompt nennt die installierten Browser
 
     sessions = load_sessions()
     saved = sessions[0] if sessions else None
@@ -4963,6 +5071,17 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                     agent.system = agent.build_system()  # der Prompt nennt die Pruefung
                 state = guard_name(cfg) if cfg.get("guard", True) else "aus"
                 print(color(f"Sicherheitsprüfung: {state}", "dim"))
+                continue
+            elif cmd == "/browser":
+                if arg == "install":
+                    if install_browser() and cfg.get("browser_install_declined"):
+                        cfg["browser_install_declined"] = False
+                        save_setting("browser_install_declined", False)
+                    agent.system = agent.build_system()  # der Prompt nennt die Browser
+                elif arg:
+                    print(color("/browser [install]", "red"))
+                else:
+                    print(browser_status())
                 continue
             elif cmd == "/update":
                 if arg in ("an", "aus"):

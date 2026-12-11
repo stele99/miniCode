@@ -73,8 +73,18 @@ miniCode warnt dann bei jedem Start und läuft ohne Dateisystem-Schutz, die Stat
 
 ## Headless-Browser
 
-Viele Projekte brauchen zum Testen einen Headless-Browser (Playwright, Puppeteer, Selenium). Am besten
-einmal von Hand auf dem Rechner installieren, auf dem miniCode läuft:
+Viele Projekte brauchen zum Testen einen Headless-Browser (Playwright, Puppeteer, Selenium). Findet
+miniCode beim Start keinen und sind Node.js und npm da, bietet es einmal an, Chromium zu installieren
+(`[Enter=ja · n=nein]`; ein Nein wird gemerkt). Jederzeit geht das auch mit `/browser install`, das zugleich
+aktualisiert; `/browser` allein zeigt, was gefunden wurde.
+
+Die Installation legt einen festen Ordner `~/.local/share/playwright-base` mit dem npm-Paket `playwright` an
+und lädt den Browser von dort nach `~/.cache/ms-playwright`. Weil dieser Ordner bestehen bleibt, räumt
+Playwright den Browser nicht als „unused“ weg, wenn ein Projekt später eine andere Version installiert.
+Fehlen Systembibliotheken, fragt miniCode, ob es sie mit `sudo` (`playwright install-deps chromium`)
+nachinstallieren soll; als root ohne sudo. Mehrere Nutzer auf einem Rechner installieren je ihre eigene Kopie.
+
+Von Hand geht es so:
 
 ```bash
 # als root: Systembibliotheken, die Chromium braucht (geht in der Sandbox nicht)
