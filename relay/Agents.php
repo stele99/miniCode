@@ -15,8 +15,8 @@ use Throwable;
 final class Agents
 {
     public const KEEP_DAYS = 7;            // getrennte Instanzen werden danach gelöscht
-    private const AGENT_KINDS = ['out', 'prompt', 'question', 'answered', 'state', 'notice', 'activity', 'switched'];
-    private const COMMAND_KINDS = ['prompt', 'answer', 'interrupt'];
+    private const AGENT_KINDS = ['out', 'prompt', 'question', 'answered', 'state', 'notice', 'activity', 'switched', 'image'];
+    private const COMMAND_KINDS = ['prompt', 'answer', 'interrupt', 'image'];
     // Wie lange eine Abfrage auf Neues wartet. Jede wartende Abfrage belegt einen PHP-Thread; hat der
     // Container nur wenige (FrankenPHP: 2 je CPU), stehen alle anderen Anfragen sonst Sekunden an.
     // Standard 0: sofort antworten, die Clients fragen nach retryMs() wieder. Mit genug Threads
@@ -269,6 +269,11 @@ final class Agents
         Uploads::fetch(self::device());
     }
 
+    public static function uploadImage(): void
+    {
+        Uploads::fromAgent(self::device());
+    }
+
     public static function bye(): void
     {
         $device = self::device();
@@ -456,6 +461,15 @@ final class Agents
         $data = ['text' => Relay::text($b['text'] ?? '', 100_000)];
         if ($kind === 'answer') {
             $data['qid'] = Relay::text($b['qid'] ?? '', 64);
+        }
+        if ($kind === 'image') {
+            // Bilddatei, die im Verlauf genannt wird: miniCode lädt sie hoch und meldet die Bild-id
+            $data['text'] = Relay::text($b['text'] ?? '', 1000);
+            $req = is_string($b['req'] ?? null) ? $b['req'] : '';
+            if (trim($data['text']) === '' || !preg_match('/^[a-f0-9]{16,32}$/', $req)) {
+                throw new HttpError('Ungültige Bildanfrage', 400);
+            }
+            $data['req'] = $req;
         }
         if ($kind === 'prompt') {
             $images = Uploads::forPrompt($user, $b['images'] ?? null);

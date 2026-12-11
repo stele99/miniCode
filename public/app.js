@@ -16,6 +16,7 @@ const state = {
   md: null,            // laufender Markdown-Block des Modells: {node, src}
   activity: [],        // was in miniCode gerade läuft: [{text, start (ms)}]
   attachments: [],     // Bilder für die nächste Anweisung: {file, url, status, id, name, error}
+  imageWaits: {},      // angeforderte Bilder aus dem Verlauf: req -> resolve
 };
 const MAX_LOG_NODES = 1500;
 
@@ -286,10 +287,124 @@ function promptLine(d) {
   append(div);
 }
 
-function openLightbox(src) {
+function openLightbox(src, alt) {
   const box = $('lightbox');
-  box.querySelector('img').src = src;
+  const img = box.querySelector('img');
+  img.hidden = false;
+  img.alt = alt || '';
+  img.src = src;
+  box.querySelector('.lightbox-status').hidden = true;
   box.hidden = false;
+}
+
+function lightboxStatus(text) {
+  const box = $('lightbox');
+  const img = box.querySelector('img');
+  img.hidden = true;
+  img.removeAttribute('src');
+  const p = box.querySelector('.lightbox-status');
+  p.textContent = text;
+  p.hidden = false;
+  box.hidden = false;
+}
+
+// ------------------------------------------------------------------ Bilder aus dem Verlauf
+
+// Bilddateien, die miniCode oder das Modell nennen (z.B. ein Screenshot in $TMPDIR): anklickbar.
+// Erst der Klick lässt miniCode die Datei hochladen; das Relay hält sie wie andere Bilder 10 Tage.
+const IMAGE_EXT = /\.(?:png|jpe?g|gif|webp)\b/i;
+const IMAGE_PATH = /(?<![\w.\-\/~:])((?:~\/|\.{1,2}\/|\/)?(?:[\w.\-]+\/)*[\w\-][\w.\-]*\.(?:png|jpe?g|gif|webp))(?![\w\/]|\.\w)/gi;
+const LINKIFY_MAX = 60000;
+
+function imageLink(path) {
+  const a = document.createElement('span');
+  a.className = 'imglink';
+  a.textContent = path;
+  a.title = 'Bild anzeigen';
+  a.setAttribute('role', 'button');
+  a.tabIndex = 0;
+  const open = (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();   // Befehlsausgabe nicht auf- oder zuklappen
+    showAgentImage(path);
+  };
+  a.addEventListener('click', open);
+  a.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' || ev.key === ' ') open(ev); });
+  return a;
+}
+
+/** Text in Text- und Link-Knoten zerlegen. */
+function imageFragments(text) {
+  const out = [];
+  let last = 0;
+  for (const m of text.matchAll(IMAGE_PATH)) {
+    if (m.index > last) out.push(text.slice(last, m.index));
+    out.push(imageLink(m[1]));
+    last = m.index + m[1].length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
+/** Bildpfade in einem gerenderten Block (Markdown) verlinken; Links und Knöpfe bleiben unberührt. */
+function linkifyImages(root) {
+  if (!IMAGE_EXT.test(root.textContent || '')) return;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode: (n) => (n.parentElement && n.parentElement.closest('a, button, .imglink, .md-code-head')
+      ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+  });
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  for (const n of nodes) {
+    if (!IMAGE_EXT.test(n.data)) continue;
+    const parts = imageFragments(n.data);
+    if (parts.length > 1 || typeof parts[0] !== 'string') n.replaceWith(...parts);
+  }
+}
+
+/** Ausgabe an einen Textblock hängen; enthält er Bildpfade, wird er mit Links neu aufgebaut
+ *  (ein Pfad kann über zwei Ausgabestücke verteilt ankommen). */
+function appendOutText(node, text) {
+  node._raw = (node._raw || '') + text;
+  if (node._raw.length > LINKIFY_MAX || !IMAGE_EXT.test(node._raw)) {
+    node.append(text);
+    return;
+  }
+  node.replaceChildren(...imageFragments(node._raw));
+}
+
+const randomHex = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => b.toString(16).padStart(2, '0')).join('');
+
+async function showAgentImage(path) {
+  if (!state.agent || !state.online) {
+    lightboxStatus('miniCode ist nicht verbunden – das Bild liegt auf dem Rechner von miniCode.');
+    return;
+  }
+  const req = randomHex(16);
+  lightboxStatus(`Lade ${path} …`);
+  const answer = new Promise((resolve) => {
+    state.imageWaits[req] = resolve;
+    setTimeout(() => resolve({ error: 'miniCode antwortet nicht' }), 30000);
+  });
+  try {
+    await api('POST', '/command', { agent: state.agent, kind: 'image', text: path, req });
+  } catch (e) {
+    delete state.imageWaits[req];
+    if (handleError(e)) {
+      $('lightbox').hidden = true;
+      return;
+    }
+    lightboxStatus(`✗ ${e.message}`);
+    return;
+  }
+  const d = await answer;
+  delete state.imageWaits[req];
+  if ($('lightbox').hidden) return;   // inzwischen geschlossen
+  if (d.error || !/^[a-f0-9]{32}$/.test(d.id || '')) {
+    lightboxStatus(`✗ ${d.path || path}: ${d.error || 'kein Bild'}`);
+    return;
+  }
+  openLightbox('/api/upload?id=' + d.id, d.path || path);
 }
 $('lightbox').addEventListener('click', () => { $('lightbox').hidden = true; });
 document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') $('lightbox').hidden = true; });
@@ -312,7 +427,7 @@ function apply(ev) {
         append(state.outNode);
       }
       const stick = nearBottom();
-      state.outNode.append(d.text || '');
+      appendOutText(state.outNode, d.text || '');
       if (tool) markClamped(state.outNode);
       if (stick) scrollDown(true);
       break;
@@ -340,6 +455,11 @@ function apply(ev) {
       const at = ev.at ? Math.min(ev.at * 1000, Date.now()) : Date.now();
       state.activity = (d.items || []).map((it) => ({ text: it.text || '', start: at - (it.secs || 0) * 1000 }));
       renderActivity();
+      break;
+    }
+    case 'image': {
+      const wait = state.imageWaits[d.req];
+      if (wait) wait(d);
       break;
     }
     case 'switched':
@@ -394,6 +514,7 @@ function appendMarkdown(chunk) {
     } else {
       try {
         Markdown.render(md.src.replace(/^\n+/, ''), md.node);
+        linkifyImages(md.node);
       } catch (_) {
         md.node.className = 'out';
         md.node.textContent = md.src;

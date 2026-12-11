@@ -526,18 +526,26 @@ einmal.
   ~/.minicode/images/….png]`). Folgende Anfragen schicken die Bilddaten also nicht immer wieder mit,
   gespeicherte Sitzungen enthalten keine Bilder, und das Modell kann ein Bild bei Bedarf erneut
   ansehen.
+- **Bilder von miniCode am Handy ansehen:** Nennt der Verlauf eine Bilddatei (`shots/home.png`,
+  `/tmp/minicode-…/screenshot.png`, auch in `Code` oder in einer Befehlsausgabe), ist der Pfad im
+  Web-UI anklickbar (🖼). Erst der Klick lässt miniCode die Datei hochladen (verkleinert auf höchstens
+  2560 px), dann zeigt die Großansicht sie. Relative Pfade gelten im Ordner der aktiven Session;
+  erlaubt sind wie bei `view_image` nur Projektverzeichnis, `/tmp` und `~/.minicode/images`. Jeder Klick
+  lädt die Datei neu, ein neu erzeugter Screenshot unter gleichem Namen erscheint also aktuell. Das
+  geht nur, solange miniCode verbunden ist.
 
 Wo die Bilder liegen und wann sie gelöscht werden:
 
 | Ort | Inhalt | gelöscht |
 |---|---|---|
-| Relay: `/data/uploads/<uid>/image.<png\|jpg\|webp\|gif>`, Tabelle `uploads` | hochgeladene Bilder; die Tabelle verknüpft Ordner und Nutzer | nach 10 Tagen (Zeile und Ordner) |
+| Relay: `/data/uploads/<uid>/image.<png\|jpg\|webp\|gif>`, Tabelle `uploads` | hochgeladene Bilder (vom Handy und von miniCode fürs Handy); die Tabelle verknüpft Ordner und Nutzer | nach 10 Tagen (Zeile und Ordner) |
 | miniCode: `~/.minicode/images/` | verkleinerte Kopien (vom Handy, `/bild`) | nach 10 Tagen, beim Start und danach stündlich |
 
 - Das Relay prüft das Format am Dateianfang (PNG, JPEG, WebP, GIF), höchstens 8 MB und 10000 px je
   Seite, je Nutzer höchstens 300 Bilder bzw. 500 MB innerhalb der 10 Tage. Ein Bild sehen nur sein
   Nutzer (`GET /api/upload?id=…`) und dessen verknüpfte miniCode-Geräte
-  (`GET /api/agent/upload?id=…`); Anweisungen nehmen nur eigene Bild-ids an.
+  (`GET /api/agent/upload?id=…`); Anweisungen nehmen nur eigene Bild-ids an. miniCode lädt Bilder
+  fürs Handy mit `POST /api/agent/upload` hoch, mit denselben Prüfungen und Grenzen.
 - `~/.minicode/images` ist für bash in der Sandbox ausgeblendet (wie der ganze Ordner `~/.minicode`);
   nur miniCode selbst liest dort.
 - Ältere miniCode-Versionen kennen keine Bilder; die Oberfläche zeigt 📎 erst, wenn die verbundene

@@ -218,6 +218,7 @@ final class Relay
             'GET /agent/poll' => Agents::poll(),
             'POST /agent/bye' => Agents::bye(),
             'GET /agent/upload' => Agents::upload(),
+            'POST /agent/upload' => Agents::uploadImage(),
             // Verknüpfen: miniCode startet und fragt ab, der Nutzer bestätigt den Code
             'POST /pair/start' => Agents::pairStart(),
             'POST /pair/poll' => Agents::pairPoll(),
@@ -358,7 +359,7 @@ final class Relay
     </form>
   </div>
 </main>
-<div id="lightbox" class="lightbox" hidden><img alt=""></div>
+<div id="lightbox" class="lightbox" hidden><img alt=""><p class="lightbox-status" hidden></p></div>
 <aside id="menu" class="menu" hidden>
   <div class="drawer">
   <div class="menu-head">

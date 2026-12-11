@@ -65,11 +65,41 @@ final class Uploads
             $tooBig = is_array($file) && in_array($file['error'] ?? 0, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true);
             throw new HttpError($tooBig ? 'Bild zu groß' : 'Kein Bild erhalten', 400);
         }
-        $size = (int) $file['size'];
+        $row = self::store((int) $user['id'], (string) $file['tmp_name'], (int) $file['size'],
+            (string) ($file['name'] ?? ''), true);
+        Relay::json($row);
+    }
+
+    /**
+     * POST /api/agent/upload?name=… (miniCode): Bild aus dem Projekt fürs Handy, z.B. ein Screenshot,
+     * den das Modell erzeugt hat. Rohdaten im Body; gleiche Prüfungen und Grenzen wie beim Web-UI.
+     */
+    public static function fromAgent(array $device): void
+    {
+        Relay::limit('agent-upload:' . $device['id'], 120, 3600, 'Zu viele Bilder, bitte später erneut.');
+        $length = (int) ($_SERVER['CONTENT_LENGTH'] ?? 0);
+        if ($length <= 0 || $length > self::MAX_BYTES) {
+            throw new HttpError('Bild zu groß (höchstens 8 MB)', 400);
+        }
+        $data = (string) file_get_contents('php://input', false, null, 0, self::MAX_BYTES + 1);
+        $tmp = tempnam(sys_get_temp_dir(), 'mcimg');
+        if ($tmp === false || file_put_contents($tmp, $data) !== strlen($data)) {
+            throw new HttpError('Bild konnte nicht gespeichert werden', 500);
+        }
+        try {
+            $row = self::store((int) $device['user_id'], $tmp, strlen($data), (string) ($_GET['name'] ?? ''), false);
+        } finally {
+            @unlink($tmp);
+        }
+        Relay::json($row);
+    }
+
+    /** Prüfen, ablegen (eigener Ordner je Bild) und in uploads eintragen. */
+    private static function store(int $userId, string $tmp, int $size, string $original, bool $uploaded): array
+    {
         if ($size <= 0 || $size > self::MAX_BYTES) {
             throw new HttpError('Bild zu groß (höchstens 8 MB)', 400);
         }
-        $tmp = (string) $file['tmp_name'];
         $mime = self::sniff((string) file_get_contents($tmp, false, null, 0, 16));
         if ($mime === null) {
             throw new HttpError('Nur PNG, JPEG, WebP oder GIF', 400);
@@ -84,7 +114,7 @@ final class Uploads
             throw new HttpError('Bild zu groß oder beschädigt (höchstens 10000 Pixel je Seite)', 400);
         }
         self::cleanup();
-        $used = Relay::one('SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM uploads WHERE user_id = ?', [$user['id']]);
+        $used = Relay::one('SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM uploads WHERE user_id = ?', [$userId]);
         if ((int) ($used['n'] ?? 0) >= self::QUOTA_FILES || (int) ($used['bytes'] ?? 0) + $size > self::QUOTA_BYTES) {
             throw new HttpError('Zu viele Bilder gespeichert; sie werden nach ' . self::KEEP_DAYS . ' Tagen gelöscht.', 429);
         }
@@ -97,21 +127,22 @@ final class Uploads
             error_log('miniCode-Relay: Upload-Ordner nicht anlegbar: ' . $folder);
             throw new HttpError('Bild konnte nicht gespeichert werden', 500);
         }
-        if (!@move_uploaded_file($tmp, $folder . '/' . $stored)) {
+        $moved = $uploaded ? @move_uploaded_file($tmp, $folder . '/' . $stored) : @copy($tmp, $folder . '/' . $stored);
+        if (!$moved) {
             @rmdir($folder);
             throw new HttpError('Bild konnte nicht gespeichert werden', 500);
         }
         @chmod($folder . '/' . $stored, 0600);
-        $name = self::displayName((string) ($file['name'] ?? ''), $ext);
+        $name = self::displayName($original, $ext);
         try {
             Relay::exec('INSERT INTO uploads (id, user_id, name, file, mime, size, width, height, created_at)
                          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                [$id, $user['id'], $name, $stored, $mime, $size, $w, $h, time()]);
+                [$id, $userId, $name, $stored, $mime, $size, $w, $h, time()]);
         } catch (\Throwable $e) {
             self::removeFolder($id);
             throw $e;
         }
-        Relay::json(['id' => $id, 'name' => $name, 'mime' => $mime, 'size' => $size, 'width' => $w, 'height' => $h]);
+        return ['id' => $id, 'name' => $name, 'mime' => $mime, 'size' => $size, 'width' => $w, 'height' => $h];
     }
 
     /** GET /api/upload?id=… (Web-UI): eigenes Bild anzeigen. */

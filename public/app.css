@@ -657,5 +657,14 @@ button.attach svg { width: 1.25rem; height: 1.25rem; }
 }
 .lightbox[hidden] { display: none; }
 .lightbox img { max-width: 100%; max-height: 100%; border-radius: .5rem; }
+.lightbox img[hidden] { display: none; }
+.lightbox-status { color: #fff; text-align: center; max-width: 36rem; overflow-wrap: anywhere; margin: 0; }
+.imglink {
+  color: var(--accent);
+  text-decoration: underline dotted;
+  text-underline-offset: .15em;
+  cursor: zoom-in;
+}
+.imglink::before { content: "🖼\FE0E\00a0"; text-decoration: none; display: inline-block; }
 
 .list li.elsewhere-session { opacity: .65; }

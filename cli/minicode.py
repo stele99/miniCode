@@ -984,6 +984,8 @@ MAX_IMAGES = 4                   # je Eingabe
 IMAGE_EDGE = 1568                # laengste Seite; groessere Bilder verkleinert Claude ohnehin
 IMAGE_SEND_BYTES = 3_700_000     # Base64 darf bei Claude 5 MB je Bild nicht ueberschreiten
 IMAGE_READ_BYTES = 40_000_000    # groessere Dateien gar nicht erst lesen
+PHONE_IMAGE_EDGE = 2560          # Anzeige am Handy: schaerfer als fuers Modell
+PHONE_IMAGE_BYTES = 7_500_000    # das Relay nimmt hoechstens 8 MB je Bild
 IMAGE_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
 IMAGE_PATHS: dict = {}           # Fingerabdruck der Bilddaten -> Pfad fuer den Platzhalter
 PENDING_IMAGES: list = []        # gehen mit der naechsten Eingabe mit (/bild, Handy)
@@ -1004,15 +1006,19 @@ def sniff_image(head: bytes) -> str | None:
     return None
 
 
-def prepare_image(raw: bytes, name: str) -> tuple[bytes, str, int, int]:
-    """Prueft ein Bild und verkleinert es bei Bedarf (Pillow). -> (Bytes, MIME, Breite, Hoehe)"""
+def prepare_image(raw: bytes, name: str, edge: int = IMAGE_EDGE,
+                  limit: int = IMAGE_SEND_BYTES) -> tuple[bytes, str, int, int]:
+    """Prueft ein Bild und verkleinert es bei Bedarf (Pillow). -> (Bytes, MIME, Breite, Hoehe)
+
+    edge/limit: laengste Seite und hoechstens Bytes (Modell: IMAGE_EDGE; Handy-Anzeige: groesser).
+    """
     mime = sniff_image(raw[:16])
     if mime is None:
         raise HarnessError(f"{name}: kein PNG-, JPEG-, WebP- oder GIF-Bild")
     try:
         from PIL import Image, ImageOps
     except ImportError:  # ohne Pillow: unveraendert, Groesse nur bei PNG/GIF bekannt
-        if len(raw) > IMAGE_SEND_BYTES:
+        if len(raw) > limit:
             raise HarnessError(f"{name}: zu groß ({len(raw) // 1_000_000} MB); zum Verkleinern fehlt Pillow")
         if mime == "image/png" and len(raw) >= 24:
             return raw, mime, int.from_bytes(raw[16:20], "big"), int.from_bytes(raw[20:24], "big")
@@ -1024,15 +1030,15 @@ def prepare_image(raw: bytes, name: str) -> tuple[bytes, str, int, int]:
             w, h = im.size
             if w * h > 60_000_000:
                 raise HarnessError(f"{name}: zu viele Pixel ({w}×{h})")
-            if max(w, h) <= IMAGE_EDGE and len(raw) <= IMAGE_SEND_BYTES:
+            if max(w, h) <= edge and len(raw) <= limit:
                 im.verify()  # beschaedigte Dateien nicht ans Modell schicken
                 return raw, mime, w, h
             im = ImageOps.exif_transpose(im)  # Handyfotos: Drehung aus den EXIF-Daten anwenden
-            im.thumbnail((IMAGE_EDGE, IMAGE_EDGE))
+            im.thumbnail((edge, edge))
             out = io.BytesIO()
             if mime != "image/jpeg":  # Screenshots: als PNG bleibt Text scharf, wenn es klein genug ist
                 im.save(out, "PNG", optimize=True)
-                if out.tell() <= IMAGE_SEND_BYTES:
+                if out.tell() <= limit:
                     return out.getvalue(), "image/png", im.size[0], im.size[1]
                 out = io.BytesIO()
             if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
@@ -1217,13 +1223,19 @@ def image_meta(images: list[dict]) -> list[dict]:
                                ("width", img["w"]), ("height", img["h"])) if v} for img in images]
 
 
+def image_path_allowed(raw_path: str) -> bool:
+    """Bilder lesen (view_image, Anzeige am Handy) nur im Projektverzeichnis, in /tmp und IMAGE_DIR."""
+    real = os.path.realpath(os.path.expanduser(raw_path))
+    roots = {os.path.realpath(p) for p in (os.getcwd(), tempfile.gettempdir(), "/tmp", str(IMAGE_DIR))}
+    return any(real == r or real.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
+
+
 def run_view_image(args: dict, label: str) -> dict | str:
     raw_path = str(args.get("path") or "").strip()
     if not raw_path:
         return "Fehler: path fehlt."
     real = os.path.realpath(os.path.expanduser(raw_path))
-    roots = {os.path.realpath(p) for p in (os.getcwd(), tempfile.gettempdir(), "/tmp", str(IMAGE_DIR))}
-    if not any(real == r or real.startswith(r.rstrip(os.sep) + os.sep) for r in roots):
+    if not image_path_allowed(raw_path):
         return ("Fehler: view_image liest nur Bilder im Projektverzeichnis, in /tmp und in "
                 "~/.minicode/images. Die Datei vorher mit bash dorthin kopieren.")
     try:
@@ -3182,6 +3194,51 @@ class Remote:
             self.timings.append(time.monotonic() - t0)
         return result
 
+    def post_bytes(self, path: str, data: bytes, timeout: float = 60) -> dict:
+        """POST mit Rohdaten (Bild fuers Handy), Antwort als JSON."""
+        headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/octet-stream",
+                   "User-Agent": "miniCode-remote/1"}
+        if self.proxied:
+            req = urllib.request.Request(self.url + path, method="POST", data=data, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.load(r)
+        status, reason, hdrs, raw = self._request("POST", path, data, headers, timeout)
+        if status >= 400:
+            raise urllib.error.HTTPError(self.url + path, status, reason, hdrs, io.BytesIO(raw))
+        return json.loads(raw or b"{}")
+
+    def send_image(self, path: str, req: str) -> None:
+        """Bild, das im Verlauf genannt wird, fuer die Anzeige am Handy hochladen (Klick im Web-UI)."""
+        shown = path
+        try:
+            p = Path(os.path.expanduser(path))
+            if not p.is_absolute():
+                p = Path(os.getcwd()) / p
+            shown = tilde(p)
+            if not image_path_allowed(str(p)):
+                raise HarnessError("nur Bilder im Projektverzeichnis, in /tmp und ~/.minicode/images")
+            try:
+                if p.stat().st_size > IMAGE_READ_BYTES:
+                    raise HarnessError("Datei zu groß")
+                raw = p.read_bytes()
+            except OSError as e:
+                raise HarnessError(e.strerror or str(e)) from e
+            data, mime, w, h = prepare_image(raw, p.name, edge=PHONE_IMAGE_EDGE, limit=PHONE_IMAGE_BYTES)
+            res = self.post_bytes(f"/api/agent/upload?name={urllib.parse.quote(p.name)}", data)
+            self.emit("image", req=req, id=res.get("id"), name=p.name, path=shown,
+                      width=res.get("width") or w, height=res.get("height") or h)
+            with PRINT_LOCK:
+                STATUS.clear()
+                print(color(f"🖼 {shown} → Handy", "dim"), file=self.real_stdout, flush=True)
+        except Exception as e:
+            msg = describe(e) if not isinstance(e, HarnessError) else str(e)
+            if isinstance(e, urllib.error.HTTPError):
+                try:
+                    msg = json.loads(e.read() or b"{}").get("error") or msg
+                except ValueError:
+                    pass
+            self.emit("image", req=req, path=shown, error=msg)
+
     def fetch(self, path: str, timeout: float = 30) -> bytes:
         """GET mit Binaerantwort (Bilder vom Relay)."""
         headers = {"Authorization": f"Bearer {self.token}", "User-Agent": "miniCode-remote/1"}
@@ -3472,6 +3529,10 @@ class Remote:
                 q = self.open_question
                 if q and q["qid"] == data.get("qid"):
                     self.answers.setdefault(q["qid"], []).append(str(data.get("text") or ""))
+        elif kind == "image":
+            path, req = str(data.get("text") or "").strip(), str(data.get("req") or "")
+            if path and re.fullmatch(r"[0-9a-f]{16,32}", req):
+                threading.Thread(target=self.send_image, args=(path, req), daemon=True).start()
         elif kind == "interrupt" and self.busy:
             with PRINT_LOCK:
                 STATUS.clear()
