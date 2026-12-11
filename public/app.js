@@ -580,53 +580,105 @@ async function sendLine(value) {
 }
 
 /** Sessions der Instanz (state.sessions): wechseln, umbenennen, aus der Liste nehmen, neu anlegen. */
+// ------------------------------------------------------------------ Sessions-Leiste (links)
+
+const wideLayout = matchMedia('(min-width: 900px)');
+function sideShown() {
+  return wideLayout.matches ? !$('app').classList.contains('side-hidden') : $('app').classList.contains('side-open');
+}
+function toggleSide(show = !sideShown()) {
+  if (wideLayout.matches) {
+    $('app').classList.toggle('side-hidden', !show);
+    localStorage.setItem('mc-side', show ? '1' : '0');
+  } else {
+    $('app').classList.toggle('side-open', show);
+  }
+}
+/** Am Handy schließt die Schublade nach einer Auswahl; am PC bleibt die Leiste stehen. */
+function closeSideOnPhone() { if (!wideLayout.matches) toggleSide(false); }
+if (localStorage.getItem('mc-side') === '0') $('app').classList.add('side-hidden');
+$('side-open').addEventListener('click', () => toggleSide());
+$('side-close').addEventListener('click', () => toggleSide(false));
+$('side-scrim').addEventListener('click', () => toggleSide(false));
+wideLayout.addEventListener('change', () => $('app').classList.remove('side-open'));
+
+const ICON = {
+  edit: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4z"/><path d="m13.5 6.5 4 4"/></svg>',
+  del: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+};
+function iconButton(svg, label, cls, onClick) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = `icon ${cls}`;
+  b.innerHTML = svg;   // feste SVGs von oben, kein Nutzertext
+  b.setAttribute('aria-label', label);
+  b.title = label;
+  b.addEventListener('click', (ev) => { ev.stopPropagation(); onClick(); });
+  return b;
+}
+function sessionRow(s, info) {
+  const li = document.createElement('li');
+  li.className = 'sess';
+  li.dataset.id = s.id;
+  li.classList.toggle('active', !!s.active);
+  li.classList.toggle('busy', !!(s.active && info.busy));
+  li.classList.toggle('elsewhere', !!s.elsewhere);
+  const main = document.createElement('button');
+  main.type = 'button';
+  main.className = 'sess-main';
+  const dot = document.createElement('span');
+  dot.className = 'sess-dot';
+  const name = document.createElement('span');
+  name.className = 'sess-name';
+  name.textContent = s.name;
+  const meta = document.createElement('span');
+  meta.className = 'sess-meta';
+  meta.textContent = [s.path, s.elsewhere ? 'andere Instanz' : s.updated].filter(Boolean).join(' · ');
+  main.title = `${s.name}\n${s.path}${s.updated ? `\n${s.updated}` : ''}${s.elsewhere ? '\nIn einer anderen miniCode-Instanz geöffnet' : ''}`;
+  main.append(dot, name, meta);
+  li.append(main);
+  if (s.elsewhere) {
+    // in einer anderen Instanz geladen: dorthin springen (falls verbunden), nicht übernehmen
+    const there = (state.agents || []).some((a) => a.id === s.id && a.online);
+    main.disabled = !there;
+    main.addEventListener('click', () => { selectAgent(s.id); closeSideOnPhone(); });
+    return li;
+  }
+  main.addEventListener('click', async () => {
+    if (s.active) { closeSideOnPhone(); return; }
+    if (info.busy && !confirm('miniCode arbeitet gerade. Erst nach diesem Zug wechseln?')) return;
+    main.disabled = true;
+    if (await sendLine(`/sessions @${s.id}`)) closeSideOnPhone();
+    main.disabled = false;
+  });
+  const act = document.createElement('div');
+  act.className = 'sess-act';
+  act.append(iconButton(ICON.edit, `${s.name} umbenennen`, 'edit', async () => {
+    const n = prompt('Name der Session', s.name);
+    if (n && n.trim() && n.trim() !== s.name) await sendLine(`/name @${s.id} ${n.trim()}`);
+  }));
+  if (!s.active) {
+    act.append(iconButton(ICON.del, `${s.name} schließen`, 'del', async () => {
+      if (confirm(`„${s.name}“ aus der Liste nehmen? Das Gespräch bleibt im Projektordner gespeichert.`)) {
+        await sendLine(`/schliessen @${s.id}`);
+      }
+    }));
+  }
+  li.append(act);
+  return li;
+}
+
 function renderSessions() {
   const info = state.info || {};
-  const list = Array.isArray(info.sessions) ? info.sessions : null;
-  $('sessions-section').hidden = !list || !state.online;
-  if (!list) return;
-  $('sessions-root').textContent = info.root ? `unter ${info.root}` : '';
-  const busyNote = () => !info.busy || confirm('miniCode arbeitet gerade. Erst nach diesem Zug ausführen?');
-  $('sessions').replaceChildren(...list.map((s) => {
-    const buttons = [];
-    if (s.elsewhere) {
-      // in einer anderen miniCode-Instanz geladen: nur dorthin springen, nicht übernehmen
-      const there = (state.agents || []).some((a) => a.id === s.id && a.online);
-      if (there) {
-        buttons.push(button('Anzeigen', '', () => {
-          selectAgent(s.id);
-          closeMenu();
-        }));
-      }
-      const li = item(s.name, `${s.path}${s.updated ? ` · ${s.updated}` : ''} · in anderer Instanz offen`, ...buttons);
-      li.classList.add('elsewhere-session');
-      return li;
-    }
-    if (!s.active) {
-      buttons.push(button('Öffnen', 'ok', async () => {
-        if (!busyNote()) return;
-        if (await sendLine(`/sessions @${s.id}`)) closeMenu();
-      }));
-    }
-    const rename = button('✎', '', async () => {
-      const name = prompt('Name der Session', s.name);
-      if (name && name.trim() && name.trim() !== s.name) await sendLine(`/name @${s.id} ${name.trim()}`);
-    });
-    rename.setAttribute('aria-label', `${s.name} umbenennen`);
-    buttons.push(rename);
-    if (!s.active) {
-      const close = button('✕', 'danger', async () => {
-        if (confirm(`„${s.name}“ aus der Liste nehmen? Das Gespräch bleibt im Projektordner gespeichert.`)) {
-          await sendLine(`/schliessen @${s.id}`);
-        }
-      });
-      close.setAttribute('aria-label', `${s.name} schließen`);
-      buttons.push(close);
-    }
-    const li = item(s.name, `${s.path}${s.updated ? ` · ${s.updated}` : ''}${s.active ? ' · aktiv' : ''}`, ...buttons);
-    if (s.active) li.classList.add('active-session');
-    return li;
-  }));
+  const list = Array.isArray(info.sessions) && state.online ? info.sessions : null;
+  $('side-new').disabled = !list;
+  if (!list) $('new-session').hidden = true;
+  $('sessions-empty').textContent = !state.agent ? 'Noch keine miniCode-Instanz verbunden.'
+    : !state.online ? 'miniCode ist gerade nicht verbunden.'
+    : !list ? 'Diese miniCode-Version kennt noch keine Sessions (/update).' : '';
+  $('sessions-root').textContent = list && info.root ? `Startordner ${info.root}` : '';
+  $('sessions-root').title = $('sessions-root').textContent;
+  $('sessions').replaceChildren(...(list || []).map((s) => sessionRow(s, info)));
   const cmd = (Array.isArray(info.commands) ? info.commands : []).find((c) => c.name === '/neu');
   const folders = cmd && cmd.options ? cmd.options[0] : ['.'];
   $('new-session-folders').replaceChildren(...folders.map((f) => {
@@ -638,17 +690,25 @@ function renderSessions() {
 
 const quoteArg = (v) => (/^[^\s"'\\]+$/.test(v) ? v : `"${v.replace(/(["\\])/g, '\\$1')}"`);
 
+function showNewSession(show) {
+  $('new-session').hidden = !show;
+  if (show) $('new-session-path').focus();
+  else { $('new-session-path').value = ''; $('new-session-name').value = ''; }
+}
+$('side-new').addEventListener('click', () => showNewSession($('new-session').hidden));
+$('new-session-cancel').addEventListener('click', () => showNewSession(false));
+$('new-session').addEventListener('keydown', (ev) => { if (ev.key === 'Escape') { ev.stopPropagation(); showNewSession(false); } });
 $('new-session').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const folder = $('new-session-path').value.trim() || '.';
   const name = $('new-session-name').value.trim();
   if ((state.info || {}).busy && !confirm('miniCode arbeitet gerade. Erst nach diesem Zug ausführen?')) return;
   if (await sendLine(`/neu ${quoteArg(folder)}${name ? ' ' + name : ''}`)) {
-    $('new-session-path').value = '';
-    $('new-session-name').value = '';
-    closeMenu();
+    showNewSession(false);
+    closeSideOnPhone();
   }
 });
+renderSessions();
 
 function renderState() {
   const info = state.info || {};
@@ -1325,7 +1385,11 @@ $('menu-open').addEventListener('click', openMenu);
 function closeMenu() { $('menu').hidden = true; }
 $('menu-close').addEventListener('click', closeMenu);
 $('menu').addEventListener('click', (ev) => { if (ev.target === $('menu')) closeMenu(); });
-document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && !$('menu').hidden) closeMenu(); });
+document.addEventListener('keydown', (ev) => {
+  if (ev.key !== 'Escape') return;
+  if (!$('menu').hidden) closeMenu();
+  else if ($('app').classList.contains('side-open')) toggleSide(false);
+});
 
 // ------------------------------------------------------------------ Info-Popup
 

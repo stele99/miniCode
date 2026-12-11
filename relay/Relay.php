@@ -331,13 +331,35 @@ final class Relay
   </div>
 </main>
 <main id="app" hidden>
+  <aside id="side" class="side" aria-label="Sessions">
+    <div class="side-head">
+      <h2>Sessions</h2>
+      <button id="side-new" type="button" class="icon" aria-label="Neue Session" title="Neue Session"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+      <button id="side-close" type="button" class="icon side-close" aria-label="Sessions schließen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    </div>
+    <form id="new-session" class="new-session" hidden>
+      <input id="new-session-path" list="new-session-folders" placeholder="Ordner (. = Startordner)" autocomplete="off" autocapitalize="none" spellcheck="false">
+      <input id="new-session-name" placeholder="Name (optional)" autocomplete="off">
+      <div class="new-session-buttons">
+        <button id="new-session-cancel" type="button">Abbrechen</button>
+        <button type="submit" class="ok">Anlegen</button>
+      </div>
+    </form>
+    <datalist id="new-session-folders"></datalist>
+    <ul id="sessions" class="sess-list"></ul>
+    <p id="sessions-empty" class="side-empty dim"></p>
+    <p id="sessions-root" class="side-foot dim"></p>
+  </aside>
+  <div id="side-scrim" class="scrim"></div>
+  <div class="main-col">
   <header class="top">
-    <button id="menu-open" type="button" class="icon" aria-label="Menü"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/></svg><span id="menu-dot" class="dot" hidden></span></button>
+    <button id="side-open" type="button" class="icon" aria-label="Sessions" title="Sessions ein-/ausblenden"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M9.5 4.5v15"/></svg></button>
     <div class="title">
       <label class="agent-pick"><select id="agent" aria-label="miniCode-Instanz"></select><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></label>
       <div class="sub"><span id="badge" class="badge"></span><span id="status" class="status"></span></div>
     </div>
     <button id="info-open" type="button" class="icon" aria-label="Details" title="Kontext, Modell und Kosten ansehen"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg></button>
+    <button id="menu-open" type="button" class="icon" aria-label="Einstellungen" title="Einstellungen"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span id="menu-dot" class="dot" hidden></span></button>
     <div id="info" class="info" hidden></div>
   </header>
   <div id="log" class="log" aria-live="polite"></div>
@@ -358,6 +380,7 @@ final class Relay
       </div>
     </form>
   </div>
+  </div>
 </main>
 <div id="lightbox" class="lightbox" hidden><img alt=""><p class="lightbox-status" hidden></p></div>
 <aside id="menu" class="menu" hidden>
@@ -366,16 +389,6 @@ final class Relay
     <div class="me"><span class="avatar" id="avatar"></span><b id="me"></b></div>
     <button id="menu-close" type="button" class="icon" aria-label="Schließen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
   </div>
-  <section id="sessions-section" hidden>
-    <h2>Sessions <span id="sessions-root" class="dim"></span></h2>
-    <ul id="sessions" class="list"></ul>
-    <form id="new-session" class="new-session">
-      <input id="new-session-path" list="new-session-folders" placeholder="Ordner (. = Startordner)" autocomplete="off" autocapitalize="none" spellcheck="false">
-      <input id="new-session-name" placeholder="Name (optional)" autocomplete="off">
-      <button type="submit" class="ok">Neue Session</button>
-    </form>
-    <datalist id="new-session-folders"></datalist>
-  </section>
   <section>
     <h2>Darstellung</h2>
     <div class="setting">

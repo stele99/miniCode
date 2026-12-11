@@ -174,9 +174,10 @@ in `~/.minicode/sessions.json`, die Gespräche wie bisher unter `<ordner>/.minic
 Ältere Gespräche (vor den Sessions) erscheinen nicht in der Liste; `/resume` lädt sie weiterhin in die
 aktuelle Session.
 
-Am Handy steht die Liste im Menü (☰) unter „Sessions": **Öffnen** wechselt, ✎ benennt um, ✕ nimmt
-eine Session aus der Liste, darunter legt „Neue Session" eine an (Ordner aus der Vorschlagsliste,
-Name optional). Nur die aktive Session ist mit dem Relay verbunden; nach einem Wechsel folgt die
+In der Web-Oberfläche stehen die Sessions in einer Leiste links: am PC (ab 900 px Breite) fest
+eingeblendet und über das Leisten-Symbol oben links ausblendbar, am Handy als Schublade über dasselbe
+Symbol. Antippen einer Session wechselt, der Stift benennt um, ✕ nimmt sie aus der Liste, **+** legt
+eine neue an (Ordner aus der Vorschlagsliste, Name optional). Nur die aktive Session ist mit dem Relay verbunden; nach einem Wechsel folgt die
 Oberfläche von selbst der neuen.
 
 **Mehrere miniCode gleichzeitig** (z.B. zwei tmux-Fenster im selben Startordner) vertragen sich:
@@ -369,8 +370,8 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
   mit seinem Zustand mit, sie passt also immer zur laufenden Version und zum aktuellen Anbieter.
 - Über der Eingabe zeigt eine Zeile wie im Terminal, was gerade läuft (z.B. `⠼ bash sleep 30 3s`).
 - Die Oberfläche ist wie eine Chat-App aufgebaut: eigene Anweisungen als Blasen rechts, Ausgabe von
-  miniCode darunter, Rückfragen als Karte über dem Eingabefeld. Im Menü (☰ oben links) unter
-  **Darstellung** lassen sich **Schriftgröße** (12–26 px, am PC auch Strg/Cmd + Plus/Minus/0) und
+  miniCode darunter, Rückfragen als Karte über dem Eingabefeld. In den Einstellungen (Zahnrad oben
+  rechts) unter **Darstellung** lassen sich **Schriftgröße** (12–26 px, am PC auch Strg/Cmd + Plus/Minus/0) und
   **Design** (System, Hell, Dunkel) einstellen; beides merkt sich der Browser.
 - **Markdown:** Text des Modells zeigt das Handy formatiert an (Überschriften, fett/kursiv, Listen
   mit Aufgaben-Häkchen, Tabellen, Zitate, Links, Codeblöcke mit „Kopieren“), auch schon beim
@@ -411,8 +412,8 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
 ### Nutzer und Freigabe
 
 - Angemeldet wird mit Google. Wer in `ADMIN_EMAILS` steht, ist sofort freigeschaltet.
-- Alle anderen landen nach der ersten Anmeldung auf einer Warteseite. Ein Admin sieht sie im Menü
-  (☰ oben links, Punkt bei Wartenden) unter **Nutzer** und kann sie **freigeben** oder **sperren**.
+- Alle anderen landen nach der ersten Anmeldung auf einer Warteseite. Ein Admin sieht sie in den
+  Einstellungen (Zahnrad oben rechts, Punkt bei Wartenden) unter **Nutzer** und kann sie **freigeben** oder **sperren**.
 - Sperren beendet die Sitzungen des Nutzers und hebt alle seine Geräte-Verknüpfungen auf.
   Admins aus `ADMIN_EMAILS` lassen sich in der Oberfläche nicht ändern.
 
