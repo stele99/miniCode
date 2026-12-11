@@ -71,6 +71,25 @@ pacman, zypper oder apk, mit `sudo`). Ein Nein wird als `"sandbox_install_declin
 miniCode warnt dann bei jedem Start und läuft ohne Dateisystem-Schutz, die Statuszeile zeigt
 `Sandbox FEHLT`. `"sandbox": false` in `settings.json` schaltet die Sandbox ganz ab.
 
+## Headless-Browser
+
+Viele Projekte brauchen zum Testen einen Headless-Browser (Playwright, Puppeteer, Selenium). Am besten
+einmal von Hand auf dem Rechner installieren, auf dem miniCode läuft:
+
+```bash
+# als root: Systembibliotheken, die Chromium braucht (geht in der Sandbox nicht)
+npx -y playwright install-deps chromium
+# als normaler Nutzer: Browser nach ~/.cache/ms-playwright
+npx -y playwright install chromium
+```
+
+miniCode sucht beim Start nach Browsern in `~/.cache/ms-playwright` (oder `PLAYWRIGHT_BROWSERS_PATH`),
+`~/.cache/puppeteer` und im PATH (`chromium`, `google-chrome`) und nennt dem Modell die Pfade. Das Modell
+soll sie nutzen und einen fehlenden Browser nur in den gemeinsamen Ordner unter `~/.cache` installieren,
+nie nach `$TMPDIR` oder `/tmp` (dort wäre er nach 10 Tagen weg und jede Session lüde ihn neu). Fehlen dem
+Browser Systembibliotheken, sagt das Modell Bescheid, statt sie nachzubauen. Einen neu installierten
+Browser sieht miniCode ab der nächsten Session oder dem nächsten Start.
+
 ## Timeouts
 
 - `bash_timeout` (Default 300 s): Zeitlimit je bash-Befehl, danach wird er samt Kindprozessen

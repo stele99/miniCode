@@ -1491,6 +1491,96 @@ nach, ob die Datei existiert, und mach dort weiter. Ist alles erledigt, lösche 
 """
 
 
+def _version_key(p: Path) -> tuple:
+    """Sortierschluessel aus den Zahlen im Namen (chromium-1200, linux-131.0.6778.204)."""
+    return tuple(int(n) for n in re.findall(r"\d+", p.name))
+
+
+def find_browsers() -> list[tuple[str, str]]:
+    """Installierte Headless-Browser als (Bezeichnung, Pfad), je Quelle der neueste.
+
+    Gesucht wird dort, wo Playwright und Puppeteer standardmaessig installieren (~/.cache, von allen
+    Sessions gemeinsam genutzt), und im PATH (System-Chromium/Chrome).
+    """
+    found: list[tuple[str, str]] = []
+
+    def first(dirs, patterns, label):
+        for d in sorted(dirs, key=_version_key, reverse=True):
+            for pattern in patterns:
+                exe = next((x for x in d.glob(pattern) if x.is_file() and os.access(x, os.X_OK)), None)
+                if exe:
+                    found.append((f"{label} ({d.name})", str(exe)))
+                    return
+
+    pw = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
+    pw_dir = Path(pw).expanduser() if pw and pw != "0" else Path.home() / ".cache" / "ms-playwright"
+    pp_dir = Path(os.environ.get("PUPPETEER_CACHE_DIR") or Path.home() / ".cache" / "puppeteer")
+    try:
+        first(pw_dir.glob("chromium-*"), ["chrome-linux*/chrome"], "Playwright Chromium")
+        first(pw_dir.glob("chromium_headless_shell-*"),
+              ["chrome-headless-shell-*/chrome-headless-shell", "chrome-*/headless_shell"],
+              "Playwright Headless Shell")
+        first(pp_dir.glob("chrome/*"), ["chrome-linux*/chrome"], "Puppeteer Chrome")
+        first(pp_dir.glob("chrome-headless-shell/*"), ["chrome-headless-shell-*/chrome-headless-shell"],
+              "Puppeteer Headless Shell")
+    except OSError:
+        pass
+    seen = set()
+    for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
+        exe = shutil.which(name)
+        if exe and os.path.realpath(exe) not in seen:
+            seen.add(os.path.realpath(exe))
+            found.append((f"System ({name})", exe))
+    return found[:5]
+
+
+_MISSING_LIBS: dict = {}
+
+
+def missing_libs(exe: str) -> list[str]:
+    """Systembibliotheken, die dem Browser fehlen (ldd: 'not found'); einmal je Datei und Stand."""
+    try:
+        key = (exe, os.stat(exe).st_mtime)
+    except OSError:
+        return []
+    if key not in _MISSING_LIBS:
+        try:
+            out = subprocess.run(["ldd", exe], capture_output=True, text=True, timeout=5).stdout
+            _MISSING_LIBS[key] = sorted({l.split()[0] for l in out.splitlines() if "not found" in l})
+        except (OSError, subprocess.SubprocessError):
+            _MISSING_LIBS[key] = []
+    return _MISSING_LIBS[key]
+
+
+def browser_note(cfg: dict) -> str:
+    """Hinweis fuer den System-Prompt: vorhandene Browser nutzen, keine Kopien nach $TMPDIR/tmp."""
+    cache = os.path.realpath(os.path.expanduser("~/.cache"))
+    writable = sandbox_state(cfg) != "an" or any(
+        cache == w or cache.startswith(w.rstrip("/") + "/")
+        for w in (os.path.realpath(os.path.expanduser(p)) for p in cfg.get("sandbox_write") or []))
+    where = ("in den Standardordner unter ~/.cache (z.B. `npx playwright install chromium`)" if writable
+             else "in den Standardordner unter ~/.cache (z.B. `npx playwright install chromium`, in der "
+                  "Sandbox nicht beschreibbar: dafür `outside: true`)")
+    deps = ("bitte den Nutzer, einmal als root `npx -y playwright install-deps chromium` auszuführen, "
+            "statt Bibliotheken herunterzuladen oder nachzubauen")
+    browsers = find_browsers()
+    if not browsers:
+        return (f"\n- Es ist kein Headless-Browser installiert. Braucht ein Projekt einen, installiere ihn "
+                f"{where}, nie nach $TMPDIR oder /tmp: dort ist er nach der Session weg, und jede Session "
+                f"lädt ihn neu. Fehlen dann Systembibliotheken, {deps}.")
+    listed = "; ".join(f"{label}: {path}" for label, path in browsers)
+    note = (f"\n- Headless-Browser sind installiert und für alle Sessions da: {listed}. Nutze sie, statt "
+            f"einen Browser herunterzuladen (Playwright findet seine selbst, Puppeteer/Selenium per "
+            f"`executablePath`). Verlangt ein Projekt eine andere Playwright-Version, installiere den "
+            f"passenden Browser {where}, nie nach $TMPDIR oder /tmp, und setze PLAYWRIGHT_BROWSERS_PATH "
+            f"nicht dorthin.")
+    missing = missing_libs(browsers[0][1])
+    if missing:
+        note += (f" Dem Browser fehlen Systembibliotheken ({', '.join(missing[:6])}"
+                 f"{', …' if len(missing) > 6 else ''}): {deps}.")
+    return note
+
+
 def system_prompt(is_sub: bool, cfg: dict, plan: str = "") -> str:
     environment = (f"# Umgebung\n"
                    f"Arbeitsverzeichnis: {os.getcwd()}\n"
@@ -1520,7 +1610,7 @@ def system_prompt(is_sub: bool, cfg: dict, plan: str = "") -> str:
     bash = PROMPT_BASH.format(timeout=f"{cfg['bash_timeout']:g}", max_output=MAX_OUTPUT,
                               timeout_max=f"{max(cfg.get('bash_timeout_max', 3600), cfg['bash_timeout']):g}",
                               sandbox=PROMPT_SANDBOX_BASH if sandbox_state(cfg) == "an" else "",
-                              guard=PROMPT_GUARD_BASH if guard else "")
+                              guard=PROMPT_GUARD_BASH if guard else "") + browser_note(cfg)
     prompt = (PROMPT_SUB if is_sub else PROMPT_MAIN).format(
         environment=environment, bash=bash, memory=memory,
         **({} if is_sub else {"plan": PROMPT_PLAN.format(file=plan) if plan else ""}),
