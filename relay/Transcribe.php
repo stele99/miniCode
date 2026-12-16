@@ -22,6 +22,28 @@ final class Transcribe
         return Relay::env('TRANSCRIBE_API_KEY') !== '';
     }
 
+    /** Format aus den ersten Bytes der Aufnahme – der MIME des Browsers ist nicht vertrauenswürdig. */
+    private static function sniff(string $head): ?string
+    {
+        $b0 = $head !== '' ? ord($head[0]) : -1;
+        $b1 = strlen($head) >= 2 ? ord($head[1]) : -1;
+        return match (true) {
+            str_starts_with($head, "\x1a\x45\xdf\xa3") => 'webm',   // EBML (WebM)
+            str_starts_with($head, 'OggS') => 'ogg',
+            strlen($head) >= 12 && substr($head, 4, 4) === 'ftyp' => 'mp4',   // mp4 / m4a
+            strlen($head) >= 12 && substr($head, 0, 4) === 'RIFF' && substr($head, 8, 4) === 'WAVE' => 'wav',
+            str_starts_with($head, 'ID3') || ($b0 === 0xff && in_array($b1, [0xfb, 0xf3, 0xf2, 0xfa], true)) => 'mp3',
+            $b0 === 0xff && in_array($b1, [0xf1, 0xf9], true) => 'aac',   // ADTS (AAC)
+            default => null,
+        };
+    }
+
+    /** Dateiendung → Formatfamilie (m4a und mp4 teilen den Container). */
+    private static function family(string $ext): string
+    {
+        return $ext === 'm4a' ? 'mp4' : $ext;
+    }
+
     public static function handle(): void
     {
         $user = Auth::require(true);
@@ -46,6 +68,14 @@ final class Transcribe
             $ext = self::TYPES[$type] ?? null;
             if ($ext === null) {
                 throw new HttpError('Audioformat nicht unterstützt: ' . $type, 400);
+            }
+            $fh = @fopen((string) $file['tmp_name'], 'rb');
+            $head = $fh ? (string) fread($fh, 12) : '';
+            if ($fh) {
+                fclose($fh);
+            }
+            if (self::sniff($head) !== self::family($ext)) {
+                throw new HttpError('Aufnahme nicht lesbar oder kein unterstütztes Audioformat', 400);
             }
             $base = rtrim(Relay::env('TRANSCRIBE_BASE_URL', 'https://api.openai.com/v1') ?: 'https://api.openai.com/v1', '/');
             $fields = [

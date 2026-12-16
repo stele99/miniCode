@@ -257,6 +257,9 @@ final class Auth
 
     public static function logout(): void
     {
+        if (($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '') !== 'minicode-remote') {
+            throw new HttpError('Anfrage abgelehnt', 403);
+        }
         $token = (string) ($_COOKIE[self::COOKIE] ?? '');
         if ($token !== '') {
             Relay::exec('DELETE FROM sessions WHERE token_hash = ?', [Relay::hash($token)]);

@@ -66,6 +66,7 @@ final class Agents
     }
     private const ONLINE_SECONDS = 60;     // ohne Lebenszeichen gilt eine Instanz als getrennt
     private const KEEP_EVENTS = 20000;     // Ereignisse je Instanz, ältere fallen weg
+    private const OLDER_LIMIT = 300;       // so viele Ereignisse liefert "älter laden" je Seite
     private const MAX_AGENTS_PER_DEVICE = 20;
     private const MAX_POLLS_PER_DEVICE = 8;
     private const MAX_EVENT_POLLS_PER_USER = 2;
@@ -362,7 +363,10 @@ final class Agents
             Relay::hit($key);
             throw new HttpError('Code unbekannt oder abgelaufen', 404);
         }
-        Relay::exec('UPDATE pairings SET user_id = ? WHERE id = ? AND user_id IS NULL', [$user['id'], $row['id']]);
+        $claimed = Relay::exec('UPDATE pairings SET user_id = ? WHERE id = ? AND user_id IS NULL', [$user['id'], $row['id']]);
+        if ($claimed !== 1) {  // zwei gleichzeitige Claims: nur einer bekommt den Code
+            throw new HttpError('Code wurde gerade verwendet', 409);
+        }
         Relay::json(['ok' => true, 'name' => $row['name']]);
     }
 
@@ -404,9 +408,15 @@ final class Agents
         $user = Auth::require();
         $id = self::agentId($_GET['agent'] ?? null);
         $after = max(0, (int) ($_GET['after'] ?? 0));
-        $wait = ($_GET['wait'] ?? '') === '1';
+        $before = max(0, (int) ($_GET['before'] ?? 0));
+        $wait = ($_GET['wait'] ?? '') === '1' && $before === 0;
         self::userAgent($user, $id);
-        $load = static function () use ($id, $after): array {
+        $load = static function () use ($id, $after, $before): array {
+            if ($before > 0) {  // ältere Ereignisse vor dieser id: "älter laden"
+                return Relay::all('SELECT * FROM (SELECT id, created_at, kind, data FROM events
+                                   WHERE agent_id = ? AND id < ? ORDER BY id DESC LIMIT ' . self::OLDER_LIMIT . ') ORDER BY id',
+                    [$id, $before]);
+            }
             if ($after === 0) {  // erster Aufruf: nur das Ende des Verlaufs
                 return Relay::all('SELECT * FROM (SELECT id, created_at, kind, data FROM events
                                    WHERE agent_id = ? ORDER BY id DESC LIMIT 600) ORDER BY id', [$id]);
@@ -431,9 +441,14 @@ final class Agents
                 }
                 usleep(150_000);
             } while (microtime(true) < $end && !connection_aborted());
+            $first = $rows ? (int) $rows[0]['id'] : 0;
+            // Gibt es ältere Ereignisse als die gelieferten? (für "älter laden" in der Oberfläche)
+            $more = ($before > 0 || $after === 0) && $first > 0
+                && Relay::one('SELECT 1 AS x FROM events WHERE agent_id = ? AND id < ? LIMIT 1', [$id, $first]) !== null;
             Relay::json([
                 'retry' => $rows || $waitSecs > 0.0 ? 0 : self::retryMs(),
                 'agent' => self::row(self::userAgent($user, $id)),
+                'more' => $more,
                 'events' => array_map(static fn (array $r) => [
                     'id' => (int) $r['id'], 'at' => (int) $r['created_at'], 'kind' => $r['kind'],
                     'data' => json_decode($r['data'], true),

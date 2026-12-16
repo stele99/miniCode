@@ -167,6 +167,7 @@ final class Relay
         $path = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
         $method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
 
+        self::securityHeaders();
         if ($path === '/health') {
             self::health();
             return;
@@ -176,7 +177,6 @@ final class Relay
             header('Location: https://' . $host . ($_SERVER['REQUEST_URI'] ?? '/'), true, 301);
             return;
         }
-        self::securityHeaders();
 
         try {
             if (self::pendingMigrations()) {
@@ -266,6 +266,11 @@ final class Relay
         header('X-Frame-Options: DENY');
         // Diktieren braucht das Mikrofon (nur für die eigene Seite)
         header('Permissions-Policy: microphone=(self), camera=(), geolocation=()');
+        header('Cross-Origin-Opener-Policy: same-origin');
+        header('Cross-Origin-Resource-Policy: same-origin');
+        if (self::https()) {  // HSTS nur über HTTPS (nicht im lokalen http-Test)
+            header('Strict-Transport-Security: max-age=15552000');
+        }
     }
 
     private static function notFound(): void
@@ -362,6 +367,7 @@ final class Relay
     <button id="menu-open" type="button" class="icon" aria-label="Einstellungen" title="Einstellungen"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span id="menu-dot" class="dot" hidden></span></button>
     <div id="info" class="info" hidden></div>
   </header>
+  <button id="older" type="button" class="older" hidden>↑ Älter laden</button>
   <div id="log" class="log" aria-live="polite"></div>
   <div class="dock">
     <div id="activity" class="activity" hidden></div>

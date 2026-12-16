@@ -282,6 +282,14 @@ a.button.google { background: var(--text); color: var(--bg); font-weight: 600; }
 .info-row + .info-row { border-top: 1px solid var(--line); padding-top: .45rem; }
 
 /* Verlauf */
+.older {
+  align-self: center;
+  margin: .25rem 0 .1rem;
+  padding: .2rem .8rem;
+  border-radius: 999px;
+  font-size: .78rem;
+  color: var(--dim);
+}
 .log {
   flex: 1;
   overflow-y: auto;

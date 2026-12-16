@@ -3842,8 +3842,10 @@ def remote_setup(cfg: dict) -> None:
     Nutzer bestaetigt ihn in der Oberflaeche (nach der Google-Anmeldung), dann kommt das Token."""
     shown = f" [{cfg['remote_url']}]" if cfg.get("remote_url") else ""
     url = (input(f"Relay-URL{shown}: ").strip() or cfg.get("remote_url") or "").rstrip("/")
-    if not url.startswith(("https://", "http://")):
-        raise HarnessError("Die URL muss mit https:// beginnen.")
+    u = urllib.parse.urlparse(url)
+    local = u.hostname in ("localhost", "127.0.0.1", "::1")
+    if not u.hostname or not (u.scheme == "https" or (u.scheme == "http" and local)):
+        raise HarnessError("Die URL muss mit https:// beginnen (http:// nur fuer localhost).")
     name = f"{os.environ.get('USER') or 'miniCode'}@{socket.gethostname()}"
 
     def post(path: str, body: dict) -> dict:
@@ -3907,6 +3909,7 @@ class Updater:
         self.session = None         # prompt_toolkit-Sitzung zum Aufwecken
         self.thread = None
         self.lock = threading.Lock()
+        self.wakeup = threading.Event()  # kuerzt die Wartezeit (Einstellung /update an|aus geaendert)
 
     @staticmethod
     def source() -> dict | None:
@@ -3939,7 +3942,9 @@ class Updater:
             if cmp.get("status") not in ("ahead", "diverged") or not cmp.get("commits"):
                 return ""
             prefix = src["subdir"].rstrip("/") + "/" if src["subdir"] else ""
-            if prefix and not any(f.get("filename", "").startswith(prefix) for f in cmp.get("files", [])):
+            files = cmp.get("files")
+            # Fehlt "files" (sehr grosse Differenz, GitHub kappt bei 300 Dateien), lieber updaten
+            if prefix and files is not None and not any(f.get("filename", "").startswith(prefix) for f in files):
                 return ""  # nur Server o.ae. geaendert
             return cmp["commits"][-1]["sha"]
         # anderes Git (eigener Server, lokal): neuester Commit des Zweigs
@@ -3965,26 +3970,34 @@ class Updater:
         return f"Neue Version {sha[:7]} (installiert: {self.current[:7]})."
 
     def start(self, cfg: dict) -> None:
-        if not cfg.get("auto_update", True) or self.thread is not None or self.source() is None:
+        if not cfg.get("auto_update", True) or self.source() is None:
             return
+        if self.thread is not None and self.thread.is_alive():
+            self.wakeup.set()  # schlaeft noch (z.B. nach /update aus): aufwachen und neu pruefen
+            return
+        self.wakeup.clear()
         self.thread = threading.Thread(target=self.run, args=(cfg,), daemon=True)
         self.thread.start()
 
     def run(self, cfg: dict) -> None:
-        time.sleep(5)  # Start nicht ausbremsen
-        while cfg.get("auto_update", True):
-            if not self.ready:
-                self.check(cfg)
+        try:
+            self.wakeup.wait(5)  # Start nicht ausbremsen
+            while cfg.get("auto_update", True):
+                self.wakeup.clear()
+                if not self.ready:
+                    self.check(cfg)
+                    if self.ready:
+                        with PRINT_LOCK:
+                            STATUS.clear()
+                            print(color(f"\n⟳ Neue miniCode-Version {self.latest[:7]}: wird installiert, "
+                                        "sobald miniCode wartet.", "cyan"), flush=True)
                 if self.ready:
-                    with PRINT_LOCK:
-                        STATUS.clear()
-                        print(color(f"\n⟳ Neue miniCode-Version {self.latest[:7]}: wird installiert, "
-                                    "sobald miniCode wartet.", "cyan"), flush=True)
-            if self.ready:
-                self.wake()
-                time.sleep(30)  # wird gerade getippt: spaeter nochmal versuchen
-            else:
-                time.sleep(max(float(cfg.get("update_check_hours") or 6), 0.25) * 3600)
+                    self.wake()
+                    self.wakeup.wait(30)  # wird gerade getippt: spaeter nochmal versuchen
+                else:
+                    self.wakeup.wait(max(float(cfg.get("update_check_hours") or 6), 0.25) * 3600)
+        finally:
+            self.thread = None
 
     def wake(self) -> None:
         """Beendet eine leere, wartende Eingabezeile, damit das Update drankommt."""
@@ -4719,6 +4732,14 @@ def make_session(cfg: dict):
                 return
         buf.validate_and_handle()
 
+    @keys.add("c-c")  # Eingabe verwerfen statt miniCode zu beenden (Beenden: Ctrl+D)
+    def _(event):
+        buf = event.current_buffer
+        if buf.text:
+            buf.reset()
+        else:
+            event.app.invalidate()
+
     style = Style.from_dict({
         "prompt": "bold ansicyan",
         "bottom-toolbar": "noreverse ansibrightblack",
@@ -4844,7 +4865,7 @@ def main():
     given = tuple(k for k in ("provider", "model") if getattr(a, k))
     if a.yolo:
         cfg["confirm_bash"] = False
-    if a.timeout:
+    if a.timeout is not None:
         if a.timeout <= 0:
             sys.exit("--timeout muss groesser als 0 sein.")
         cfg["bash_timeout"] = a.timeout
@@ -4944,342 +4965,350 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
         if not line:
             continue
         if line.startswith("/") and "\n" not in line:
-            cmd, *rest = line.split()
-            names = [n for n, _, _ in COMMANDS]
-            if cmd not in names + ["/quit"]:  # eindeutiger Anfang genuegt: /eff high
-                hits = [n for n in names if n.startswith(cmd)]
-                cmd = hits[0] if len(hits) == 1 else cmd
-            arg = rest[0] if rest else None
-            if REMOTE is not None:
-                if REMOTE.from_phone and cmd in TERMINAL_ONLY:
-                    print(color(f"{cmd} geht nur am Terminal.", "yellow"))
-                    continue
-                REMOTE.emit("prompt", text=line)
-                REMOTE.busy = True
-                REMOTE.state(cfg, agent)
-            if cmd in ("/exit", "/quit"):
-                return
-            elif cmd == "/model":
-                try:
-                    name = arg or choose_model(cfg, cfg["provider"], cfg["model"])
-                except (EOFError, KeyboardInterrupt):
-                    print()
-                    continue
-                if not name:
-                    continue
-                cfg["model"] = name  # Verlauf bleibt erhalten
-                agent.backend.set_model(name)
-            elif cmd == "/bild":
-                try:
-                    paths = shlex.split(line)[1:]
-                except ValueError:
-                    paths = rest
-                if paths in (["weg"], ["-"]):
-                    PENDING_IMAGES.clear()
-                    print(color("Angehängte Bilder entfernt.", "dim"))
-                    continue
-                for path in paths:
-                    if len(PENDING_IMAGES) >= MAX_IMAGES:
-                        print(color(f"Höchstens {MAX_IMAGES} Bilder je Eingabe.", "yellow"))
-                        break
+            try:
+                cmd, *rest = line.split()
+                names = [n for n, _, _ in COMMANDS]
+                if cmd not in names + ["/quit"]:  # eindeutiger Anfang genuegt: /eff high
+                    hits = [n for n in names if n.startswith(cmd)]
+                    cmd = hits[0] if len(hits) == 1 else cmd
+                arg = rest[0] if rest else None
+                if REMOTE is not None:
+                    if REMOTE.from_phone and cmd in TERMINAL_ONLY:
+                        print(color(f"{cmd} geht nur am Terminal.", "yellow"))
+                        continue
+                    REMOTE.emit("prompt", text=line)
+                    REMOTE.busy = True
+                    REMOTE.state(cfg, agent)
+                if cmd in ("/exit", "/quit"):
+                    return
+                elif cmd == "/model":
                     try:
-                        img = image_from_file(path)
+                        name = arg or choose_model(cfg, cfg["provider"], cfg["model"])
+                    except (EOFError, KeyboardInterrupt):
+                        print()
+                        continue
+                    if not name:
+                        continue
+                    cfg["model"] = name  # Verlauf bleibt erhalten
+                    agent.backend.set_model(name)
+                elif cmd == "/bild":
+                    try:
+                        paths = shlex.split(line)[1:]
+                    except ValueError:
+                        paths = rest
+                    if paths in (["weg"], ["-"]):
+                        PENDING_IMAGES.clear()
+                        print(color("Angehängte Bilder entfernt.", "dim"))
+                        continue
+                    for path in paths:
+                        if len(PENDING_IMAGES) >= MAX_IMAGES:
+                            print(color(f"Höchstens {MAX_IMAGES} Bilder je Eingabe.", "yellow"))
+                            break
+                        try:
+                            img = image_from_file(path)
+                        except HarnessError as e:
+                            print(color(f"✗ {e}", "red"))
+                            continue
+                        PENDING_IMAGES.append(img)
+                        size = f" ({img['w']}×{img['h']})" if img["w"] else ""
+                        print(color(f"📎 {img['name']}{size} angehängt · geht mit der nächsten Eingabe mit", "dim"))
+                    if not paths:
+                        names = [it.get("name") or (it.get("relay") or {}).get("name") or "Bild" for it in PENDING_IMAGES]
+                        print(color(f"📎 {', '.join(names)} · /bild weg entfernt sie" if names
+                                    else "/bild <pfad …> hängt Bilder an die nächste Eingabe (Datei hierher ziehen fügt den Pfad ein)", "dim"))
+                    prune_images()
+                    continue
+                elif cmd == "/effort" and arg in EFFORTS:
+                    cfg["effort"] = arg
+                    agent.backend.set_effort(arg)
+                elif cmd == "/connect":
+                    backup = json.dumps(cfg)
+                    try:
+                        connect(cfg, arg)
+                        agent = same_session(Agent(cfg), agent)
+                    except (HarnessError, EOFError, KeyboardInterrupt) as e:
+                        cfg.clear()
+                        cfg.update(json.loads(backup))
+                        agent.cfg = cfg
+                        print(color(f"\n✗ {'abgebrochen' if isinstance(e, EOFError) else describe(e)}", "red"))
+                        continue
+                    print(color("(neues Gespraech)", "dim"))
+                elif cmd == "/provider" and arg in provider_names(cfg):
+                    # Nachrichtenformate sind providerspezifisch -> neues Gespraech
+                    try:
+                        agent = same_session(Agent({**cfg, "provider": arg}), agent)
+                    except HarnessError as e:
+                        print(color(f"{e} Mit /connect {arg} einrichten.", "red"))
+                        continue
+                    cfg["provider"] = arg
+                    agent.cfg = cfg
+                    if hasattr(agent.backend, "cfg"):
+                        agent.backend.cfg = cfg
+                    print(color("(neues Gespräch)", "dim"))
+                    listed = fetch_models(cfg, arg)
+                    if listed and cfg["model"] not in listed:  # altes Modell gibt es hier nicht
+                        try:
+                            name = choose_model(cfg, arg)
+                        except (EOFError, KeyboardInterrupt):
+                            name = ""
+                            print()
+                        if name:
+                            cfg["model"] = name
+                            agent.backend.set_model(name)
+                        else:
+                            print(color(f"Modell '{cfg['model']}' bleibt gesetzt; /model wählt eines.", "yellow"))
+                    elif not listed:
+                        print(color("Modellname ggf. mit /model anpassen.", "dim"))
+                elif cmd == "/sub" and arg and (len(rest) < 2 or rest[1] in EFFORTS):
+                    cfg["subagent_model"] = None if arg == "-" else arg
+                    if len(rest) > 1:
+                        cfg["subagent_effort"] = rest[1]
+                elif cmd == "/yolo":
+                    cfg["confirm_bash"] = not cfg["confirm_bash"]
+                elif cmd == "/status":
+                    pass
+                elif cmd == "/guard":
+                    model = rest[1] if len(rest) > 1 else None
+                    if arg in ("an", "aus"):
+                        cfg["guard"] = arg == "an"
+                    elif arg == "decision":
+                        cfg.update(guard=True, guard_provider="decision", guard_model=model or "decision-1")
+                    elif arg in provider_names(cfg):
+                        # ohne Modellangabe: das laufende Modell, wenn es zum selben Anbieter gehoert
+                        model = model or (cfg["model"] if arg == cfg["provider"] else None)
+                        if not model:
+                            print(color(f"Modell angeben: /guard {arg} <modell>", "red"))
+                            continue
+                        cfg.update(guard=True, guard_provider=arg, guard_model=model)
+                    elif arg:
+                        print(color("/guard an | aus | decision [deployment] | <anbieter> [modell]", "red"))
+                        continue
+                    if arg:
+                        for key in ("guard", "guard_provider", "guard_model"):
+                            save_setting(key, cfg[key])
+                        why = guard_missing(cfg) if cfg["guard"] else None
+                        if why:
+                            print(color(f"⚠ {why}: miniCode fragt bei jedem Befehl nach.", "yellow"))
+                        GUARD_SAFE.clear()
+                        agent.system = agent.build_system()  # der Prompt nennt die Pruefung
+                    state = guard_name(cfg) if cfg.get("guard", True) else "aus"
+                    print(color(f"Sicherheitsprüfung: {state}", "dim"))
+                    continue
+                elif cmd == "/browser":
+                    if arg == "install":
+                        if install_browser() and cfg.get("browser_install_declined"):
+                            cfg["browser_install_declined"] = False
+                            save_setting("browser_install_declined", False)
+                        agent.system = agent.build_system()  # der Prompt nennt die Browser
+                    elif arg:
+                        print(color("/browser [install]", "red"))
+                    else:
+                        print(browser_status())
+                    continue
+                elif cmd == "/update":
+                    if arg in ("an", "aus"):
+                        cfg["auto_update"] = arg == "an"
+                        save_setting("auto_update", cfg["auto_update"])
+                        if arg == "aus":
+                            UPDATE.ready = False  # ein schon gefundenes Update nicht einspielen
+                        UPDATE.wakeup.set()       # wartenden Pruef-Thread aufwecken (aus oder neu starten)
+                        print(color(f"Automatische Updates: {arg}", "dim"))
+                        if arg == "an":
+                            UPDATE.start(cfg)
+                        continue
+                    if arg:
+                        print(color("/update [an | aus]", "red"))
+                        continue
+                    print(color(UPDATE.check(cfg, force=True), "dim"))
+                    if UPDATE.ready:
+                        apply_update(cfg, agent)
+                    continue
+                elif cmd == "/remote":
+                    try:
+                        if arg == "setup":
+                            remote_stop()
+                            remote_setup(cfg)
+                            arg = "an"
+                        if arg == "an" and remote_start(cfg, session, agent):
+                            cfg["remote"] = True
+                            save_setting("remote", True)
+                            REMOTE.state(cfg, agent)
+                        elif arg == "aus":
+                            remote_stop()
+                            cfg["remote"] = False
+                            save_setting("remote", False)
+                        elif arg not in (None, "an"):
+                            print(color("/remote [an | aus | setup]", "red"))
+                            continue
+                    except (HarnessError, EOFError, KeyboardInterrupt) as e:
+                        print(color(f"\n✗ {'abgebrochen' if not isinstance(e, HarnessError) else e}", "red"))
+                        continue
+                    print(color(remote_line(cfg), "dim"))
+                    continue
+                elif cmd == "/timeout" and arg and arg.replace(".", "", 1).isdigit() and float(arg) > 0:
+                    cfg["bash_timeout"] = float(arg)
+                    agent.system = agent.build_system()  # das Limit steht im System-Prompt
+                elif cmd == "/context":
+                    tokens = parse_tokens(arg) if arg else None
+                    if arg and tokens is None:
+                        print(color("Angabe wie 200000, 200k oder 1m; 0 = wieder automatisch.", "red"))
+                        continue
+                    if arg:
+                        windows = cfg.setdefault("context_windows", {})
+                        if tokens:
+                            windows[agent.backend.model] = tokens
+                        else:
+                            windows.pop(agent.backend.model, None)
+                        save_setting("context_windows", windows)
+                    print(color(context_line(agent, detail=True), "dim"))
+                    continue
+                elif cmd == "/compact":
+                    try:
+                        if not agent.compact(Turn()):
+                            print(color("Nichts zusammenzufassen.", "dim"))
+                    except (KeyboardInterrupt, Exception) as e:
+                        STATUS.reset()
+                        print(color(f"\n✗ {describe(e)}", "red"))
+                    continue
+                elif cmd == "/memory":
+                    for scope in ("global", "project"):
+                        print(color(f"[{scope}] {memory_file(scope)}", "dim"))
+                        print(run_memory({"action": "list", "scope": scope}))
+                    continue
+                elif cmd == "/save":
+                    save_config(cfg)
+                    print(color(f"gespeichert: {CONFIG_PATH}", "dim"))
+                    continue
+                elif cmd == "/clear":
+                    agent = same_session(Agent(cfg), agent)
+                    print(color("(neues Gespraech)", "dim"))
+                elif cmd == "/resume":
+                    found = load_sessions()
+                    if not found:
+                        print(color("Keine gespeicherte Sitzung in diesem Verzeichnis.", "yellow"))
+                        continue
+                    try:
+                        data = choose_session(found, arg)
+                    except (EOFError, KeyboardInterrupt):
+                        print()
+                        continue
+                    if not data:
+                        print(color(f"/resume [1-{len(found)}]", "red"))
+                        continue
+                    try:
+                        agent = same_session(resume_session(cfg, data), agent)
                     except HarnessError as e:
                         print(color(f"✗ {e}", "red"))
                         continue
-                    PENDING_IMAGES.append(img)
-                    size = f" ({img['w']}×{img['h']})" if img["w"] else ""
-                    print(color(f"📎 {img['name']}{size} angehängt · geht mit der nächsten Eingabe mit", "dim"))
-                if not paths:
-                    names = [it.get("name") or (it.get("relay") or {}).get("name") or "Bild" for it in PENDING_IMAGES]
-                    print(color(f"📎 {', '.join(names)} · /bild weg entfernt sie" if names
-                                else "/bild <pfad …> hängt Bilder an die nächste Eingabe (Datei hierher ziehen fügt den Pfad ein)", "dim"))
-                prune_images()
-                continue
-            elif cmd == "/effort" and arg in EFFORTS:
-                cfg["effort"] = arg
-                agent.backend.set_effort(arg)
-            elif cmd == "/connect":
-                backup = json.dumps(cfg)
-                try:
-                    connect(cfg, arg)
-                    agent = same_session(Agent(cfg), agent)
-                except (HarnessError, EOFError, KeyboardInterrupt) as e:
-                    cfg.clear()
-                    cfg.update(json.loads(backup))
-                    agent.cfg = cfg
-                    print(color(f"\n✗ {'abgebrochen' if isinstance(e, EOFError) else describe(e)}", "red"))
+                    show_resumed(data, agent)
                     continue
-                print(color("(neues Gespraech)", "dim"))
-            elif cmd == "/provider" and arg in provider_names(cfg):
-                # Nachrichtenformate sind providerspezifisch -> neues Gespraech
-                try:
-                    agent = same_session(Agent({**cfg, "provider": arg}), agent)
-                except HarnessError as e:
-                    print(color(f"{e} Mit /connect {arg} einrichten.", "red"))
-                    continue
-                cfg["provider"] = arg
-                agent.cfg = cfg
-                if hasattr(agent.backend, "cfg"):
-                    agent.backend.cfg = cfg
-                print(color("(neues Gespräch)", "dim"))
-                listed = fetch_models(cfg, arg)
-                if listed and cfg["model"] not in listed:  # altes Modell gibt es hier nicht
-                    try:
-                        name = choose_model(cfg, arg)
-                    except (EOFError, KeyboardInterrupt):
-                        name = ""
-                        print()
-                    if name:
-                        cfg["model"] = name
-                        agent.backend.set_model(name)
-                    else:
-                        print(color(f"Modell '{cfg['model']}' bleibt gesetzt; /model wählt eines.", "yellow"))
-                elif not listed:
-                    print(color("Modellname ggf. mit /model anpassen.", "dim"))
-            elif cmd == "/sub" and arg and (len(rest) < 2 or rest[1] in EFFORTS):
-                cfg["subagent_model"] = None if arg == "-" else arg
-                if len(rest) > 1:
-                    cfg["subagent_effort"] = rest[1]
-            elif cmd == "/yolo":
-                cfg["confirm_bash"] = not cfg["confirm_bash"]
-            elif cmd == "/status":
-                pass
-            elif cmd == "/guard":
-                model = rest[1] if len(rest) > 1 else None
-                if arg in ("an", "aus"):
-                    cfg["guard"] = arg == "an"
-                elif arg == "decision":
-                    cfg.update(guard=True, guard_provider="decision", guard_model=model or "decision-1")
-                elif arg in provider_names(cfg):
-                    # ohne Modellangabe: das laufende Modell, wenn es zum selben Anbieter gehoert
-                    model = model or (cfg["model"] if arg == cfg["provider"] else None)
-                    if not model:
-                        print(color(f"Modell angeben: /guard {arg} <modell>", "red"))
-                        continue
-                    cfg.update(guard=True, guard_provider=arg, guard_model=model)
-                elif arg:
-                    print(color("/guard an | aus | decision [deployment] | <anbieter> [modell]", "red"))
-                    continue
-                if arg:
-                    for key in ("guard", "guard_provider", "guard_model"):
-                        save_setting(key, cfg[key])
-                    why = guard_missing(cfg) if cfg["guard"] else None
-                    if why:
-                        print(color(f"⚠ {why}: miniCode fragt bei jedem Befehl nach.", "yellow"))
-                    GUARD_SAFE.clear()
-                    agent.system = agent.build_system()  # der Prompt nennt die Pruefung
-                state = guard_name(cfg) if cfg.get("guard", True) else "aus"
-                print(color(f"Sicherheitsprüfung: {state}", "dim"))
-                continue
-            elif cmd == "/browser":
-                if arg == "install":
-                    if install_browser() and cfg.get("browser_install_declined"):
-                        cfg["browser_install_declined"] = False
-                        save_setting("browser_install_declined", False)
-                    agent.system = agent.build_system()  # der Prompt nennt die Browser
-                elif arg:
-                    print(color("/browser [install]", "red"))
-                else:
-                    print(browser_status())
-                continue
-            elif cmd == "/update":
-                if arg in ("an", "aus"):
-                    cfg["auto_update"] = arg == "an"
-                    save_setting("auto_update", cfg["auto_update"])
-                    print(color(f"Automatische Updates: {arg}", "dim"))
-                    if arg == "an":
-                        UPDATE.start(cfg)
-                    continue
-                if arg:
-                    print(color("/update [an | aus]", "red"))
-                    continue
-                print(color(UPDATE.check(cfg, force=True), "dim"))
-                if UPDATE.ready:
-                    apply_update(cfg, agent)
-                continue
-            elif cmd == "/remote":
-                try:
-                    if arg == "setup":
-                        remote_stop()
-                        remote_setup(cfg)
-                        arg = "an"
-                    if arg == "an" and remote_start(cfg, session, agent):
-                        cfg["remote"] = True
-                        save_setting("remote", True)
-                        REMOTE.state(cfg, agent)
-                    elif arg == "aus":
-                        remote_stop()
-                        cfg["remote"] = False
-                        save_setting("remote", False)
-                    elif arg not in (None, "an"):
-                        print(color("/remote [an | aus | setup]", "red"))
-                        continue
-                except (HarnessError, EOFError, KeyboardInterrupt) as e:
-                    print(color(f"\n✗ {'abgebrochen' if not isinstance(e, HarnessError) else e}", "red"))
-                    continue
-                print(color(remote_line(cfg), "dim"))
-                continue
-            elif cmd == "/timeout" and arg and arg.replace(".", "", 1).isdigit() and float(arg) > 0:
-                cfg["bash_timeout"] = float(arg)
-                agent.system = agent.build_system()  # das Limit steht im System-Prompt
-            elif cmd == "/context":
-                tokens = parse_tokens(arg) if arg else None
-                if arg and tokens is None:
-                    print(color("Angabe wie 200000, 200k oder 1m; 0 = wieder automatisch.", "red"))
-                    continue
-                if arg:
-                    windows = cfg.setdefault("context_windows", {})
-                    if tokens:
-                        windows[agent.backend.model] = tokens
-                    else:
-                        windows.pop(agent.backend.model, None)
-                    save_setting("context_windows", windows)
-                print(color(context_line(agent, detail=True), "dim"))
-                continue
-            elif cmd == "/compact":
-                try:
-                    if not agent.compact(Turn()):
-                        print(color("Nichts zusammenzufassen.", "dim"))
-                except (KeyboardInterrupt, Exception) as e:
-                    STATUS.reset()
-                    print(color(f"\n✗ {describe(e)}", "red"))
-                continue
-            elif cmd == "/memory":
-                for scope in ("global", "project"):
-                    print(color(f"[{scope}] {memory_file(scope)}", "dim"))
-                    print(run_memory({"action": "list", "scope": scope}))
-                continue
-            elif cmd == "/save":
-                save_config(cfg)
-                print(color(f"gespeichert: {CONFIG_PATH}", "dim"))
-                continue
-            elif cmd == "/clear":
-                agent = same_session(Agent(cfg), agent)
-                print(color("(neues Gespraech)", "dim"))
-            elif cmd == "/resume":
-                found = load_sessions()
-                if not found:
-                    print(color("Keine gespeicherte Sitzung in diesem Verzeichnis.", "yellow"))
-                    continue
-                try:
-                    data = choose_session(found, arg)
-                except (EOFError, KeyboardInterrupt):
-                    print()
-                    continue
-                if not data:
-                    print(color(f"/resume [1-{len(found)}]", "red"))
-                    continue
-                try:
-                    agent = same_session(resume_session(cfg, data), agent)
-                except HarnessError as e:
-                    print(color(f"✗ {e}", "red"))
-                    continue
-                show_resumed(data, agent)
-                continue
-            elif cmd == "/sessions":
-                found = root_sessions(agent)
-                choice = line.split(None, 1)[1].strip() if arg else ""
-                if not choice:
-                    print_sessions(found, agent)
-                    if len(found) < 2:
-                        print(color("Nur diese Session. /neu [ordner] [name] legt eine an.", "dim"))
-                        continue
-                    labels = [f"{'● ' if e['id'] == agent.remote_id else ''}{session_title(e)} · {session_folder(e)}"
-                              for e in found]
-                    try:
-                        choice = ask_line("Session [Nummer] (Enter = bleiben): ",
-                                          {"type": "ask", "title": "Session wechseln", "options": labels,
-                                           "layout": "list"})
-                    except (EOFError, KeyboardInterrupt):
-                        print()
-                        continue
+                elif cmd == "/sessions":
+                    found = root_sessions(agent)
+                    choice = line.split(None, 1)[1].strip() if arg else ""
                     if not choice:
+                        print_sessions(found, agent)
+                        if len(found) < 2:
+                            print(color("Nur diese Session. /neu [ordner] [name] legt eine an.", "dim"))
+                            continue
+                        labels = [f"{'● ' if e['id'] == agent.remote_id else ''}{session_title(e)} · {session_folder(e)}"
+                                  for e in found]
+                        try:
+                            choice = ask_line("Session [Nummer] (Enter = bleiben): ",
+                                              {"type": "ask", "title": "Session wechseln", "options": labels,
+                                               "layout": "list"})
+                        except (EOFError, KeyboardInterrupt):
+                            print()
+                            continue
+                        if not choice:
+                            continue
+                    entry = find_session(found, choice)
+                    if entry is None:
+                        print(color(f"Keine Session '{choice}' · /sessions zeigt die Liste.", "red"))
                         continue
-                entry = find_session(found, choice)
-                if entry is None:
-                    print(color(f"Keine Session '{choice}' · /sessions zeigt die Liste.", "red"))
-                    continue
-                if entry["id"] == agent.remote_id:
-                    print(color(f"{session_title(entry)} ist schon aktiv.", "dim"))
-                    continue
-                try:
-                    agent = switch_session(cfg, agent, entry)
-                except HarnessError as e:
-                    print(color(f"✗ {e}", "red"))
-                    continue
-                n = len(session_prompts({"messages": agent.backend.messages}))
-                print(color(f"⇄ Session {session_title(entry)} · {tilde(os.getcwd())}"
-                            + (f" · {n} {'Eingabe' if n == 1 else 'Eingaben'}" if n else " · neu"), "cyan"))
-                if agent.backend.used:
-                    print(color(context_line(agent), "dim"))
-                continue
-            elif cmd == "/neu":
-                try:
-                    args = shlex.split(line)[1:]
-                except ValueError:
-                    args = rest
-                try:
-                    agent = new_session(cfg, agent, args)
-                except HarnessError as e:
-                    print(color(f"✗ {e}", "red"))
-                    continue
-                print(color(f"✚ Neue Session {agent.name} · {tilde(os.getcwd())}", "cyan"))
-                continue
-            elif cmd == "/name":
-                text = line.split(None, 1)[1].strip() if arg else ""
-                target = None
-                if text.startswith("@"):
-                    sid, _, text = text.partition(" ")
-                    target = find_session(root_sessions(agent), sid)
-                    if target is None:
-                        print(color(f"Keine Session {sid}.", "red"))
+                    if entry["id"] == agent.remote_id:
+                        print(color(f"{session_title(entry)} ist schon aktiv.", "dim"))
                         continue
-                    if open_elsewhere(target["id"]):
-                        print(color(f"{session_title(target)} ist in einer anderen Instanz geöffnet; dort umbenennen.", "yellow"))
-                        continue
-                    text = text.strip()
-                text = " ".join(text.split())[:80]
-                if not text:
-                    print(color(f"Session: {session_title({'name': agent.name, 'cwd': os.getcwd()})} · /name <text> benennt sie", "dim"))
-                    continue
-                if target is None or target["id"] == agent.remote_id:
-                    agent.name = text
-                    register_session(agent, touch=False)
-                else:
                     try:
-                        index_change(lambda es: [{**e, "name": text} if e["id"] == target["id"] else e for e in es])
+                        agent = switch_session(cfg, agent, entry)
+                    except HarnessError as e:
+                        print(color(f"✗ {e}", "red"))
+                        continue
+                    n = len(session_prompts({"messages": agent.backend.messages}))
+                    print(color(f"⇄ Session {session_title(entry)} · {tilde(os.getcwd())}"
+                                + (f" · {n} {'Eingabe' if n == 1 else 'Eingaben'}" if n else " · neu"), "cyan"))
+                    if agent.backend.used:
+                        print(color(context_line(agent), "dim"))
+                    continue
+                elif cmd == "/neu":
+                    try:
+                        args = shlex.split(line)[1:]
+                    except ValueError:
+                        args = rest
+                    try:
+                        agent = new_session(cfg, agent, args)
+                    except HarnessError as e:
+                        print(color(f"✗ {e}", "red"))
+                        continue
+                    print(color(f"✚ Neue Session {agent.name} · {tilde(os.getcwd())}", "cyan"))
+                    continue
+                elif cmd == "/name":
+                    text = line.split(None, 1)[1].strip() if arg else ""
+                    target = None
+                    if text.startswith("@"):
+                        sid, _, text = text.partition(" ")
+                        target = find_session(root_sessions(agent), sid)
+                        if target is None:
+                            print(color(f"Keine Session {sid}.", "red"))
+                            continue
+                        if open_elsewhere(target["id"]):
+                            print(color(f"{session_title(target)} ist in einer anderen Instanz geöffnet; dort umbenennen.", "yellow"))
+                            continue
+                        text = text.strip()
+                    text = " ".join(text.split())[:80]
+                    if not text:
+                        print(color(f"Session: {session_title({'name': agent.name, 'cwd': os.getcwd()})} · /name <text> benennt sie", "dim"))
+                        continue
+                    if target is None or target["id"] == agent.remote_id:
+                        agent.name = text
+                        register_session(agent, touch=False)
+                    else:
+                        try:
+                            index_change(lambda es: [{**e, "name": text} if e["id"] == target["id"] else e for e in es])
+                        except OSError as e:
+                            print(color(f"✗ {describe(e)}", "red"))
+                            continue
+                    print(color(f"✎ Session heißt jetzt {text}", "dim"))
+                elif cmd == "/schliessen":
+                    found = root_sessions(agent)
+                    choice = line.split(None, 1)[1].strip() if arg else ""
+                    entry = find_session(found, choice) if choice else None
+                    if entry is None:
+                        print_sessions(found, agent)
+                        print(color("/schliessen <nr|name> nimmt eine Session aus der Liste.", "dim"))
+                        continue
+                    if entry["id"] == agent.remote_id:
+                        print(color("Die aktive Session lässt sich nicht schließen; erst mit /sessions wechseln.", "yellow"))
+                        continue
+                    if open_elsewhere(entry["id"]):
+                        print(color(f"{session_title(entry)} ist in einer anderen Instanz geöffnet.", "yellow"))
+                        continue
+                    try:
+                        index_change(lambda es: [e for e in es if e["id"] != entry["id"]])
                     except OSError as e:
                         print(color(f"✗ {describe(e)}", "red"))
                         continue
-                print(color(f"✎ Session heißt jetzt {text}", "dim"))
-            elif cmd == "/schliessen":
-                found = root_sessions(agent)
-                choice = line.split(None, 1)[1].strip() if arg else ""
-                entry = find_session(found, choice) if choice else None
-                if entry is None:
-                    print_sessions(found, agent)
-                    print(color("/schliessen <nr|name> nimmt eine Session aus der Liste.", "dim"))
+                    print(color(f"Session {session_title(entry)} aus der Liste genommen"
+                                f" (Gespräch bleibt unter {tilde(entry['cwd'])}/.minicode).", "dim"))
+                else:
+                    print(HELP)
                     continue
-                if entry["id"] == agent.remote_id:
-                    print(color("Die aktive Session lässt sich nicht schließen; erst mit /sessions wechseln.", "yellow"))
-                    continue
-                if open_elsewhere(entry["id"]):
-                    print(color(f"{session_title(entry)} ist in einer anderen Instanz geöffnet.", "yellow"))
-                    continue
-                try:
-                    index_change(lambda es: [e for e in es if e["id"] != entry["id"]])
-                except OSError as e:
-                    print(color(f"✗ {describe(e)}", "red"))
-                    continue
-                print(color(f"Session {session_title(entry)} aus der Liste genommen"
-                            f" (Gespräch bleibt unter {tilde(entry['cwd'])}/.minicode).", "dim"))
-            else:
-                print(HELP)
+                if session is None or cmd == "/status":  # sonst zeigt es die Fusszeile der Eingabe
+                    print(color(status(cfg, agent, full=cmd == "/status"), "dim"))
                 continue
-            if session is None or cmd == "/status":  # sonst zeigt es die Fusszeile der Eingabe
-                print(color(status(cfg, agent, full=cmd == "/status"), "dim"))
-            continue
+            except (KeyboardInterrupt, Exception) as e:
+                STATUS.reset()
+                print(color(f"\n✗ {describe(e)}", "red"))
+                continue
         images = take_images()
         if images and not (REMOTE is not None and REMOTE.from_phone):
             print(color("  📎 " + ", ".join(img["name"] for img in images), "dim"))

@@ -17,8 +17,13 @@ const state = {
   activity: [],        // was in miniCode gerade läuft: [{text, start (ms)}]
   attachments: [],     // Bilder für die nächste Anweisung: {file, url, status, id, name, error}
   imageWaits: {},      // angeforderte Bilder aus dem Verlauf: req -> resolve
+  events: [],          // geladene Ereignisse (für "älter laden" und Neuaufbau des Verlaufs)
+  firstId: 0,          // älteste geladene Ereignis-id
+  more: false,         // gibt es noch ältere Ereignisse?
+  olderBusy: false,
 };
 const MAX_LOG_NODES = 1500;
+const MAX_EVENTS = 3000;   // Ereignisse im Speicher (der Verlauf im DOM ist zusätzlich begrenzt)
 
 class AuthError extends Error {}
 
@@ -75,6 +80,7 @@ $('logout').addEventListener('click', () => { if (confirm('Abmelden?')) logout()
 $('pending-logout').addEventListener('click', logout);
 
 let bootRetry = null;
+let pendingRetry = null;
 window.addEventListener('online', () => { if (!state.me) boot(); });
 
 async function boot() {
@@ -108,9 +114,14 @@ async function boot() {
     $('pending-email').textContent = u.email;
     $('pending-text').textContent = u.status === 'blocked'
       ? 'Dieser Zugang ist gesperrt.'
-      : 'Dein Zugang wartet auf die Freigabe durch einen Admin. Lade die Seite danach neu.';
+      : 'Dein Zugang wartet auf die Freigabe durch einen Admin.';
+    // Alle 10 s selbst nachfragen: die Freigabe wird dann ohne Neuladen bemerkt
+    clearTimeout(pendingRetry);
+    pendingRetry = setTimeout(boot, 10000);
     return;
   }
+  clearTimeout(pendingRetry);
+  pendingRetry = null;
   $('me').textContent = u.name || u.email;
   $('me').title = u.email;
   $('avatar').textContent = (u.name || u.email || '?').trim().charAt(0).toUpperCase();
@@ -178,11 +189,13 @@ function selectAgent(id) {
   state.agent = id;
   localStorage.setItem('mc-agent', id);
   stopPolling();
-  Object.assign(state, { after: 0, info: null, question: null, outNode: null, md: null, asked: {}, online: true, activity: [] });
+  Object.assign(state, { after: 0, info: null, question: null, outNode: null, md: null, asked: {}, online: true,
+    activity: [], events: [], firstId: 0, more: false, olderBusy: false });
   $('log').replaceChildren();
   renderQuestion();
   renderActivity();
   updateSend();
+  renderOlder();
   if (id) pollEvents();
 }
 
@@ -198,21 +211,46 @@ async function pollEvents() {
   state.poll = ctrl;
   const agent = state.agent;
   let delay = 1000;
+  let idle = 0;
   while (!ctrl.signal.aborted && agent === state.agent) {
     try {
       const initial = state.after === 0;
       const data = await api('GET', `/events?agent=${agent}&after=${state.after}&wait=${initial ? 0 : 1}`, undefined, ctrl.signal);
       if (ctrl.signal.aborted) return;
       state.replaying = initial;   // Verlauf nachladen: einem alten Session-Wechsel nicht folgen
+      if (initial) {
+        state.events = [];
+        state.firstId = 0;
+        state.more = false;
+      }
       for (const ev of data.events) {
         state.after = Math.max(state.after, ev.id);
+        state.events.push(ev);
         apply(ev);
       }
+      if (state.events.length > MAX_EVENTS) {
+        state.events.splice(0, state.events.length - MAX_EVENTS);
+        state.firstId = state.events[0].id;
+        state.more = true;   // die abgeschnittenen gibt es weiterhin im Relay
+      }
+      if (initial) {
+        if (data.events.length && !state.firstId) state.firstId = data.events[0].id;
+        state.more = !!data.more;
+      }
       updateAgent(data.agent);
-      if (initial) scrollDown(true);
+      if (initial && data.events.length) scrollDown(true);
+      renderOlder();
       delay = 1000;
-      // Das Relay antwortet sofort (keine PHP-Threads blockieren) und nennt den Abstand bis zur nächsten Frage
-      if (!data.events.length) await sleep(data.retry || (initial ? 1500 : 0));
+      if (data.events.length) {
+        idle = 0;
+      } else if (data.agent && data.agent.online === false) {
+        // Getrennte Instanz: selten nachfragen statt dauerhaft alle 0,4 s (Akku und Last)
+        await sleep(Math.max(8000, data.retry || 0));
+      } else if (data.retry) {
+        // Das Relay antwortet sofort und nennt den Mindestabstand; im Leerlauf langsamer werden
+        idle = Math.min(idle + 1, 4);
+        await sleep(Math.min(data.retry * 2 ** idle, 2000));
+      }
     } catch (e) {
       if (ctrl.signal.aborted) return;
       if (handleError(e)) return;
@@ -222,6 +260,53 @@ async function pollEvents() {
     }
   }
 }
+
+// ------------------------------------------------------------------ Verlauf: ältere Ereignisse nachladen
+
+function renderOlder() {
+  $('older').hidden = !(state.more && state.firstId > 0);
+}
+
+/** Baut den Verlauf aus state.events neu auf (nachdem ältere Ereignisse dazugekommen sind). */
+function rebuildLog() {
+  $('log').replaceChildren();
+  Object.assign(state, { question: null, asked: {}, activity: [], outNode: null, md: null, outTool: undefined });
+  state.replaying = true;
+  try {
+    for (const ev of state.events) apply(ev);
+  } finally {
+    state.replaying = false;
+  }
+  renderQuestion();
+  renderActivity();
+}
+
+async function loadOlder() {
+  if (state.olderBusy || !state.firstId || !state.agent) return;
+  state.olderBusy = true;
+  $('older').disabled = true;
+  try {
+    const agent = state.agent;
+    const data = await api('GET', `/events?agent=${agent}&before=${state.firstId}&wait=0`);
+    if (agent !== state.agent) return;
+    const log = $('log');
+    const fromBottom = log.scrollHeight - log.scrollTop;   // Abstand zum Ende bleibt beim Einfügen oben
+    if (data.events.length) {
+      state.events = data.events.concat(state.events);
+      state.firstId = data.events[0].id;
+      rebuildLog();
+      log.scrollTop = Math.max(0, log.scrollHeight - fromBottom);
+    }
+    state.more = !!data.more;
+    renderOlder();
+  } catch (e) {
+    if (!handleError(e)) alert(e.message);
+  } finally {
+    state.olderBusy = false;
+    $('older').disabled = false;
+  }
+}
+$('older').addEventListener('click', loadOlder);
 
 function nearBottom() {
   const log = $('log');

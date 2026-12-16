@@ -398,7 +398,10 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
   ein paar Millisekunden einen PHP-Thread; mit Long-Polling (eine Anfrage wartet bis zu 20 s auf
   Neues) standen bei wenigen Threads alle anderen Anfragen sekundenlang an. Wer dem Container
   genug Threads gibt (`FRANKENPHP_CONFIG=num_threads 32`), kann mit `RELAY_WAIT_SECONDS=20` wieder
-  Long-Polling einschalten. Tabs im Hintergrund fragen nicht nach.
+  Long-Polling einschalten. Tabs im Hintergrund fragen nicht nach. Ist die gewählte Instanz getrennt,
+  fragt die Oberfläche nur noch alle 8 s; im Leerlauf wächst der Abstand bis auf 2 s.
+- Der Verlauf zeigt zuerst die letzten 600 Ereignisse. Gibt es ältere, steht über dem Verlauf
+  **↑ Älter laden** (je 300 weitere); die Scrollposition bleibt dabei erhalten.
 - miniCode hält dauerhafte Verbindungen zum Relay offen (DNS und TLS nur einmal) und probiert beim
   Verbinden IPv6 und IPv4 mit kurzem Zeitlimit durch. `/remote` zeigt, wie lange eine Anfrage ans
   Relay im Mittel dauert.
@@ -414,6 +417,7 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
 - Angemeldet wird mit Google. Wer in `ADMIN_EMAILS` steht, ist sofort freigeschaltet.
 - Alle anderen landen nach der ersten Anmeldung auf einer Warteseite. Ein Admin sieht sie in den
   Einstellungen (Zahnrad oben rechts, Punkt bei Wartenden) unter **Nutzer** und kann sie **freigeben** oder **sperren**.
+  Die Warteseite fragt selbst alle 10 s nach und wechselt nach der Freigabe ohne Neuladen in die Oberfläche.
 - Sperren beendet die Sitzungen des Nutzers und hebt alle seine Geräte-Verknüpfungen auf.
   Admins aus `ADMIN_EMAILS` lassen sich in der Oberfläche nicht ändern.
 
@@ -480,8 +484,8 @@ minicode            # dann: /remote setup
 minicode --remote   # beim Start verbinden
 ```
 
-`/remote setup` fragt nach der Relay-URL und zeigt dann einen Code (z.B. `K7PX-3MQA`, 10 Minuten
-gültig) und einen Link. Den Link auf dem Handy öffnen oder den Code im Menü unter **Gerät verknüpfen**
+`/remote setup` fragt nach der Relay-URL (muss `https://` sein, `http://` nur für localhost) und
+zeigt dann einen Code (z.B. `K7PX-3MQA`, 10 Minuten gültig) und einen Link. Den Link auf dem Handy öffnen oder den Code im Menü unter **Gerät verknüpfen**
 eingeben; danach bekommt miniCode sein eigenes Geräte-Token, speichert es und verbindet sich.
 
 - `/remote` zeigt den Zustand, `/remote an` / `/remote aus` schalten um, `/remote setup` verknüpft neu.
