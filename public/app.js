@@ -821,6 +821,7 @@ const files = {
   error: '',         // Fehler beim Laden der Liste
   note: '',          // kurze Meldung (z. B. Datei nicht lesbar)
   viewing: '',       // Datei im Vorschau-Fenster (für Herunterladen)
+  pending: '',       // Datei, deren Anfrage gerade läuft (Spinner in der Zeile)
 };
 
 const FILES_ICON = {
@@ -898,6 +899,7 @@ function filesForget() {
   files.loading = false;
   files.sessionId = null;
   files.viewing = '';
+  files.pending = '';
   renderFiles();
 }
 
@@ -946,12 +948,35 @@ async function filesLoad(path) {
 }
 
 /** Klick auf eine Datei: Text zeigt die Vorschau, Bilder öffnen die Lightbox (wie Bildlinks im Verlauf). */
+/** Dateityp fürs Vorschaufenster: 'md' gerendert, 'html' als Seite (iframe), sonst Code. */
+function fileKind(name) {
+  const n = String(name || '').toLowerCase();
+  if (/\.(md|markdown)$/.test(n)) return 'md';
+  if (/\.(html?|xhtml)$/.test(n)) return 'html';
+  return '';
+}
+
 async function filesPreview(rel, name) {
   const agent = state.agent;
+  const kind = fileKind(name);
   files.note = '';
+  files.pending = rel;   // kleiner Spinner an der Zeile, bis die Antwort da ist
   renderFiles();
-  const res = await filesRequest('file', rel);
+  // HTML als Vorschau: Datei wie beim Download ans Relay (dort als Dokument mit eigener CSP ausgeliefert)
+  const res = await filesRequest(kind === 'html' ? 'download' : 'file', rel);
   if (agent !== state.agent) return;
+  files.pending = '';
+  if (kind === 'html') {
+    if (res.error || !/^[a-f0-9]{32}$/.test(res.id || '')) {
+      files.note = `${name}: ${res.error || 'Keine Vorschau möglich.'}`;
+      renderFiles();
+      return;
+    }
+    renderFiles();
+    openFileViewer(res.path || rel, { size: res.size, html: `/api/upload?id=${res.id}&html=1` });
+    return;
+  }
+  renderFiles();
   if (res.error && res.binary) { openFileViewer(res.path || rel, res); return; }  // kein Text: Fenster mit Download
   if (res.error) { files.note = `${name}: ${res.error}`; renderFiles(); return; }
   if (res.image) {
@@ -982,10 +1007,18 @@ function fileRow(e) {
     const rel = files.path ? `${files.path}/${e.name}` : e.name;
     if (e.dir) filesLoad(rel); else filesPreview(rel, e.name);
   });
-  li.className = 'file-item';
+  const rel = files.path ? `${files.path}/${e.name}` : e.name;
+  const busy = files.pending === rel;
+  li.className = 'file-item' + (busy ? ' is-busy' : '');
   li.append(b);
-  if (!e.dir) {
-    const rel = files.path ? `${files.path}/${e.name}` : e.name;
+  if (busy) {
+    const sp = document.createElement('span');
+    sp.className = 'file-spin';
+    sp.title = 'Lädt …';
+    sp.setAttribute('role', 'status');
+    sp.setAttribute('aria-label', 'Lädt …');
+    li.append(sp);
+  } else if (!e.dir) {
     const dl = document.createElement('button');
     dl.type = 'button';
     dl.className = 'icon file-dl';
@@ -1002,9 +1035,12 @@ function fileRow(e) {
 async function filesDownload(rel, name, btn) {
   const agent = state.agent;
   if (btn) btn.disabled = true;
+  files.pending = rel;
+  renderFiles();   // Spinner an der Zeile, solange miniCode die Datei hochlädt
   const res = await filesRequest('download', rel);
   if (btn) btn.disabled = false;
   if (agent !== state.agent) return;
+  files.pending = '';
   if (res.error || !/^[a-f0-9]{32}$/.test(res.id || '')) {
     files.note = `${name}: ${res.error || 'Download fehlgeschlagen.'}`;
     renderFiles();
@@ -1074,9 +1110,40 @@ function openFileViewer(rel, res) {
   $('fileview-title').textContent = rel;
   const size = fileSize(res.size);
   $('fileview-meta').textContent = res.truncated ? `${size} · gekürzt` : size;
-  $('fileview-body').classList.toggle('msg', !!res.error);
-  $('fileview-body').textContent = res.error ? res.error : (res.text || '');
-  $('fileview-body').scrollTop = 0;
+  const body = $('fileview-body');
+  body.replaceChildren();
+  body.className = 'fileview-body';
+  $('fileview-box').classList.toggle('html', !!res.html);
+  if (res.error) {   // Binärdatei o. ä.: nur Hinweis, herunterladen über den Knopf oben
+    body.classList.add('msg');
+    body.textContent = res.error;
+  } else if (res.html) {   // HTML als Seite: sandbox-iframe ohne Skripte und ohne Zugriff auf die Oberfläche
+    body.classList.add('html');
+    const frame = document.createElement('iframe');
+    frame.src = res.html;
+    frame.title = `Vorschau: ${rel}`;
+    frame.setAttribute('sandbox', '');
+    frame.setAttribute('referrerpolicy', 'no-referrer');
+    body.append(frame);
+  } else if (fileKind(rel.split('/').pop()) === 'md' && typeof Markdown !== 'undefined') {
+    const md = document.createElement('div');
+    md.className = 'md';
+    try {
+      Markdown.render(res.text || '', md);
+      body.append(md);
+    } catch (_) {
+      const pre = document.createElement('pre');
+      pre.className = 'code';
+      pre.textContent = res.text || '';
+      body.append(pre);
+    }
+  } else {   // Textdateien: klassische Code-Ansicht
+    const pre = document.createElement('pre');
+    pre.className = 'code';
+    pre.textContent = res.text || '';
+    body.append(pre);
+  }
+  body.scrollTop = 0;
   $('fileview-note').hidden = !res.truncated;
   $('fileview-note').textContent = res.truncated ? `Die Datei ist größer (${size}) – angezeigt wird nur der Anfang.` : '';
   $('fileview').hidden = false;

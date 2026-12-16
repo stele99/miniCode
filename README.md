@@ -383,13 +383,14 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
   (`tool: true`).
 - **Dateien:** Rechts im Bild zeigt ein kleiner Dateibrowser den Ordner der aktiven Session (nur
   unterhalb des Startordners): Ordner antippen zum Hineinwechseln, über die Pfadleiste oder ↑ wieder
-  heraus. Tippt man auf eine Textdatei, öffnet sich eine Vorschau (höchstens 60 000 Zeichen, größere
-  gekürzt); Bilder öffnen sich wie Bildlinks im Verlauf, Binärdateien zeigen einen Hinweis. Jede
-  Datei lässt sich herunterladen (⤓ in der Liste oder im Vorschaufenster; miniCode lädt sie dafür
-  ans Relay, höchstens 20 MB, dort wie Bilder nach 10 Tagen gelöscht). Am PC ist die Leiste offen,
-  bis man sie ausblendet (Ordnerknopf in der Kopfzeile); am Handy öffnet derselbe Knopf sie als
-  Schublade von rechts, ↻ lädt neu. miniCode liest die Dateien selbst (Befehle
-  `files`/`file`/`download` über das Relay).
+  heraus; › im Kopf der Leiste klappt sie ein, der Ordnerknopf in der Kopfzeile wieder aus (am
+  Handy ist sie eine Schublade von rechts), ↻ lädt neu. Ein Tipp auf eine Datei zeigt einen kleinen
+  Spinner, bis die Antwort da ist, dann: Textdateien in Code-Ansicht (höchstens 60 000 Zeichen,
+  größere gekürzt), `.md`-Dateien gerendert, `.html`-Dateien als Seitenvorschau (in einer
+  sandbox-iframe: Skripte aus, kein Zugriff auf die Oberfläche), Bilder in der Lightbox,
+  Binärdateien nur mit Hinweis und Download. Herunterladen: ⤓ in der Liste oder im Vorschaufenster
+  (miniCode lädt die Datei dafür ans Relay, höchstens 20 MB, dort wie Bilder nach 10 Tagen
+  gelöscht). miniCode liest die Dateien selbst (Befehle `files`/`file`/`download` über das Relay).
 - **Als App (PWA):** Die Oberfläche lässt sich auf den Startbildschirm legen und läuft dann in einem
   eigenen Fenster ohne Browserleiste. Android/Chrome und PC (Chrome, Edge): Menü → **App** →
   „Als App installieren“ (oder das Installieren-Symbol in der Adressleiste). iPhone/iPad: in Safari

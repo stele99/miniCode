@@ -261,7 +261,7 @@ final class Relay
     {
         header("Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; "
             . "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; manifest-src 'self'; "
-            . "base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+            . "frame-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
         header('X-Content-Type-Options: nosniff');
         header('Referrer-Policy: no-referrer');
         header('X-Frame-Options: DENY');
@@ -395,7 +395,7 @@ final class Relay
       <h2>Dateien</h2>
       <button id="files-up" type="button" class="icon" aria-label="Übergeordneter Ordner" title="Übergeordneter Ordner"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
       <button id="files-refresh" type="button" class="icon" aria-label="Neu laden" title="Neu laden"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg></button>
-      <button id="files-close" type="button" class="icon side-close" aria-label="Dateien schließen" title="Dateien schließen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+      <button id="files-close" type="button" class="icon" aria-label="Dateien einklappen" title="Dateien einklappen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
     </div>
     <div id="files-path" class="files-path" aria-label="Ordner"></div>
     <ul id="files-list" class="files-list"></ul>
@@ -403,14 +403,14 @@ final class Relay
   </aside>
 </main>
 <div id="fileview" class="fileview" hidden>
-  <div class="fileview-box" role="dialog" aria-modal="true" aria-labelledby="fileview-title">
+  <div id="fileview-box" class="fileview-box" role="dialog" aria-modal="true" aria-labelledby="fileview-title">
     <div class="fileview-head">
       <b id="fileview-title"></b>
       <span id="fileview-meta" class="fileview-meta dim"></span>
       <button id="fileview-download" type="button" class="icon" aria-label="Herunterladen" title="Herunterladen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m-5-5 5 5 5-5M5 19h14"/></svg></button>
       <button id="fileview-close" type="button" class="icon" aria-label="Schließen" title="Schließen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
     </div>
-    <pre id="fileview-body" class="fileview-body" tabindex="0"></pre>
+    <div id="fileview-body" class="fileview-body"></div>
     <p id="fileview-note" class="fileview-note dim" hidden></p>
   </div>
 </div>

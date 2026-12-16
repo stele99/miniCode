@@ -187,12 +187,15 @@ final class Uploads
         return ['id' => $id, 'name' => $name, 'mime' => $mime, 'size' => $size, 'width' => $w, 'height' => $h];
     }
 
-    /** GET /api/upload?id=…[&dl=1] (Web-UI): eigenes Bild anzeigen bzw. Datei herunterladen. */
+    /**
+     * GET /api/upload?id=… (Web-UI): eigenes Bild anzeigen, Datei herunterladen (&dl=1) oder als
+     * HTML-Vorschau im Dateibrowser zeigen (&html=1, eigene CSP ohne Skripte, nur in sandbox-iframe).
+     */
     public static function view(): void
     {
         $user = Auth::require();
         $row = Relay::one('SELECT * FROM uploads WHERE id = ? AND user_id = ?', [self::uploadId($_GET['id'] ?? null), $user['id']]);
-        self::send($row, ($_GET['dl'] ?? '') === '1');
+        self::send($row, ($_GET['dl'] ?? '') === '1', ($_GET['html'] ?? '') === '1');
     }
 
     /** GET /api/agent/upload?id=… (miniCode): Bild eines Prompts abholen, nur vom selben Nutzer. */
@@ -202,17 +205,27 @@ final class Uploads
         self::send($row);
     }
 
-    private static function send(?array $row, bool $download = false): void
+    private static function send(?array $row, bool $download = false, bool $html = false): void
     {
         $path = $row !== null ? self::dir() . '/' . $row['id'] . '/' . basename((string) $row['file']) : '';
         if ($row === null || !is_file($path)) {
             throw new HttpError('Datei nicht (mehr) vorhanden', 404);
         }
-        header('Content-Type: ' . $row['mime']);
+        if ($html) {
+            // HTML-Vorschau: eigenes Dokument, Skripte und Netzwerk aus; die Oberfläche bettet es nur
+            // in einer sandbox-iframe (ohne allow-scripts/allow-same-origin) ein.
+            header('Content-Type: text/html; charset=utf-8');
+            header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; "
+                . "font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'");
+            header('X-Frame-Options: SAMEORIGIN');
+            header('Content-Disposition: inline; filename="vorschau"; filename*=UTF-8\'\'' . rawurlencode((string) $row['name']));
+        } else {
+            header('Content-Type: ' . $row['mime']);
+            header('Content-Disposition: ' . ($download ? 'attachment; filename="datei"' : 'inline; filename="image"')
+                . "; filename*=UTF-8''" . rawurlencode((string) $row['name']));
+        }
         header('Content-Length: ' . (string) filesize($path));
         header('Cache-Control: private, max-age=86400, immutable');
-        header('Content-Disposition: ' . ($download ? 'attachment; filename="datei"' : 'inline; filename="image"')
-            . "; filename*=UTF-8''" . rawurlencode((string) $row['name']));
         readfile($path);
     }
 
