@@ -1226,7 +1226,7 @@ def image_meta(images: list[dict]) -> list[dict]:
 def image_path_allowed(raw_path: str) -> bool:
     """Bilder lesen (view_image, Anzeige am Handy) nur im Projektverzeichnis, in /tmp und IMAGE_DIR."""
     real = os.path.realpath(os.path.expanduser(raw_path))
-    roots = {os.path.realpath(p) for p in (os.getcwd(), tempfile.gettempdir(), "/tmp", str(IMAGE_DIR))}
+    roots = {os.path.realpath(p) for p in (os.getcwd(), tempfile.gettempdir(), "/tmp", str(IMAGE_DIR), str(ROOT))}
     return any(real == r or real.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
 
 
@@ -3224,6 +3224,30 @@ MODEL_TEXT = threading.local()  # .on: stdout-Schreiben kommt gerade aus dem Tex
 TOOL_OUTPUT = threading.local()  # .on: stdout-Schreiben ist die Vorschau einer Befehlsausgabe (show_result)
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x01\x02]")
 
+# Dateibrowser im Web-UI: Ordnerliste und Textvorschau, nur unter dem Startordner.
+BROWSE_MAX = 500                 # Eintraege je Ordner (mehr zeigt der Dateibrowser nicht)
+FILE_PREVIEW_BYTES = 64 * 1024   # so viel liest die Textvorschau hoechstens
+FILE_PREVIEW_CHARS = 60_000      # Zeichen; das Relay kappt Ereignisse bei 200 000 Zeichen / 500 KB JSON
+FILE_DOWNLOAD_BYTES = 20 * 1024 * 1024  # Downloads aus dem Dateibrowser (das Relay nimmt hoechstens 20 MB je Datei)
+
+
+def browse_path(rel: str) -> Path:
+    """Pfad aus dem Dateibrowser (relativ zum Startordner) aufloesen, nie darueber hinaus."""
+    raw = str(rel or "").strip().replace("\\", "/").lstrip("/")
+    p = (ROOT / raw).resolve()
+    if not in_root(p):
+        raise HarnessError(f"nur Dateien unter {tilde(str(ROOT))}")
+    return p
+
+
+def browse_rel(p: Path) -> str:
+    """Pfad relativ zum Startordner fuer den Dateibrowser ("" = Startordner selbst)."""
+    try:
+        rel = p.resolve().relative_to(ROOT).as_posix()
+    except ValueError:
+        return ""
+    return "" if rel == "." else rel
+
 
 class Remote:
     """Fernsteuerung ueber ein Relay (remote/ im Repo, PHP + SQLite) auf dem eigenen Webserver.
@@ -3342,6 +3366,100 @@ class Remote:
                 except ValueError:
                     pass
             self.emit("image", req=req, path=shown, error=msg)
+
+    def send_files(self, path: str, req: str) -> None:
+        """Ordnerinhalt fuer den Dateibrowser im Web-UI (Klick auf Ordner oder Dateien)."""
+        rel = ""
+        try:
+            p = browse_path(path)
+            rel = browse_rel(p)
+            if not p.is_dir():
+                raise HarnessError("kein Ordner")
+            try:
+                children = list(p.iterdir())
+            except OSError as e:
+                raise HarnessError(e.strerror or str(e)) from e
+            children.sort(key=lambda c: (not c.is_dir(), c.name.casefold()))
+            entries = []
+            for c in children[:BROWSE_MAX]:
+                try:
+                    is_dir = c.is_dir()
+                    size = 0 if is_dir else c.stat().st_size
+                except OSError:
+                    continue
+                entries.append({"name": c.name, "dir": is_dir, "size": size})
+            parent = None if rel == "" else (rel.rsplit("/", 1)[0] if "/" in rel else "")
+            self.emit("files", req=req, path=rel, parent=parent, root=ROOT.name or str(ROOT),
+                      entries=entries, truncated=len(children) > BROWSE_MAX)
+        except Exception as e:
+            msg = str(e) if isinstance(e, HarnessError) else (e.strerror if isinstance(e, OSError) and e.strerror else describe(e))
+            self.emit("files", req=req, path=rel, error=msg)
+
+    def send_file(self, path: str, req: str) -> None:
+        """Datei fuer die Vorschau im Web-UI: Text als Ereignis, Bilder wie ein Bildlink (send_image)."""
+        rel = ""
+        try:
+            p = browse_path(path)
+            rel = browse_rel(p)
+            if not p.is_file():
+                raise HarnessError("keine Datei")
+            st = p.stat()
+            with open(p, "rb") as f:
+                raw = f.read(FILE_PREVIEW_BYTES)
+            if sniff_image(raw[:16]):
+                self.send_image(str(p), req)  # Bild: hochladen und im Web-UI wie ein Bild aus dem Verlauf zeigen
+                return
+            truncated = st.st_size > len(raw)
+            text, error = None, ""
+            if b"\x00" in raw:
+                error = "Binärdatei – keine Textvorschau"
+            else:
+                try:
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError as e:
+                    if truncated and e.start >= len(raw) - 4:  # am Pufferrand angeschnittene Mehrbyte-Sequenz
+                        text = raw[:e.start].decode("utf-8")
+                    else:
+                        error = "Keine Textdatei (nicht UTF-8)"
+            if text is None:  # kein Text: das Web-UI zeigt die Meldung und bietet den Download an
+                self.emit("file", req=req, path=rel, name=p.name, size=st.st_size, error=error, binary=True)
+                return
+            if len(text) > FILE_PREVIEW_CHARS:
+                text, truncated = text[:FILE_PREVIEW_CHARS], True
+            self.emit("file", req=req, path=rel, name=p.name, size=st.st_size, text=text, truncated=truncated)
+        except Exception as e:
+            msg = str(e) if isinstance(e, HarnessError) else (e.strerror if isinstance(e, OSError) and e.strerror else describe(e))
+            self.emit("file", req=req, path=rel, error=msg)
+
+    def send_download(self, path: str, req: str) -> None:
+        """Datei zum Herunterladen ans Relay hochladen; das Web-UI laedt sie von dort (10 Tage Aufbewahrung)."""
+        rel = ""
+        try:
+            p = browse_path(path)
+            rel = browse_rel(p)
+            if not p.is_file():
+                raise HarnessError("keine Datei")
+            st = p.stat()
+            limit = FILE_DOWNLOAD_BYTES // (1024 * 1024)
+            if st.st_size > FILE_DOWNLOAD_BYTES:
+                raise HarnessError(f"Datei zu groß (höchstens {limit} MB)")
+            with open(p, "rb") as f:
+                raw = f.read(FILE_DOWNLOAD_BYTES + 1)
+            if len(raw) > FILE_DOWNLOAD_BYTES:
+                raise HarnessError(f"Datei zu groß (höchstens {limit} MB)")
+            res = self.post_bytes(f"/api/agent/file?name={urllib.parse.quote(p.name)}", raw)
+            self.emit("download", req=req, id=res.get("id"), name=res.get("name") or p.name, path=rel, size=st.st_size)
+            with PRINT_LOCK:
+                STATUS.clear()
+                print(color(f"⤓ {rel or p.name} → Handy", "dim"), file=self.real_stdout, flush=True)
+        except Exception as e:
+            msg = str(e) if isinstance(e, HarnessError) else (e.strerror if isinstance(e, OSError) and e.strerror else describe(e))
+            if isinstance(e, urllib.error.HTTPError):
+                try:
+                    msg = json.loads(e.read() or b"{}").get("error") or msg
+                except ValueError:
+                    pass
+            self.emit("download", req=req, path=rel, error=msg)
 
     def fetch(self, path: str, timeout: float = 30) -> bytes:
         """GET mit Binaerantwort (Bilder vom Relay)."""
@@ -3637,6 +3755,15 @@ class Remote:
             path, req = str(data.get("text") or "").strip(), str(data.get("req") or "")
             if path and re.fullmatch(r"[0-9a-f]{16,32}", req):
                 threading.Thread(target=self.send_image, args=(path, req), daemon=True).start()
+        elif kind in ("files", "file"):
+            path, req = str(data.get("text") or "").strip(), str(data.get("req") or "")
+            if re.fullmatch(r"[0-9a-f]{16,32}", req):
+                fn = self.send_files if kind == "files" else self.send_file
+                threading.Thread(target=fn, args=(path, req), daemon=True).start()
+        elif kind == "download":
+            path, req = str(data.get("text") or "").strip(), str(data.get("req") or "")
+            if path and re.fullmatch(r"[0-9a-f]{16,32}", req):
+                threading.Thread(target=self.send_download, args=(path, req), daemon=True).start()
         elif kind == "interrupt" and self.busy:
             with PRINT_LOCK:
                 STATUS.clear()

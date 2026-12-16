@@ -14,6 +14,7 @@ final class Uploads
     public const KEEP_DAYS = 10;
     public const MAX_PER_PROMPT = 4;
     private const MAX_BYTES = 8 * 1024 * 1024;     // je Bild (das Web-UI schickt meist < 1 MB)
+    private const MAX_FILE_BYTES = 20 * 1024 * 1024; // je Datei aus dem Dateibrowser (Download im Web-UI)
     private const MAX_PIXELS = 10000;               // je Seite
     private const QUOTA_FILES = 300;                // je Nutzer innerhalb von KEEP_DAYS
     private const QUOTA_BYTES = 500 * 1024 * 1024;
@@ -47,12 +48,12 @@ final class Uploads
     }
 
     /** Anzeigename: nur der Dateiname, ohne Steuerzeichen, höchstens 80 Zeichen. */
-    private static function displayName(string $name, string $ext): string
+    private static function displayName(string $name, string $ext, string $fallback = 'bild'): string
     {
         $name = basename(str_replace('\\', '/', $name));
         $name = trim((string) preg_replace('/[\x00-\x1f\x7f<>:"|?*]+/u', '', $name));
         $name = mb_substr($name, 0, 80);
-        return $name !== '' && $name !== '.' && $name !== '..' ? $name : 'bild.' . $ext;
+        return $name !== '' && $name !== '.' && $name !== '..' ? $name : $fallback . '.' . $ext;
     }
 
     /** POST /api/upload (Web-UI): Feld "image". */
@@ -94,6 +95,42 @@ final class Uploads
         Relay::json($row);
     }
 
+    /**
+     * POST /api/agent/file?name=… (miniCode): Datei aus dem Dateibrowser zum Herunterladen ans Relay.
+     * Rohdaten im Body; beliebiges Format, höchstens 20 MB. Wird wie Bilder nach KEEP_DAYS aufgeräumt.
+     */
+    public static function fromAgentFile(array $device): void
+    {
+        Relay::limit('agent-file:' . $device['id'], 60, 3600, 'Zu viele Downloads, bitte später erneut.');
+        $length = (int) ($_SERVER['CONTENT_LENGTH'] ?? 0);
+        if ($length < 0 || $length > self::MAX_FILE_BYTES) {
+            throw new HttpError('Datei zu groß (höchstens 20 MB)', 400);
+        }
+        $data = $length > 0 ? (string) file_get_contents('php://input', false, null, 0, self::MAX_FILE_BYTES + 1) : '';
+        if (strlen($data) !== $length) {
+            throw new HttpError('Datei konnte nicht gelesen werden', 400);
+        }
+        $tmp = tempnam(sys_get_temp_dir(), 'mcfile');
+        if ($tmp === false || file_put_contents($tmp, $data) !== strlen($data)) {
+            throw new HttpError('Datei konnte nicht gespeichert werden', 500);
+        }
+        try {
+            $name = (string) ($_GET['name'] ?? '');
+            $row = self::place((int) $device['user_id'], $tmp, strlen($data), $name, 'file.' . self::safeExt($name),
+                'application/octet-stream', 0, 0, false);
+        } finally {
+            @unlink($tmp);
+        }
+        Relay::json($row);
+    }
+
+    /** Endung fuer die Ablage (Angabe des Absenders): nur Buchstaben/Ziffern, höchstens 12 Zeichen. */
+    private static function safeExt(string $name): string
+    {
+        $ext = (string) preg_replace('/[^a-z0-9]+/', '', strtolower((string) pathinfo($name, PATHINFO_EXTENSION)));
+        return $ext !== '' ? substr($ext, 0, 12) : 'bin';
+    }
+
     /** Prüfen, ablegen (eigener Ordner je Bild) und in uploads eintragen. */
     private static function store(int $userId, string $tmp, int $size, string $original, bool $uploaded): array
     {
@@ -113,27 +150,32 @@ final class Uploads
         if ($w > self::MAX_PIXELS || $h > self::MAX_PIXELS) {
             throw new HttpError('Bild zu groß oder beschädigt (höchstens 10000 Pixel je Seite)', 400);
         }
+        return self::place($userId, $tmp, $size, $original, 'image.' . self::TYPES[$mime], $mime, $w, $h, $uploaded);
+    }
+
+    /** Datei ablegen (eigener Ordner je Upload), Kontingent prüfen und in uploads eintragen. */
+    private static function place(int $userId, string $tmp, int $size, string $original, string $stored, string $mime,
+                                  int $w, int $h, bool $uploaded): array
+    {
         self::cleanup();
         $used = Relay::one('SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM uploads WHERE user_id = ?', [$userId]);
         if ((int) ($used['n'] ?? 0) >= self::QUOTA_FILES || (int) ($used['bytes'] ?? 0) + $size > self::QUOTA_BYTES) {
-            throw new HttpError('Zu viele Bilder gespeichert; sie werden nach ' . self::KEEP_DAYS . ' Tagen gelöscht.', 429);
+            throw new HttpError('Zu viele Dateien gespeichert; sie werden nach ' . self::KEEP_DAYS . ' Tagen gelöscht.', 429);
         }
-
-        $ext = self::TYPES[$mime];
         $id = bin2hex(random_bytes(16));
         $folder = self::dir() . '/' . $id;
-        $stored = 'image.' . $ext;
         if (!@mkdir($folder, 0700, true) && !is_dir($folder)) {
             error_log('miniCode-Relay: Upload-Ordner nicht anlegbar: ' . $folder);
-            throw new HttpError('Bild konnte nicht gespeichert werden', 500);
+            throw new HttpError('Datei konnte nicht gespeichert werden', 500);
         }
         $moved = $uploaded ? @move_uploaded_file($tmp, $folder . '/' . $stored) : @copy($tmp, $folder . '/' . $stored);
         if (!$moved) {
             @rmdir($folder);
-            throw new HttpError('Bild konnte nicht gespeichert werden', 500);
+            throw new HttpError('Datei konnte nicht gespeichert werden', 500);
         }
         @chmod($folder . '/' . $stored, 0600);
-        $name = self::displayName($original, $ext);
+        $ext = (string) pathinfo($stored, PATHINFO_EXTENSION);
+        $name = self::displayName($original, $ext, $mime === 'application/octet-stream' ? 'datei' : 'bild');
         try {
             Relay::exec('INSERT INTO uploads (id, user_id, name, file, mime, size, width, height, created_at)
                          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -145,12 +187,12 @@ final class Uploads
         return ['id' => $id, 'name' => $name, 'mime' => $mime, 'size' => $size, 'width' => $w, 'height' => $h];
     }
 
-    /** GET /api/upload?id=… (Web-UI): eigenes Bild anzeigen. */
+    /** GET /api/upload?id=…[&dl=1] (Web-UI): eigenes Bild anzeigen bzw. Datei herunterladen. */
     public static function view(): void
     {
         $user = Auth::require();
         $row = Relay::one('SELECT * FROM uploads WHERE id = ? AND user_id = ?', [self::uploadId($_GET['id'] ?? null), $user['id']]);
-        self::send($row);
+        self::send($row, ($_GET['dl'] ?? '') === '1');
     }
 
     /** GET /api/agent/upload?id=… (miniCode): Bild eines Prompts abholen, nur vom selben Nutzer. */
@@ -160,16 +202,17 @@ final class Uploads
         self::send($row);
     }
 
-    private static function send(?array $row): void
+    private static function send(?array $row, bool $download = false): void
     {
         $path = $row !== null ? self::dir() . '/' . $row['id'] . '/' . basename((string) $row['file']) : '';
         if ($row === null || !is_file($path)) {
-            throw new HttpError('Bild nicht (mehr) vorhanden', 404);
+            throw new HttpError('Datei nicht (mehr) vorhanden', 404);
         }
         header('Content-Type: ' . $row['mime']);
         header('Content-Length: ' . (string) filesize($path));
         header('Cache-Control: private, max-age=86400, immutable');
-        header("Content-Disposition: inline; filename=\"image\"; filename*=UTF-8''" . rawurlencode((string) $row['name']));
+        header('Content-Disposition: ' . ($download ? 'attachment; filename="datei"' : 'inline; filename="image"')
+            . "; filename*=UTF-8''" . rawurlencode((string) $row['name']));
         readfile($path);
     }
 

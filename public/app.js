@@ -17,6 +17,7 @@ const state = {
   activity: [],        // was in miniCode gerade läuft: [{text, start (ms)}]
   attachments: [],     // Bilder für die nächste Anweisung: {file, url, status, id, name, error}
   imageWaits: {},      // angeforderte Bilder aus dem Verlauf: req -> resolve
+  fileWaits: {},       // Dateibrowser-Anfragen (files/file): req -> resolve
   events: [],          // geladene Ereignisse (für "älter laden" und Neuaufbau des Verlaufs)
   firstId: 0,          // älteste geladene Ereignis-id
   more: false,         // gibt es noch ältere Ereignisse?
@@ -196,6 +197,7 @@ function selectAgent(id) {
   renderActivity();
   updateSend();
   renderOlder();
+  filesForget();
   if (id) pollEvents();
 }
 
@@ -225,7 +227,7 @@ async function pollEvents() {
       }
       for (const ev of data.events) {
         state.after = Math.max(state.after, ev.id);
-        state.events.push(ev);
+        if (ev.kind !== 'file' && ev.kind !== 'files') state.events.push(ev);  // nur kurzlebig für den Dateibrowser
         apply(ev);
       }
       if (state.events.length > MAX_EVENTS) {
@@ -545,6 +547,15 @@ function apply(ev) {
     case 'image': {
       const wait = state.imageWaits[d.req];
       if (wait) wait(d);
+      const fw = state.fileWaits[d.req];
+      if (fw) fw({ ...d, image: true });   // Bild aus dem Dateibrowser
+      break;
+    }
+    case 'files':
+    case 'file':
+    case 'download': {
+      const fw = state.fileWaits[d.req];
+      if (fw) fw(d);
       break;
     }
     case 'switched':
@@ -676,6 +687,7 @@ function toggleSide(show = !sideShown()) {
     $('app').classList.toggle('side-hidden', !show);
     localStorage.setItem('mc-side', show ? '1' : '0');
   } else {
+    if (show) $('app').classList.remove('files-open');   // am Handy nur eine Schublade
     $('app').classList.toggle('side-open', show);
   }
 }
@@ -685,7 +697,7 @@ if (localStorage.getItem('mc-side') === '0') $('app').classList.add('side-hidden
 $('side-open').addEventListener('click', () => toggleSide());
 $('side-close').addEventListener('click', () => toggleSide(false));
 $('side-scrim').addEventListener('click', () => toggleSide(false));
-wideLayout.addEventListener('change', () => $('app').classList.remove('side-open'));
+wideLayout.addEventListener('change', () => $('app').classList.remove('side-open', 'files-open'));
 
 const ICON = {
   edit: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4z"/><path d="m13.5 6.5 4 4"/></svg>',
@@ -795,6 +807,287 @@ $('new-session').addEventListener('submit', async (ev) => {
 });
 renderSessions();
 
+// ------------------------------------------------------------------ Dateibrowser (rechte Leiste)
+
+const files = {
+  path: null,        // aktueller Ordner, relativ zum Startordner (null = noch nicht geladen)
+  parent: null,      // übergeordneter Ordner (null = Startordner)
+  root: '',          // Name des Startordners
+  entries: [],
+  truncated: false,
+  sessionId: null,   // aktive Session, zu der die Liste gehört (wechselt → neu laden)
+  online: true,
+  loading: false,
+  error: '',         // Fehler beim Laden der Liste
+  note: '',          // kurze Meldung (z. B. Datei nicht lesbar)
+  viewing: '',       // Datei im Vorschau-Fenster (für Herunterladen)
+};
+
+const FILES_ICON = {
+  dir: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>',
+  file: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 3.5h7l4 4v13h-11z"/><path d="M13.5 3.5v4h4"/></svg>',
+  down: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m-5-5 5 5 5-5M5 19h14"/></svg>',
+};
+
+function fileSize(n) {
+  n = Math.max(0, Number(n) || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0).replace('.', ',')} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1).replace('.', ',')} MB`;
+}
+
+function filesVisible() {
+  return wideLayout.matches ? !$('app').classList.contains('files-hidden') : $('app').classList.contains('files-open');
+}
+function toggleFiles(show = !filesVisible()) {
+  if (wideLayout.matches) {
+    $('app').classList.toggle('files-hidden', !show);
+    localStorage.setItem('mc-files', show ? '1' : '0');
+  } else {
+    if (show) $('app').classList.remove('side-open');   // am Handy nur eine Schublade
+    $('app').classList.toggle('files-open', show);
+  }
+  if (show) filesLoad();
+}
+if (localStorage.getItem('mc-files') === '0') $('app').classList.add('files-hidden');
+$('files-open').addEventListener('click', () => toggleFiles());
+$('files-close').addEventListener('click', () => toggleFiles(false));
+$('files-scrim').addEventListener('click', () => toggleFiles(false));
+$('files-refresh').addEventListener('click', () => filesLoad());
+$('files-up').addEventListener('click', () => {
+  if (files.parent !== null && files.parent !== undefined) filesLoad(files.parent);
+});
+
+/** Ordner der aktiven Session (state.sessions), relativ zum Startordner. */
+function filesSessionPath() {
+  const list = state.info && Array.isArray(state.info.sessions) ? state.info.sessions : [];
+  const active = list.find((s) => s.active);
+  const p = active && typeof active.path === 'string' ? active.path : '';
+  return p === './' ? '' : p;
+}
+
+/** Anfrage an miniCode (Befehl files/file); die Antwort kommt als Ereignis mit derselben req. */
+function filesRequest(kind, path) {
+  const req = randomHex(16);
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (res) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      delete state.fileWaits[req];
+      resolve(res);
+    };
+    const timer = setTimeout(() => finish({ error: 'miniCode antwortet nicht.' }), 20000);
+    state.fileWaits[req] = finish;
+    if (!state.agent || !state.online) { finish({ error: 'miniCode ist nicht verbunden.' }); return; }
+    api('POST', '/command', { agent: state.agent, kind, text: path, req }).catch((e) => {
+      finish({ error: handleError(e) ? 'Nicht angemeldet.' : (e.message || 'Fehler') });
+    });
+  });
+}
+
+/** Beim Instanzwechsel: Liste verwerfen, die nächste Zustandsmeldung lädt sie neu. */
+function filesForget() {
+  files.path = null;
+  files.parent = null;
+  files.entries = [];
+  files.truncated = false;
+  files.error = '';
+  files.note = '';
+  files.loading = false;
+  files.sessionId = null;
+  files.viewing = '';
+  renderFiles();
+}
+
+/** Session- oder Verbindungswechsel: beim Ordner der aktiven Session neu beginnen. */
+function filesStateSync() {
+  const info = state.info || {};
+  if (info.root) files.root = info.root;
+  const list = Array.isArray(info.sessions) ? info.sessions : [];
+  const active = list.find((s) => s.active);
+  const sid = active ? active.id : '';
+  if (sid === files.sessionId && state.online === files.online) return;
+  files.sessionId = sid;
+  files.online = state.online;
+  files.path = null;
+  files.parent = null;
+  files.entries = [];
+  files.truncated = false;
+  files.error = '';
+  files.note = '';
+  files.loading = false;
+  if (filesVisible()) filesLoad(); else renderFiles();
+}
+
+async function filesLoad(path) {
+  if (path !== undefined) files.path = path;
+  if (!filesVisible()) { renderFiles(); return; }
+  files.error = '';
+  files.note = '';
+  if (!state.agent) { files.error = 'Noch keine miniCode-Instanz verbunden.'; renderFiles(); return; }
+  if (!state.online) { files.error = 'miniCode ist gerade nicht verbunden.'; renderFiles(); return; }
+  if (files.path === null) files.path = filesSessionPath();
+  const agent = state.agent;
+  const want = files.path;
+  files.loading = true;
+  renderFiles();
+  const res = await filesRequest('files', want);
+  if (agent !== state.agent || want !== files.path) return;
+  files.loading = false;
+  if (res.error) { files.error = res.error; renderFiles(); return; }
+  files.path = res.path || '';
+  files.parent = res.parent === undefined ? null : res.parent;
+  if (res.root) files.root = res.root;
+  files.entries = Array.isArray(res.entries) ? res.entries : [];
+  files.truncated = !!res.truncated;
+  renderFiles();
+}
+
+/** Klick auf eine Datei: Text zeigt die Vorschau, Bilder öffnen die Lightbox (wie Bildlinks im Verlauf). */
+async function filesPreview(rel, name) {
+  const agent = state.agent;
+  files.note = '';
+  renderFiles();
+  const res = await filesRequest('file', rel);
+  if (agent !== state.agent) return;
+  if (res.error && res.binary) { openFileViewer(res.path || rel, res); return; }  // kein Text: Fenster mit Download
+  if (res.error) { files.note = `${name}: ${res.error}`; renderFiles(); return; }
+  if (res.image) {
+    if (!/^[a-f0-9]{32}$/.test(res.id || '')) { files.note = `${name}: Bild konnte nicht geladen werden.`; renderFiles(); return; }
+    openLightbox('/api/upload?id=' + res.id, res.path || rel);
+    return;
+  }
+  openFileViewer(res.path || rel, res);
+}
+
+function fileRow(e) {
+  const li = document.createElement('li');
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'file-row' + (e.dir ? ' is-dir' : '');
+  b.title = e.name;
+  const ico = document.createElement('span');
+  ico.className = 'file-ico';
+  ico.innerHTML = e.dir ? FILES_ICON.dir : FILES_ICON.file;   // feste SVGs, kein Nutzertext
+  const name = document.createElement('span');
+  name.className = 'file-name';
+  name.textContent = e.name;
+  const size = document.createElement('span');
+  size.className = 'file-size dim';
+  size.textContent = e.dir ? '' : fileSize(e.size);
+  b.append(ico, name, size);
+  b.addEventListener('click', () => {
+    const rel = files.path ? `${files.path}/${e.name}` : e.name;
+    if (e.dir) filesLoad(rel); else filesPreview(rel, e.name);
+  });
+  li.className = 'file-item';
+  li.append(b);
+  if (!e.dir) {
+    const rel = files.path ? `${files.path}/${e.name}` : e.name;
+    const dl = document.createElement('button');
+    dl.type = 'button';
+    dl.className = 'icon file-dl';
+    dl.innerHTML = FILES_ICON.down;   // festes SVG, kein Nutzertext
+    dl.title = `${e.name} herunterladen`;
+    dl.setAttribute('aria-label', `${e.name} herunterladen`);
+    dl.addEventListener('click', () => filesDownload(rel, e.name, dl));
+    li.append(dl);
+  }
+  return li;
+}
+
+/** Datei herunterladen: miniCode lädt sie ans Relay, der Browser holt sie von dort (wie ein Upload). */
+async function filesDownload(rel, name, btn) {
+  const agent = state.agent;
+  if (btn) btn.disabled = true;
+  const res = await filesRequest('download', rel);
+  if (btn) btn.disabled = false;
+  if (agent !== state.agent) return;
+  if (res.error || !/^[a-f0-9]{32}$/.test(res.id || '')) {
+    files.note = `${name}: ${res.error || 'Download fehlgeschlagen.'}`;
+    renderFiles();
+    return;
+  }
+  files.note = '';
+  renderFiles();
+  const a = document.createElement('a');
+  a.href = `/api/upload?id=${res.id}&dl=1`;
+  a.download = res.name || name;
+  a.hidden = true;
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+
+function renderFiles() {
+  const list = $('files-list');
+  const status = $('files-status');
+  const pathEl = $('files-path');
+  pathEl.replaceChildren();
+  const crumb = (label, path) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'crumb';
+    b.textContent = label;
+    if (path === files.path) {
+      b.classList.add('current');
+      b.disabled = true;
+      b.setAttribute('aria-current', 'true');
+    } else {
+      b.addEventListener('click', () => filesLoad(path));
+    }
+    return b;
+  };
+  pathEl.append(crumb(files.root || 'Projekt', ''));
+  let acc = '';
+  for (const seg of String(files.path || '').split('/').filter(Boolean)) {
+    acc = acc ? `${acc}/${seg}` : seg;
+    const sep = document.createElement('span');
+    sep.className = 'crumb-sep';
+    sep.textContent = '/';
+    pathEl.append(sep, crumb(seg, acc));
+  }
+  $('files-up').disabled = files.loading || !!files.error || files.parent === null || files.parent === undefined;
+  list.replaceChildren();
+  if (files.loading) {
+    status.className = 'files-status dim';
+    status.textContent = 'Lädt …';
+    return;
+  }
+  if (files.error) {
+    status.className = 'files-status error';
+    status.textContent = files.error;
+    return;
+  }
+  for (const e of files.entries) list.append(fileRow(e));
+  status.className = 'files-status' + (files.note ? ' error' : ' dim');
+  status.textContent = files.note || (files.path === null ? ''
+    : files.entries.length === 0 ? 'Ordner ist leer.'
+    : files.truncated ? `… nur die ersten ${files.entries.length} Einträge`
+    : `${files.entries.length} ${files.entries.length === 1 ? 'Eintrag' : 'Einträge'}`);
+}
+
+function openFileViewer(rel, res) {
+  files.viewing = rel;
+  $('fileview-title').textContent = rel;
+  const size = fileSize(res.size);
+  $('fileview-meta').textContent = res.truncated ? `${size} · gekürzt` : size;
+  $('fileview-body').classList.toggle('msg', !!res.error);
+  $('fileview-body').textContent = res.error ? res.error : (res.text || '');
+  $('fileview-body').scrollTop = 0;
+  $('fileview-note').hidden = !res.truncated;
+  $('fileview-note').textContent = res.truncated ? `Die Datei ist größer (${size}) – angezeigt wird nur der Anfang.` : '';
+  $('fileview').hidden = false;
+}
+$('fileview-close').addEventListener('click', () => { $('fileview').hidden = true; });
+$('fileview').addEventListener('click', (ev) => { if (ev.target === $('fileview')) $('fileview').hidden = true; });
+$('fileview-download').addEventListener('click', () => {
+  if (files.viewing) filesDownload(files.viewing, files.viewing.split('/').pop(), $('fileview-download'));
+});
+renderFiles();
+
 function renderState() {
   const info = state.info || {};
   if (!state.online) setBadge('getrennt', 'bad');
@@ -804,6 +1097,7 @@ function renderState() {
   $('stop').hidden = !(info.busy && state.online);
   $('attach').hidden = !info.images;   // ältere miniCode-Versionen können keine Bilder
   renderSessions();
+  filesStateSync();
   renderActivity();
   const opt = [...$('agent').options].find((o) => o.value === state.agent);
   const a = state.agents.find((x) => x.id === state.agent);
@@ -1473,7 +1767,9 @@ $('menu').addEventListener('click', (ev) => { if (ev.target === $('menu')) close
 document.addEventListener('keydown', (ev) => {
   if (ev.key !== 'Escape') return;
   if (!$('menu').hidden) closeMenu();
+  else if (!$('fileview').hidden) $('fileview').hidden = true;
   else if ($('app').classList.contains('side-open')) toggleSide(false);
+  else if ($('app').classList.contains('files-open')) toggleFiles(false);
 });
 
 // ------------------------------------------------------------------ Info-Popup

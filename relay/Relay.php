@@ -219,6 +219,7 @@ final class Relay
             'POST /agent/bye' => Agents::bye(),
             'GET /agent/upload' => Agents::upload(),
             'POST /agent/upload' => Agents::uploadImage(),
+            'POST /agent/file' => Agents::uploadFile(),
             // Verknüpfen: miniCode startet und fragt ab, der Nutzer bestätigt den Code
             'POST /pair/start' => Agents::pairStart(),
             'POST /pair/poll' => Agents::pairPoll(),
@@ -363,6 +364,7 @@ final class Relay
       <label class="agent-pick"><select id="agent" aria-label="miniCode-Instanz"></select><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></label>
       <div class="sub"><span id="badge" class="badge"></span><span id="status" class="status"></span></div>
     </div>
+    <button id="files-open" type="button" class="icon" aria-label="Dateien" title="Dateien und Ordner"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg></button>
     <button id="info-open" type="button" class="icon" aria-label="Details" title="Kontext, Modell und Kosten ansehen"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg></button>
     <button id="menu-open" type="button" class="icon" aria-label="Einstellungen" title="Einstellungen"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span id="menu-dot" class="dot" hidden></span></button>
     <div id="info" class="info" hidden></div>
@@ -387,7 +389,31 @@ final class Relay
     </form>
   </div>
   </div>
+  <div id="files-scrim" class="scrim"></div>
+  <aside id="files" class="fside" aria-label="Dateien">
+    <div class="fside-head">
+      <h2>Dateien</h2>
+      <button id="files-up" type="button" class="icon" aria-label="Übergeordneter Ordner" title="Übergeordneter Ordner"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
+      <button id="files-refresh" type="button" class="icon" aria-label="Neu laden" title="Neu laden"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg></button>
+      <button id="files-close" type="button" class="icon side-close" aria-label="Dateien schließen" title="Dateien schließen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    </div>
+    <div id="files-path" class="files-path" aria-label="Ordner"></div>
+    <ul id="files-list" class="files-list"></ul>
+    <p id="files-status" class="files-status dim" role="status"></p>
+  </aside>
 </main>
+<div id="fileview" class="fileview" hidden>
+  <div class="fileview-box" role="dialog" aria-modal="true" aria-labelledby="fileview-title">
+    <div class="fileview-head">
+      <b id="fileview-title"></b>
+      <span id="fileview-meta" class="fileview-meta dim"></span>
+      <button id="fileview-download" type="button" class="icon" aria-label="Herunterladen" title="Herunterladen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m-5-5 5 5 5-5M5 19h14"/></svg></button>
+      <button id="fileview-close" type="button" class="icon" aria-label="Schließen" title="Schließen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    </div>
+    <pre id="fileview-body" class="fileview-body" tabindex="0"></pre>
+    <p id="fileview-note" class="fileview-note dim" hidden></p>
+  </div>
+</div>
 <div id="lightbox" class="lightbox" hidden><img alt=""><p class="lightbox-status" hidden></p></div>
 <aside id="menu" class="menu" hidden>
   <div class="drawer">
