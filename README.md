@@ -124,10 +124,14 @@ Anbieter keinen Verbrauch meldet und geschätzt wird). Die Größe des Fensters 
 
 Ab `compact_at` (Default 0.75, `0` schaltet ab) lässt miniCode das Modell den Verlauf zusammenfassen
 und arbeitet mit der Zusammenfassung weiter, auch mitten in einem Zug und in Subagenten. `/compact`
-löst das von Hand aus. Lehnt ein Anbieter eine Anfrage als zu lang ab (Fenster kleiner als
-angenommen), kürzt miniCode alte Tool-Ausgaben, fasst zusammen und wiederholt den Schritt einmal.
-Bei Modellen mit sehr großem Fenster lohnt ein kleinerer Wert über `/context`, weil jeder Schritt
-den ganzen Verlauf als Eingabe kostet.
+löst das von Hand aus. Die Zusammenfassung wird ohne Tools und mit begrenzter Ausgabe angefordert
+(höchstens ein Viertel des Restfensters), damit sie sicher hineinpasst; der Verlauf davor wird
+ersetzt, sodass danach nur die (kleine) Zusammenfassung im Kontext steht. Lehnt ein Anbieter eine
+Anfrage als zu lang ab (Fenster kleiner als angenommen), kürzt miniCode alte Tool-Ausgaben, fasst
+zusammen und wiederholt den Schritt einmal. `/context` zeigt zusätzlich, wie viele Eingabe-Tokens
+der letzten Anfrage aus dem Anbieter-Cache kamen (z.B. `davon 12k aus dem Cache`). Bei Modellen mit
+sehr großem Fenster lohnt ein kleinerer Wert über `/context`, weil jeder Schritt den ganzen Verlauf
+als Eingabe kostet.
 
 ## Sitzung fortsetzen
 

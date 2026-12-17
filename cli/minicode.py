@@ -1770,6 +1770,7 @@ class AnthropicBackend:
         self.model, self.effort, self.max_tokens = model, effort, max_tokens
         self.messages: list = []
         self.used, self.exact = 0, True  # Tokens im Kontext nach dem letzten Schritt
+        self.cached = 0  # davon aus dem Anbieter-Cache gelesen (letzte Anfrage)
         self.cost = 0.0  # kumulierte, vom Anbieter gemeldete Kosten (USD) dieser Sitzung
 
     def query_window(self) -> int | None:
@@ -1809,17 +1810,18 @@ class AnthropicBackend:
             content += [{"type": "text", "text": image_label(img, n)}, self.image_part(img)]
         self.messages.append({"role": "user", "content": content + [{"type": "text", "text": text}]})
 
-    def request(self, system: str, tools: list[dict], on_text):
+    def request(self, system: str, tools: list[dict], on_text, limit: int | None = None):
         kwargs = dict(
-            model=self.model, max_tokens=self.max_tokens,
+            model=self.model, max_tokens=min(limit, self.max_tokens) if limit else self.max_tokens,
             system=system,
-            tools=[{"name": t["name"], "description": t["description"],
-                    "input_schema": t["parameters"]} for t in tools],
             messages=self.messages,
             thinking={"type": "adaptive"},
             output_config={"effort": self.effort},
             cache_control={"type": "ephemeral"},
         )
+        if tools:  # ohne Tools (z.B. Zusammenfassung): Feld ganz weglassen
+            kwargs["tools"] = [{"name": t["name"], "description": t["description"],
+                                "input_schema": t["parameters"]} for t in tools]
         if not self.foundry and self.model.startswith(FALLBACK_MODELS):
             # Bei Ablehnung durch Safety-Klassifikatoren automatisch auf ein Fallback-Modell wechseln
             stream_ctx = self.client.beta.messages.stream(
@@ -1832,22 +1834,23 @@ class AnthropicBackend:
                     on_text(event.delta.text)
             return stream.get_final_message()
 
-    def step(self, system: str, tools: list[dict], on_text) -> list[tuple[str, str, dict]]:
+    def step(self, system: str, tools: list[dict], on_text, limit: int | None = None) -> list[tuple[str, str, dict]]:
         """Ein Modellaufruf. Gibt Tool-Calls als (id, name, input) zurueck; [] = fertig."""
         import anthropic
         try:
-            msg = self.request(system, tools, on_text)
+            msg = self.request(system, tools, on_text, limit)
         except anthropic.BadRequestError as e:
             # Thinking-Bloecke gelten nur fuer den Verlauf, in dem sie entstanden sind (gleicher
             # System-Prompt, gleiche Tools). Passt das nicht mehr: einmal ohne sie wiederholen.
             text = str(e).lower()
             if "thinking" not in text or "signature" not in text or not strip_thinking(self.messages):
                 raise
-            msg = self.request(system, tools, on_text)
+            msg = self.request(system, tools, on_text, limit)
         u = msg.usage
         self.cost += usage_cost(u)
         self.used = ((u.input_tokens or 0) + (getattr(u, "cache_read_input_tokens", 0) or 0)
                      + (getattr(u, "cache_creation_input_tokens", 0) or 0) + (u.output_tokens or 0))
+        self.cached = getattr(u, "cache_read_input_tokens", 0) or 0
 
         if msg.stop_reason == "refusal":
             # Nichts in den Verlauf uebernehmen: der Aufrufer verwirft den Zug
@@ -1972,6 +1975,7 @@ class AzureOpenAIBackend:
     keep_details = False  # reasoning_details zurueckgeben (OpenRouter)
     send_usage = True    # stream_options.include_usage mitsenden?
     used, exact = 0, True
+    cached = 0           # davon aus dem Anbieter-Cache gelesen (letzte Anfrage)
 
     def chat_extra(self) -> dict:
         return {"reasoning_effort": self.effort}
@@ -2047,10 +2051,10 @@ class AzureOpenAIBackend:
         if pics:
             self.add_user(VIEW_NOTE, pics)
 
-    def step(self, system: str, tools: list[dict], on_text) -> list[tuple[str, str, dict]]:
+    def step(self, system: str, tools: list[dict], on_text, limit: int | None = None) -> list[tuple[str, str, dict]]:
         mode = self.cfg.get("azure_api", "auto")
         if mode == "chat" or (mode == "auto" and self.model in self.cfg.get("azure_chat_only", [])):
-            return self.step_chat(system, tools, on_text)
+            return self.step_chat(system, tools, on_text, limit)
         streamed = []
 
         def tee(t: str):
@@ -2058,14 +2062,14 @@ class AzureOpenAIBackend:
             on_text(t)
 
         try:
-            return self.step_responses(system, tools, tee)
+            return self.step_responses(system, tools, tee, limit)
         except self.openai.APIStatusError as e:
             # 400/404/405/501 vor der ersten Ausgabe: Deployment kann (dieses) Responses nicht
             if mode != "auto" or streamed or e.status_code not in (400, 404, 405, 501):
                 raise
             responses_error = e
         try:
-            calls = self.step_chat(system, tools, on_text)
+            calls = self.step_chat(system, tools, on_text, limit)
         except self.openai.APIStatusError:
             # Chat scheitert ebenfalls -> es lag nicht an der Schnittstelle; urspruenglichen Fehler zeigen
             raise responses_error
@@ -2081,19 +2085,23 @@ class AzureOpenAIBackend:
                                 "(gespeichert)", "yellow"))
         return calls
 
-    def step_responses(self, system: str, tools: list[dict], on_text) -> list[tuple[str, str, dict]]:
-        stream = self.client.responses.create(
+    def step_responses(self, system: str, tools: list[dict], on_text, limit: int | None = None) -> list[tuple[str, str, dict]]:
+        kwargs = dict(
             model=self.model,
             instructions=system,
             input=self.messages,
-            tools=[{"type": "function", "name": t["name"], "description": t["description"],
-                    "parameters": t["parameters"], "strict": False} for t in tools],
             reasoning={"effort": self.effort},
             # zustandslos: Reasoning kommt verschluesselt zurueck und wird im Verlauf mitgeschickt
             store=False,
             include=["reasoning.encrypted_content"],
             stream=True,
         )
+        if tools:  # ohne Tools (z.B. Zusammenfassung): Feld ganz weglassen
+            kwargs["tools"] = [{"type": "function", "name": t["name"], "description": t["description"],
+                                "parameters": t["parameters"], "strict": False} for t in tools]
+        if limit:  # z.B. Zusammenfassung: Ausgabe begrenzen
+            kwargs["max_output_tokens"] = limit
+        stream = self.client.responses.create(**kwargs)
         final = None
         with stream:
             for event in stream:
@@ -2112,6 +2120,7 @@ class AzureOpenAIBackend:
         if u:
             self.cost += usage_cost(u)
             self.used, self.exact = (u.input_tokens or 0) + (u.output_tokens or 0), True
+            self.cached = cached_tokens(u)
         incomplete = final.status == "incomplete"
         if incomplete:
             reason = getattr(final.incomplete_details, "reason", None)
@@ -2126,15 +2135,19 @@ class AzureOpenAIBackend:
                 calls.append((item.call_id, item.name, self.parse_args(item.arguments, incomplete)))
         return calls
 
-    def step_chat(self, system: str, tools: list[dict], on_text) -> list[tuple[str, str, dict]]:
-        # Kein max_completion_tokens: das Limit des Deployments gilt (modellabhaengig)
+    def step_chat(self, system: str, tools: list[dict], on_text, limit: int | None = None) -> list[tuple[str, str, dict]]:
+        # Kein max_completion_tokens: das Limit des Deployments gilt (modellabhaengig).
+        # limit (nur fuer die Zusammenfassung) geht als max_tokens ueber extra_body mit.
+        extra = dict(self.chat_extra())
+        if limit:
+            extra["extra_body"] = {**(extra.get("extra_body") or {}), "max_tokens": limit}
         stream = self.client.chat.completions.create(
             model=self.model,
             messages=[{"role": "system", "content": system}] + self.chat_messages(),
-            tools=[{"type": "function", "function": t} for t in tools],
+            **({"tools": [{"type": "function", "function": t} for t in tools]} if tools else {}),
             stream=True,
             **({"stream_options": {"include_usage": True}} if self.send_usage else {}),
-            **self.chat_extra(),
+            **extra,
         )
         text, thought, calls, finish, usage, details = "", "", {}, None, None, []
         with stream:
@@ -2173,9 +2186,11 @@ class AzureOpenAIBackend:
             self.cost += usage_cost(usage)
         if usage and getattr(usage, "prompt_tokens", None):
             self.used, self.exact = usage.prompt_tokens + (usage.completion_tokens or 0), True
+            self.cached = cached_tokens(usage)
         else:  # Anbieter meldet keinen Verbrauch: grob schaetzen (4 Zeichen je Token)
             self.used = estimate_tokens(system, self.messages) + (len(text) + len(thought)) // 4
             self.exact = False
+            self.cached = 0
         if finish == "length":
             on_text("\n[Ausgabelimit erreicht]\n")
         # Reasoning haengt an der ersten Nachricht des Schritts (Text, sonst erster Tool-Aufruf)
@@ -2256,8 +2271,8 @@ class CompatBackend(AzureOpenAIBackend):
                 return None
         return None
 
-    def step(self, system: str, tools: list[dict], on_text) -> list[tuple[str, str, dict]]:
-        return self.step_chat(system, tools, on_text)
+    def step(self, system: str, tools: list[dict], on_text, limit: int | None = None) -> list[tuple[str, str, dict]]:
+        return self.step_chat(system, tools, on_text, limit)
 
 
 class GeminiBackend(CompatBackend):
@@ -2378,6 +2393,25 @@ def estimate_tokens(system: str, messages: list) -> int:
     blobs = re.findall(r"[A-Za-z0-9+/]{4000,}={0,2}", raw) if count_images(messages) else []
     # Bilddaten (Base64) zaehlen nicht nach ihrer Laenge: grob 1600 Tokens je Bild
     return (len(system) + len(raw) - sum(map(len, blobs))) // 4 + 1600 * len(blobs)
+
+
+def cached_tokens(usage) -> int:
+    """Eingabe-Tokens der letzten Anfrage aus dem Anbieter-Cache (0 = keine Angabe oder kein Cache).
+
+    OpenAI-kompatibel/OpenRouter: usage.prompt_tokens_details.cached_tokens; Responses-API:
+    usage.input_tokens_details.cached_tokens; DeepSeek direkt: usage.prompt_cache_hit_tokens.
+    """
+    if usage is None:
+        return 0
+    for holder in ("prompt_tokens_details", "input_tokens_details"):
+        d = getattr(usage, holder, None) or {}
+        val = d.get("cached_tokens") if isinstance(d, dict) else getattr(d, "cached_tokens", None)
+        if isinstance(val, int) and val > 0:
+            return val
+    hit = getattr(usage, "prompt_cache_hit_tokens", None)
+    if hit is None:
+        hit = (getattr(usage, "model_extra", None) or {}).get("prompt_cache_hit_tokens")
+    return int(hit) if isinstance(hit, int) and hit > 0 else 0
 
 
 def usage_cost(usage) -> float:
@@ -2520,11 +2554,15 @@ class Agent:
         before, mark, parts = b.used, len(b.messages), []
         if not mark:
             return False
+        # Prompt ans Ende anhaengen: der bestehende Prefix bleibt gleich (Cache-Treffer beim Anbieter)
         b.add_user(COMPACT_PROMPT)
         who = "" if not self.is_sub else f"{self.label.removeprefix('sub:')}: "
+        # Ohne Tools (das Modell soll zusammenfassen statt Befehle aufzurufen) und mit begrenzter
+        # Ausgabe (ein Viertel des Restfensters), damit die Zusammenfassung sicher hineinpasst.
+        limit = max(1024, (self.window()[0] - before) // 4)
         try:
             with STATUS.task(f"{who}fasst den Verlauf zusammen", turn):
-                b.step(self.system, self.tools, parts.append)  # Tool-Aufrufe darin verfallen
+                b.step(self.system, [], parts.append, limit=limit)
         except BaseException:
             del b.messages[mark:]
             raise
@@ -2535,7 +2573,7 @@ class Agent:
         b.messages[:] = []
         b.add_user(SUMMARY_HEAD.format(summary) + (SUMMARY_CONTINUE if mid_turn else ""))
         self.turn_start = len(b.messages)
-        b.used, b.exact = estimate_tokens(self.system, b.messages), False
+        b.used, b.exact, b.cached = estimate_tokens(self.system, b.messages), False, 0
         with PRINT_LOCK:
             name = "Verlauf zusammengefasst" if not self.is_sub else f"{who}Verlauf zusammengefasst"
             show_call("main", name, f"{fmt_tokens(before)} → ~{fmt_tokens(b.used)} Tokens")
@@ -4288,6 +4326,9 @@ def context_line(agent: "Agent", detail: bool = False) -> str:
     cost = getattr(b, "cost", 0.0)
     if cost:
         line += f" · {fmt_cost(cost)}"
+    cached = getattr(b, "cached", 0)
+    if detail and cached:  # wie viel der letzten Eingabe aus dem Anbieter-Cache kam
+        line += f" · davon {fmt_tokens(cached)} aus dem Cache"
     return f"{b.model}: {line} · Fenster {source}" if detail else line
 
 
