@@ -759,9 +759,10 @@ input[type=radio] { accent-color: var(--accent); }
 
 /* Bilder: Anhänge im Eingabefeld, Vorschau in der Blase, Großansicht */
 .attachments { display: flex; flex-wrap: wrap; gap: .5rem; padding: .15rem 0 .35rem; }
-.image-choice { display: flex; align-items: center; gap: .5rem; padding: .15rem 0 .35rem; font-size: .75rem; color: var(--dim); }
-.image-choice label { flex-shrink: 0; }
-.image-choice select { flex: 1; min-width: 0; padding: .3rem .55rem; font-size: .78rem; border-radius: .75rem; }
+.image-choice { display: grid; gap: .25rem; min-width: 0; max-width: 100%; padding: .15rem 0 .35rem; font-size: .75rem; color: var(--dim); }
+.image-choice[hidden] { display: none; }
+.image-choice label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.image-choice select { width: 100%; min-width: 0; max-width: 100%; padding: .3rem .55rem; font-size: .8rem; border-radius: .75rem; text-overflow: ellipsis; }
 .att {
   position: relative;
   width: 4rem;
