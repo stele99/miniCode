@@ -116,8 +116,8 @@ Anbieter keinen Verbrauch meldet und geschätzt wird). Die Größe des Fensters 
 1. `context_windows` in `settings.json`, gesetzt mit `/context <tokens>` für das aktuelle Modell
    (`200000`, `200k`, `1m`; `/context 0` löscht den Eintrag)
 2. der API des Anbieters, wo sie das Fenster nennt: Anthropic (Models-API) und OpenAI-kompatible
-   Anbieter, deren `/models` ein Feld wie `context_length` liefert (z.B. OpenRouter). Azure-Deployments,
-   Foundry, DeepSeek und Z.ai nennen es nicht.
+   Anbieter, deren `/models` ein Feld wie `context_length` liefert (z.B. OpenRouter, OpenUncensored).
+   Azure-Deployments, Foundry, DeepSeek und Z.ai nennen es nicht.
 3. sonst `context_window` (Default 200 000)
 
 `/context` ohne Angabe zeigt Fenster, Quelle und Belegung.
@@ -260,12 +260,13 @@ im Klartext). Exports oder Dateipflege sind nicht nötig; Umgebungsvariablen gre
 | `zai` (Z.ai / GLM) | Base-URL (vorbelegt: `https://api.z.ai/api/paas/v4/`), API-Key | z.B. `glm-5.4` | `ZAI_API_KEY` |
 | `gemini` (Google) | Base-URL (vorbelegt: `https://generativelanguage.googleapis.com/v1beta/openai/`), API-Key aus Google AI Studio | z.B. `gemini-3.1-pro-preview`, `gemini-3.8-flash` | `GEMINI_API_KEY` |
 | `openrouter` | Base-URL (vorbelegt: `https://openrouter.ai/api/v1`), API-Key | `anbieter/modell`, Auswahl: Top 20 nach Beliebtheit | `OPENROUTER_API_KEY` |
+| `openuncensored` | Base-URL (vorbelegt: `https://api.openuncensored.com/v1`), API-Key | z.B. `deepseek-v4.1-flash-1214-uncensored`, Auswahl: alle erreichbaren Textmodelle | `OPENUNCENSORED_API_KEY` |
 | eigener Name | Base-URL, API-Key | Modellname des Anbieters | `<NAME>_API_KEY` |
 
 ### Weitere Anbieter (OpenAI-kompatibel)
 
 Jeder Anbieter mit OpenAI-kompatibler Chat-Completions-Schnittstelle lässt sich per API-Key
-einbinden. `deepseek`, `zai` und `gemini` sind vorbelegt: `/connect deepseek` fragt nur noch den Key
+einbinden. `deepseek`, `zai`, `gemini` und `openuncensored` sind vorbelegt: `/connect deepseek` fragt nur noch den Key
 (Base-URL und Modell mit Enter übernehmen). Für alle anderen legt `/connect <name>` einen neuen Provider an und
 fragt Base-URL (bis vor `/chat/completions`), API-Key und Modell, z.B. `/connect openrouter` mit
 `https://openrouter.ai/api/v1`. Danach wechselt man mit `/provider <name>` oder `-p <name>`.
@@ -289,11 +290,12 @@ fragt Base-URL (bis vor `/chat/completions`), API-Key und Modell, z.B. `/connect
   12/2026). Für `glm-5.4` ist das Kontextfenster laut Doku (1M) hinterlegt.
 - Das Reasoning dieser Modelle (`reasoning_content`) wird im Verlauf unverändert zurückgegeben,
   damit sie zwischen Tool-Aufrufen weiterdenken können.
-- `/effort` geht bei `deepseek`, `zai` und `gemini` als `reasoning_effort` mit. Bei eigenen Anbietern
-  wird es nicht gesendet; `"effort": true` im Eintrag unter `credentials` in `settings.json` schaltet es ein.
-- Den Token-Verbrauch fragt miniCode bei `deepseek` und `gemini` ab (`stream_options.include_usage`),
-  bei `zai` und eigenen Anbietern wird er geschätzt; `"usage": true` im `credentials`-Eintrag schaltet die
-  Abfrage ein, wenn der Anbieter sie unterstützt.
+- `/effort` geht bei `deepseek`, `zai`, `gemini` und `openuncensored` als `reasoning_effort` mit. Bei
+  eigenen Anbietern wird es nicht gesendet; `"effort": true` im Eintrag unter `credentials` in
+  `settings.json` schaltet es ein.
+- Den Token-Verbrauch fragt miniCode bei `deepseek`, `gemini` und `openuncensored` ab
+  (`stream_options.include_usage`), bei `zai` und eigenen Anbietern wird er geschätzt; `"usage": true`
+  im `credentials`-Eintrag schaltet die Abfrage ein, wenn der Anbieter sie unterstützt.
 - Z.ai: Der GLM Coding Plan hat eine eigene Base-URL (`https://api.z.ai/api/coding/paas/v4`) und
   eigene Keys; laut Z.ai ist er auf offiziell unterstützte Tools beschränkt.
 - Die Sicherheitsprüfung nutzt als Default Microsoft Decision auf Azure. Ohne Azure-Zugang stellt
@@ -338,6 +340,29 @@ fragt Base-URL (bis vor `/chat/completions`), API-Key und Modell, z.B. `/connect
   Sitzungen.
 - **Verbrauch:** kommt mit `usage: {"include": true}` am Ende jeder Antwort (Tokens im Status).
 - Als App-Name geht `X-Title: miniCode` mit, sonst nichts über Nutzer oder Projekt.
+
+### OpenUncensored
+
+`/connect openuncensored` fragt Base-URL und API-Key (von openuncensored.com; Schlüssel beginnen mit
+`ou-`, Guthaben ist prepaid); Base-URL und Modell mit Enter übernehmen. Alternativ
+`OPENUNCENSORED_API_KEY` setzen. Die API ist OpenAI-kompatibel (Chat Completions) und bündelt
+Dutzende unzensierte Modelle hinter einem Schlüssel.
+
+- **Modelle:** `/model` zeigt die Textmodelle aus `GET /v1/models`, alphabetisch, deine Favoriten
+  darüber. Modelle, die gerade kein Anbieter bedienen kann (`available: false`), fehlen in der
+  Auswahl; mit `/model <id>` gehen sie trotzdem. Jedes Modell steht mit seinem Preis je 1M Tokens
+  (Eingabe · Ausgabe) in der Auswahl. Tool-Aufrufe reicht die API an die Modelle weiter; manche
+  unzensierte Modelle schleifen dabei, die Rangliste auf openuncensored.com nennt dafür Werte.
+- **Kontextfenster:** aus `context_length` der Modellliste (bis 1M Tokens).
+- **Denkaufwand:** `/effort` geht als `reasoning_effort` mit; die `-thinking`-Varianten sind die
+  Denk-Modelle der Liste. Das Reasoning (`reasoning_content`) gibt miniCode wie bei DeepSeek im
+  Verlauf zurück.
+- **Verbrauch:** Tokens und Kosten je Antwort kommen am Ende mit (`usage.cost` in USD, erscheint im
+  Status). Der Preis in der Auswahl ist der des günstigsten Anbieters; weicht die API auf einen
+  anderen aus, kann die Abrechnung abweichen.
+- **Routing:** die API wählt standardmäßig den günstigsten Anbieter mit mindestens 100 Tokens/s;
+  fixes Routing (z.B. `cheapest`, `fastest`) lässt sich im Kontobereich von openuncensored.com je
+  Schlüssel einstellen.
 
 ### Azure-Schnittstelle
 

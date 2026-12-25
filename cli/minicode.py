@@ -4,7 +4,7 @@
 Tools: bash, memory, subagent, ask_user (genau eine Subagenten-Ebene; Subagenten haben nur
 bash + memory).
 Backends: azure (Azure OpenAI), foundry (Claude auf Azure Foundry), anthropic (Claude API),
-OpenAI-kompatible Anbieter (deepseek, zai, gemini, eigene).
+OpenAI-kompatible Anbieter (deepseek, zai, gemini, openrouter, openuncensored, eigene).
 """
 from __future__ import annotations
 
@@ -59,7 +59,7 @@ def project_memory() -> Path:
             / str(Path.cwd().resolve()).replace(os.sep, "-") / "MEMORY.md")
 
 DEFAULTS = {
-    "provider": "azure",          # azure | foundry | anthropic | deepseek | zai | gemini | eigener
+    "provider": "azure",          # azure | foundry | anthropic | deepseek | zai | gemini | openrouter | openuncensored | eigener
     "model": "gpt-6.2-sol",       # bei azure: Deployment-Name
     "effort": "medium",           # low | medium | high | xhigh | max
     "subagent_model": None,       # None = gleiches Modell wie Hauptagent
@@ -130,6 +130,11 @@ COMPAT = {
     # reasoning_details zurueckgeben, Modellliste nur mit Tool-Unterstuetzung)
     "openrouter": {"base_url": "https://openrouter.ai/api/v1", "model": "~anthropic/claude-sonnet-latest",
                    "env": "OPENROUTER_API_KEY", "effort": True, "usage": True},
+    # OpenUncensored: unzensierte Modelle hinter einer OpenAI-kompatiblen API (OpenUncensoredBackend:
+    # Modellliste nur mit erreichbaren Modellen, Preise fuer die Auswahl, Fenster aus context_length)
+    "openuncensored": {"base_url": "https://api.openuncensored.com/v1",
+                       "model": "deepseek-v4.1-flash-1214-uncensored",
+                       "env": "OPENUNCENSORED_API_KEY", "effort": True, "usage": True},
     # Google Gemini ueber die OpenAI-kompatible Schnittstelle (GeminiBackend: Thought Signatures,
     # Modellliste ohne "models/", Fenster aus der nativen API)
     "gemini": {"base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
@@ -2388,6 +2393,39 @@ class OpenRouterBackend(CompatBackend):
         return [mid for mid, text in _ALL_MODELS[self.name] if all(t in text for t in terms)]
 
 
+class OpenUncensoredBackend(CompatBackend):
+    """OpenUncensored (https://api.openuncensored.com/v1): unzensierte Modelle hinter einer
+    OpenAI-kompatiblen API, aehnlich OpenRouter.
+
+    Die Modellliste nennt nur erreichbare Textmodelle (available) und je Modell den Preis pro Token
+    sowie context_length. Denkaufwand geht als reasoning_effort mit (die -thinking-Modelle), die
+    Kosten stehen als usage.cost in der Antwort, Reasoning zurueck als reasoning_content.
+    """
+
+    def _usable(self, m) -> dict | None:
+        """Daten, wenn das Modell gerade erreichbar ist; merkt sich den Preis je Token."""
+        data = m.model_dump()
+        if data.get("available") is False or data.get("modality") not in (None, "text"):
+            return None
+        pricing = data.get("pricing")
+        if isinstance(pricing, dict):
+            prices = {}
+            for k, v in pricing.items():
+                try:
+                    if float(v) >= 0:
+                        prices[k] = float(v)
+                except (TypeError, ValueError):
+                    continue
+            if prices:
+                _PRICES[(self.name, m.id)] = prices
+        return data
+
+    def list_models(self) -> list[str]:
+        """Alle gerade erreichbaren Textmodelle; jedes geht mit /model <id> auch so."""
+        models = self.client.with_options(timeout=10, max_retries=0).models.list()
+        return [m.id for m in models if self._usable(m) is not None]
+
+
 def estimate_tokens(system: str, messages: list) -> int:
     raw = json.dumps(messages, default=str)
     blobs = re.findall(r"[A-Za-z0-9+/]{4000,}={0,2}", raw) if count_images(messages) else []
@@ -2507,6 +2545,8 @@ def make_backend(cfg: dict, model: str, effort: str):
         return GeminiBackend(provider, model, effort, cfg)
     if provider == "openrouter":
         return OpenRouterBackend(provider, model, effort, cfg)
+    if provider == "openuncensored":
+        return OpenUncensoredBackend(provider, model, effort, cfg)
     if provider in COMPAT or cfg.get("credentials", {}).get(provider, {}).get("base_url"):
         return CompatBackend(provider, model, effort, cfg)
     if provider in ("anthropic", "foundry"):
@@ -5031,7 +5071,7 @@ def read_prompt_remote(session, toolbar: str) -> str:
 def main():
     ap = argparse.ArgumentParser(description="miniCode - minimales Coding-Harness")
     ap.add_argument("-p", "--provider",
-                    help="azure, foundry, anthropic, deepseek, zai, gemini, openrouter oder eigener")
+                    help="azure, foundry, anthropic, deepseek, zai, gemini, openrouter, openuncensored oder eigener")
     ap.add_argument("-m", "--model")
     ap.add_argument("-e", "--effort", choices=EFFORTS)
     ap.add_argument("--yolo", action="store_true", help="bash ohne Rueckfrage ausfuehren")
