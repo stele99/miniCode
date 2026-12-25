@@ -553,7 +553,8 @@ function apply(ev) {
     }
     case 'files':
     case 'file':
-    case 'download': {
+    case 'download':
+    case 'deleted': {
       const fw = state.fileWaits[d.req];
       if (fw) fw(d);
       break;
@@ -828,6 +829,7 @@ const FILES_ICON = {
   dir: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>',
   file: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 3.5h7l4 4v13h-11z"/><path d="M13.5 3.5v4h4"/></svg>',
   down: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m-5-5 5 5 5-5M5 19h14"/></svg>',
+  del: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5M10 11v4.5M14 11v4.5"/></svg>',
 };
 
 function fileSize(n) {
@@ -1027,8 +1029,39 @@ function fileRow(e) {
     dl.setAttribute('aria-label', `${e.name} herunterladen`);
     dl.addEventListener('click', () => filesDownload(rel, e.name, dl));
     li.append(dl);
+    if (filesDeletable()) {
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'icon file-del';
+      del.innerHTML = FILES_ICON.del;   // festes SVG, kein Nutzertext
+      del.title = `${e.name} löschen`;
+      del.setAttribute('aria-label', `${e.name} löschen`);
+      del.addEventListener('click', () => filesDelete(rel, e.name));
+      li.append(del);
+    }
   }
   return li;
+}
+
+/** Löschen nur im Ordner der aktiven Session anbieten (miniCode prüft es zusätzlich). */
+function filesDeletable() {
+  const s = filesSessionPath();
+  if (s === '') return true;
+  return files.path === s || String(files.path || '').startsWith(s + '/');
+}
+
+/** Datei nach Rückfrage löschen und die Liste neu laden. */
+async function filesDelete(rel, name) {
+  if (!confirm(`„${rel}“ endgültig löschen?`)) return;
+  const agent = state.agent;
+  files.note = '';
+  files.pending = rel;
+  renderFiles();
+  const res = await filesRequest('delete', rel);
+  if (agent !== state.agent) return;
+  files.pending = '';
+  if (res.error) { files.note = `${name}: ${res.error}`; renderFiles(); return; }
+  filesLoad();   // Datei ist weg: Liste frisch holen
 }
 
 /** Datei herunterladen: miniCode lädt sie ans Relay, der Browser holt sie von dort (wie ein Upload). */

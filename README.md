@@ -394,7 +394,9 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
   sandbox-iframe: Skripte aus, kein Zugriff auf die Oberfläche), Bilder in der Lightbox,
   Binärdateien nur mit Hinweis und Download. Herunterladen: ⤓ in der Liste oder im Vorschaufenster
   (miniCode lädt die Datei dafür ans Relay, höchstens 20 MB, dort wie Bilder nach 10 Tagen
-  gelöscht). miniCode liest die Dateien selbst (Befehle `files`/`file`/`download` über das Relay).
+  gelöscht). Löschen: Papierkorb in der Liste, nach Rückfrage – nur Dateien im Ordner der aktiven
+  Session und nicht in `.minicode`. miniCode liest und löscht die Dateien selbst (Befehle
+  `files`/`file`/`download`/`delete` über das Relay).
 - **Als App (PWA):** Die Oberfläche lässt sich auf den Startbildschirm legen und läuft dann in einem
   eigenen Fenster ohne Browserleiste. Android/Chrome und PC (Chrome, Edge): Menü → **App** →
   „Als App installieren“ (oder das Installieren-Symbol in der Adressleiste). iPhone/iPad: in Safari

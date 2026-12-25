@@ -15,8 +15,8 @@ use Throwable;
 final class Agents
 {
     public const KEEP_DAYS = 7;            // getrennte Instanzen werden danach gelöscht
-    private const AGENT_KINDS = ['out', 'prompt', 'question', 'answered', 'state', 'notice', 'activity', 'switched', 'image', 'files', 'file', 'download'];
-    private const COMMAND_KINDS = ['prompt', 'answer', 'interrupt', 'image', 'files', 'file', 'download'];
+    private const AGENT_KINDS = ['out', 'prompt', 'question', 'answered', 'state', 'notice', 'activity', 'switched', 'image', 'files', 'file', 'download', 'deleted'];
+    private const COMMAND_KINDS = ['prompt', 'answer', 'interrupt', 'image', 'files', 'file', 'download', 'delete'];
     // Wie lange eine Abfrage auf Neues wartet. Jede wartende Abfrage belegt einen PHP-Thread; hat der
     // Container nur wenige (FrankenPHP: 2 je CPU), stehen alle anderen Anfragen sonst Sekunden an.
     // Standard 0: sofort antworten, die Clients fragen nach retryMs() wieder. Mit genug Threads
@@ -491,8 +491,9 @@ final class Agents
             }
             $data['req'] = $req;
         }
-        if ($kind === 'files' || $kind === 'file' || $kind === 'download') {
-            // Dateibrowser im Web-UI: miniCode antwortet mit "files" (Ordnerliste), "file" (Text) oder "download"
+        if ($kind === 'files' || $kind === 'file' || $kind === 'download' || $kind === 'delete') {
+            // Dateibrowser im Web-UI: miniCode antwortet mit "files" (Ordnerliste), "file" (Text),
+            // "download" (Datei ans Relay) oder "deleted" (Datei gelöscht)
             $data['text'] = Relay::text($b['text'] ?? '', 1000);
             $req = is_string($b['req'] ?? null) ? $b['req'] : '';
             if (($kind !== 'files' && trim($data['text']) === '') || !preg_match('/^[a-f0-9]{16,32}$/', $req)) {

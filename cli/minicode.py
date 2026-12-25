@@ -3499,6 +3499,29 @@ class Remote:
                     pass
             self.emit("download", req=req, path=rel, error=msg)
 
+    def send_delete(self, path: str, req: str) -> None:
+        """Datei loeschen, nur im Ordner der aktiven Session und nicht in .minicode (Session-Daten)."""
+        rel = ""
+        try:
+            p = browse_path(path)
+            rel = browse_rel(p)
+            if not in_root_of(Path(os.getcwd()), p):  # aktuelle Session - nicht andere Ordner im Startordner
+                raise HarnessError(f"nur Dateien im Ordner dieser Session ({tilde(os.getcwd())})")
+            if ".minicode" in p.relative_to(ROOT).parts:
+                raise HarnessError("Dateien in .minicode werden nicht gelöscht")
+            if p.is_dir():
+                raise HarnessError("Ordner werden nicht gelöscht")
+            if not p.exists():
+                raise HarnessError("Datei gibt es nicht mehr")
+            p.unlink()
+            self.emit("deleted", req=req, path=rel, name=p.name)
+            with PRINT_LOCK:
+                STATUS.clear()
+                print(color(f"🗑 {rel or p.name} gelöscht", "dim"), file=self.real_stdout, flush=True)
+        except Exception as e:
+            msg = str(e) if isinstance(e, HarnessError) else (e.strerror if isinstance(e, OSError) and e.strerror else describe(e))
+            self.emit("deleted", req=req, path=rel, error=msg)
+
     def fetch(self, path: str, timeout: float = 30) -> bytes:
         """GET mit Binaerantwort (Bilder vom Relay)."""
         headers = {"Authorization": f"Bearer {self.token}", "User-Agent": "miniCode-remote/1"}
@@ -3802,6 +3825,10 @@ class Remote:
             path, req = str(data.get("text") or "").strip(), str(data.get("req") or "")
             if path and re.fullmatch(r"[0-9a-f]{16,32}", req):
                 threading.Thread(target=self.send_download, args=(path, req), daemon=True).start()
+        elif kind == "delete":
+            path, req = str(data.get("text") or "").strip(), str(data.get("req") or "")
+            if path and re.fullmatch(r"[0-9a-f]{16,32}", req):
+                threading.Thread(target=self.send_delete, args=(path, req), daemon=True).start()
         elif kind == "interrupt" and self.busy:
             with PRINT_LOCK:
                 STATUS.clear()
