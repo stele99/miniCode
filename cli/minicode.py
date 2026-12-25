@@ -3067,7 +3067,8 @@ def save_session(cfg: dict, agent: "Agent") -> None:
     if not cfg.get("session_save", True) or not b.messages:
         return
     data = {"version": 1, "saved": datetime.datetime.now().isoformat(timespec="minutes"),
-            "provider": cfg["provider"], "model": b.model, "fingerprint": fingerprint(agent),
+            "provider": cfg["provider"], "model": b.model, "effort": cfg["effort"],
+            "fingerprint": fingerprint(agent),
             "used": b.used, "exact": b.exact, "cost": getattr(b, "cost", 0.0),
             "remote_id": getattr(agent, "remote_id", ""), "name": getattr(agent, "name", ""),
             "cwd": os.getcwd(), "messages": b.messages}
@@ -3180,8 +3181,11 @@ def resume_session(cfg: dict, data: dict, keep: tuple = ()) -> "Agent":
                            f"{provider}.")
     same = provider == data["provider"]
     model = cfg["model"] if "model" in keep or not same else data.get("model") or cfg["model"]
-    agent = Agent({**cfg, "provider": provider, "model": model})
-    cfg.update(provider=provider, model=model)
+    effort = cfg["effort"] if "effort" in keep else data.get("effort", cfg["effort"])
+    if effort not in EFFORTS:
+        effort = cfg["effort"]
+    agent = Agent({**cfg, "provider": provider, "model": model, "effort": effort})
+    cfg.update(provider=provider, model=model, effort=effort)
     agent.cfg = cfg
     if hasattr(agent.backend, "cfg"):
         agent.backend.cfg = cfg
@@ -5376,7 +5380,7 @@ def main():
     for k in ("provider", "model", "effort"):
         if getattr(a, k):
             cfg[k] = getattr(a, k)
-    given = tuple(k for k in ("provider", "model") if getattr(a, k))
+    given = tuple(k for k in ("provider", "model", "effort") if getattr(a, k))
     if a.yolo:
         cfg["confirm_bash"] = False
     if a.timeout is not None:
@@ -5505,6 +5509,8 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                         continue
                     cfg["model"] = name  # Verlauf bleibt erhalten
                     agent.backend.set_model(name)
+                    if agent.backend.messages:
+                        save_session(cfg, agent)
                 elif cmd == "/bild":
                     try:
                         paths = shlex.split(line)[1:]
@@ -5554,6 +5560,8 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                 elif cmd == "/effort" and arg in EFFORTS:
                     cfg["effort"] = arg
                     agent.backend.set_effort(arg)
+                    if agent.backend.messages:
+                        save_session(cfg, agent)
                 elif cmd == "/connect":
                     backup = json.dumps(cfg)
                     try:

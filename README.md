@@ -149,8 +149,9 @@ Ordner hält sie aus dem Repository. Es bleiben die letzten 5 Gespräche (`"sess
 
 Ein abgebrochener Zug wird nicht gespeichert, der Stand davor bleibt. `/clear` beginnt ein neues
 Gespräch in einer neuen Datei. Zwei Terminals im selben Verzeichnis schreiben in getrennte Dateien.
-Fortgesetzt wird mit Anbieter und Modell der Sitzung; `-p`/`-m` legen etwas anderes fest, solange das
-Verlaufsformat passt (Claude-Anbieter untereinander, Azure und OpenAI-kompatible untereinander). Bei
+Fortgesetzt wird mit Anbieter, Modell und Denkaufwand der Sitzung; `-p`/`-m`/`-e` legen etwas anderes
+fest, solange das Verlaufsformat passt (Claude-Anbieter untereinander, Azure und OpenAI-kompatible
+untereinander). Bei
 Claude gelten die Denk-Blöcke nur für den unveränderten System-Prompt; hat er sich seit dem Speichern
 geändert (Memory, Datum, Einstellungen), setzt miniCode ohne sie fort, Text und Tool-Aufrufe bleiben.
 
