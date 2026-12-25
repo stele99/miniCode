@@ -15,7 +15,7 @@ use Throwable;
 final class Agents
 {
     public const KEEP_DAYS = 7;            // getrennte Instanzen werden danach gelöscht
-    private const AGENT_KINDS = ['out', 'prompt', 'question', 'answered', 'state', 'notice', 'activity', 'switched', 'image', 'files', 'file', 'download', 'deleted'];
+    private const AGENT_KINDS = ['out', 'prompt', 'question', 'answered', 'state', 'notice', 'activity', 'switched', 'image', 'files', 'file', 'download', 'deleted', 'clear'];
     private const COMMAND_KINDS = ['prompt', 'answer', 'interrupt', 'image', 'files', 'file', 'download', 'delete'];
     // Wie lange eine Abfrage auf Neues wartet. Jede wartende Abfrage belegt einen PHP-Thread; hat der
     // Container nur wenige (FrankenPHP: 2 je CPU), stehen alle anderen Anfragen sonst Sekunden an.
@@ -187,6 +187,11 @@ final class Agents
                 $json = json_encode($data, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
                 if ($json === false || strlen($json) > 500_000) {
                     continue;
+                }
+                if ($kind === 'clear') {
+                    // /clear: bisherigen Verlauf der Session (auch im Web-UI) entfernen; das
+                    // clear-Ereignis selbst bleibt als einzige Marke stehen
+                    $db->prepare('DELETE FROM events WHERE agent_id = ?')->execute([$id]);
                 }
                 $insert->execute([$id, $now, $kind, $json]);
                 if ($kind === 'state') {

@@ -227,6 +227,11 @@ async function pollEvents() {
       }
       for (const ev of data.events) {
         state.after = Math.max(state.after, ev.id);
+        if (ev.kind === 'clear') {
+          state.events = [];
+          state.firstId = 0;
+          state.more = false;
+        }
         if (ev.kind !== 'file' && ev.kind !== 'files') state.events.push(ev);  // nur kurzlebig für den Dateibrowser
         apply(ev);
       }
@@ -235,8 +240,8 @@ async function pollEvents() {
         state.firstId = state.events[0].id;
         state.more = true;   // die abgeschnittenen gibt es weiterhin im Relay
       }
+      if (!state.firstId && state.events.length) state.firstId = state.events[0].id;
       if (initial) {
-        if (data.events.length && !state.firstId) state.firstId = data.events[0].id;
         state.more = !!data.more;
       }
       updateAgent(data.agent);
@@ -583,6 +588,13 @@ function apply(ev) {
     case 'switched':
       line('notice', `⇄ Session gewechselt: ${d.name || ''}`);
       if (!state.replaying && d.to) followSession(d.to);
+      break;
+    case 'clear':
+      // /clear: Gespräch im Web-UI leeren
+      $('log').replaceChildren();
+      Object.assign(state, { outNode: null, md: null, outTool: undefined, asked: {}, question: null, activity: [] });
+      renderQuestion();
+      renderActivity();
       break;
     case 'state':
       state.info = { ...(state.info || {}), ...d };

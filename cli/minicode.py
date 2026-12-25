@@ -5722,6 +5722,8 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                     continue
                 elif cmd == "/clear":
                     agent = same_session(Agent(cfg), agent)
+                    if REMOTE is not None:
+                        REMOTE.emit("clear")
                     print(color("(neues Gespraech)", "dim"))
                 elif cmd == "/resume":
                     found = load_sessions()
