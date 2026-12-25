@@ -15,6 +15,7 @@ final class Uploads
     public const MAX_PER_PROMPT = 4;
     private const MAX_BYTES = 8 * 1024 * 1024;     // je Bild (das Web-UI schickt meist < 1 MB)
     private const MAX_FILE_BYTES = 20 * 1024 * 1024; // je Datei aus dem Dateibrowser (Download im Web-UI)
+    private const MAX_VIDEO_BYTES = 64 * 1024 * 1024; // je Video von miniCode (Bild zu Video, OpenUncensored)
     private const MAX_PIXELS = 10000;               // je Seite
     private const QUOTA_FILES = 300;                // je Nutzer innerhalb von KEEP_DAYS
     private const QUOTA_BYTES = 500 * 1024 * 1024;
@@ -45,6 +46,12 @@ final class Uploads
             strlen($head) >= 12 && substr($head, 0, 4) === 'RIFF' && substr($head, 8, 4) === 'WEBP' => 'image/webp',
             default => null,
         };
+    }
+
+    /** MP4 anhand der ersten Bytes (ftyp-Box), sonst null. */
+    public static function sniffVideo(string $head): ?string
+    {
+        return strlen($head) >= 12 && substr($head, 4, 4) === 'ftyp' ? 'video/mp4' : null;
     }
 
     /** Anzeigename: nur der Dateiname, ohne Steuerzeichen, höchstens 80 Zeichen. */
@@ -124,6 +131,52 @@ final class Uploads
         Relay::json($row);
     }
 
+    /**
+     * POST /api/agent/video?name=… (miniCode): erzeugtes MP4 fürs Web-UI. Rohdaten im Body;
+     * größer als Bilder (höchstens 64 MB), gleiche Quota und Aufräumung wie Bilder.
+     */
+    public static function fromAgentVideo(array $device): void
+    {
+        Relay::limit('agent-video:' . $device['id'], 30, 3600, 'Zu viele Videos, bitte später erneut.');
+        $length = (int) ($_SERVER['CONTENT_LENGTH'] ?? 0);
+        if ($length <= 0 || $length > self::MAX_VIDEO_BYTES) {
+            throw new HttpError('Video zu groß (höchstens 64 MB)', 400);
+        }
+        $in = fopen('php://input', 'rb');
+        $tmp = tempnam(sys_get_temp_dir(), 'mcvide');
+        $out = $tmp === false ? false : fopen($tmp, 'wb');
+        if ($in === false || $out === false) {
+            if ($in !== false) {
+                fclose($in);
+            }
+            if ($out !== false) {
+                fclose($out);
+            }
+            if (is_string($tmp)) {
+                @unlink($tmp);
+            }
+            throw new HttpError('Video konnte nicht gespeichert werden', 500);
+        }
+        $written = stream_copy_to_stream($in, $out, self::MAX_VIDEO_BYTES + 1);
+        fclose($in);
+        fclose($out);
+        if ($written === false || $written !== $length || $written > self::MAX_VIDEO_BYTES) {
+            @unlink($tmp);
+            throw new HttpError($written !== false && $written > self::MAX_VIDEO_BYTES
+                ? 'Video zu groß (höchstens 64 MB)' : 'Video konnte nicht gelesen werden', 400);
+        }
+        try {
+            if (self::sniffVideo((string) file_get_contents($tmp, false, null, 0, 16)) === null) {
+                throw new HttpError('Nur MP4-Videos', 400);
+            }
+            $row = self::place((int) $device['user_id'], $tmp, $length, (string) ($_GET['name'] ?? ''),
+                'video.mp4', 'video/mp4', 0, 0, false);
+        } finally {
+            @unlink($tmp);
+        }
+        Relay::json($row);
+    }
+
     /** Endung fuer die Ablage (Angabe des Absenders): nur Buchstaben/Ziffern, höchstens 12 Zeichen. */
     private static function safeExt(string $name): string
     {
@@ -175,7 +228,8 @@ final class Uploads
         }
         @chmod($folder . '/' . $stored, 0600);
         $ext = (string) pathinfo($stored, PATHINFO_EXTENSION);
-        $name = self::displayName($original, $ext, $mime === 'application/octet-stream' ? 'datei' : 'bild');
+        $fallback = $mime === 'application/octet-stream' ? 'datei' : (str_starts_with($mime, 'video/') ? 'video' : 'bild');
+        $name = self::displayName($original, $ext, $fallback);
         try {
             Relay::exec('INSERT INTO uploads (id, user_id, name, file, mime, size, width, height, created_at)
                          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -211,6 +265,8 @@ final class Uploads
         if ($row === null || !is_file($path)) {
             throw new HttpError('Datei nicht (mehr) vorhanden', 404);
         }
+        $mime = (string) $row['mime'];
+        $video = str_starts_with($mime, 'video/');
         if ($html) {
             // HTML-Vorschau: eigenes Dokument, Skripte und Netzwerk aus; die Oberfläche bettet es nur
             // in einer sandbox-iframe (ohne allow-scripts/allow-same-origin) ein.
@@ -220,13 +276,55 @@ final class Uploads
             header('X-Frame-Options: SAMEORIGIN');
             header('Content-Disposition: inline; filename="vorschau"; filename*=UTF-8\'\'' . rawurlencode((string) $row['name']));
         } else {
-            header('Content-Type: ' . $row['mime']);
-            header('Content-Disposition: ' . ($download ? 'attachment; filename="datei"' : 'inline; filename="image"')
+            header('Content-Type: ' . $mime);
+            header('Accept-Ranges: bytes');
+            header('Content-Disposition: ' . ($download ? 'attachment; filename="datei"'
+                    : 'inline; filename="' . ($video ? 'video' : 'image') . '"')
                 . "; filename*=UTF-8''" . rawurlencode((string) $row['name']));
         }
-        header('Content-Length: ' . (string) filesize($path));
+        $size = (int) filesize($path);
+        $start = 0;
+        $end = $size - 1;
+        // Videos beantworten Bereichsanfragen (Spulen im <video>); Bilder gehen immer ganz raus
+        $range = !$html && $video && isset($_SERVER['HTTP_RANGE']) ? trim((string) $_SERVER['HTTP_RANGE']) : '';
+        if ($range !== '' && preg_match('/^bytes=(\d*)-(\d*)$/', $range, $m) && ($m[1] !== '' || $m[2] !== '')) {
+            if ($m[1] === '') {          // bytes=-500: die letzten 500 Bytes
+                $start = max(0, $size - (int) $m[2]);
+            } elseif ($m[2] === '') {    // bytes=500-: ab 500 bis zum Ende
+                $start = (int) $m[1];
+            } else {                     // bytes=500-999
+                $start = (int) $m[1];
+                $end = min($size - 1, (int) $m[2]);
+            }
+            if ($start >= $size || $start > $end) {
+                http_response_code(416);
+                header('Content-Range: bytes */' . $size);
+                return;
+            }
+            http_response_code(206);
+            header('Content-Range: bytes ' . $start . '-' . $end . '/' . $size);
+        }
+        header('Content-Length: ' . (string) ($end - $start + 1));
         header('Cache-Control: private, max-age=86400, immutable');
-        readfile($path);
+        if ($start === 0 && $end === $size - 1) {
+            readfile($path);
+            return;
+        }
+        $fh = fopen($path, 'rb');
+        if ($fh === false) {
+            throw new HttpError('Datei nicht (mehr) vorhanden', 404);
+        }
+        fseek($fh, $start);
+        $left = $end - $start + 1;
+        while ($left > 0 && !feof($fh)) {
+            $chunk = fread($fh, min(65536, $left));
+            if ($chunk === false) {
+                break;
+            }
+            echo $chunk;
+            $left -= strlen($chunk);
+        }
+        fclose($fh);
     }
 
     /**

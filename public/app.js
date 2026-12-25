@@ -16,6 +16,9 @@ const state = {
   md: null,            // laufender Markdown-Block des Modells: {node, src}
   activity: [],        // was in miniCode gerade läuft: [{text, start (ms)}]
   attachments: [],     // Bilder für die nächste Anweisung: {file, url, status, id, name, error}
+  videoOn: false,      // "Video erzeugen" im Composer aktiv (Bild zu Video)
+  videoSeconds: 0,     // gewählte Länge in Sekunden (muss das Modell erlauben)
+  videoAspect: '16:9', // Format fürs Video: 1:1 | 16:9 | 9:16
   imageWaits: {},      // angeforderte Bilder aus dem Verlauf: req -> resolve
   fileWaits: {},       // Dateibrowser-Anfragen (files/file): req -> resolve
   events: [],          // geladene Ereignisse (für "älter laden" und Neuaufbau des Verlaufs)
@@ -379,6 +382,29 @@ function promptLine(d) {
   append(div);
 }
 
+/** Ergebnisvideo (Bild zu Video): Player mit Download-Link. */
+function appendResultVideo(d) {
+  const fig = document.createElement('figure');
+  fig.className = 'result video';
+  const v = document.createElement('video');
+  v.src = '/api/upload?id=' + d.id;
+  v.controls = true;
+  v.playsInline = true;
+  v.preload = 'metadata';
+  fig.append(v);
+  const cap = document.createElement('figcaption');
+  const bits = [d.path || d.name || 'Video'];
+  if (Number.isInteger(d.seconds)) bits.push(d.seconds + ' s');
+  if (d.aspect) bits.push(d.aspect);
+  cap.textContent = bits.join(' · ');
+  const dl = document.createElement('a');
+  dl.href = '/api/upload?id=' + d.id + '&dl=1';
+  dl.textContent = 'Herunterladen';
+  cap.append(' · ', dl);
+  fig.append(cap);
+  append(fig);
+}
+
 /** Ergebnisbild (z.B. mit einem Bildmodell bearbeitet): groß, mit Download-Link. */
 function appendResultImage(d) {
   const fig = document.createElement('figure');
@@ -577,6 +603,9 @@ function apply(ev) {
       if (!d.req && typeof d.id === 'string' && /^[a-f0-9]{32}$/.test(d.id)) appendResultImage(d);
       break;
     }
+    case 'video':
+      if (!d.req && typeof d.id === 'string' && /^[a-f0-9]{32}$/.test(d.id)) appendResultVideo(d);
+      break;
     case 'files':
     case 'file':
     case 'download':
@@ -1230,6 +1259,7 @@ function renderState() {
   $('stop').hidden = !(info.busy && state.online);
   $('attach').hidden = !info.images;   // ältere miniCode-Versionen können keine Bilder
   renderImageChoice();
+  renderVideoChoice();
   renderSessions();
   filesStateSync();
   renderActivity();
@@ -1390,7 +1420,7 @@ function resize() {
 function updateSend() {
   const ready = state.attachments.filter((a) => a.status === 'ready').length;
   const loading = state.attachments.some((a) => a.status === 'loading');
-  const needText = ready > 0 && !!currentImageModel() && !text.value.trim();
+  const needText = ready > 0 && !text.value.trim() && !!(videoActive() || currentImageModel());
   $('submit').disabled = (!text.value.trim() && !ready) || loading || !state.agent || needText;
 }
 text.addEventListener('input', () => { resize(); updateSend(); slash.dismissed = false; renderSlash(); });
@@ -1426,13 +1456,26 @@ $('send').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   stopDictation();
   const value = text.value.trim();
-  const images = state.attachments.filter((a) => a.status === 'ready').map((a) => a.id);
+  let images = state.attachments.filter((a) => a.status === 'ready').map((a) => a.id);
   if ((!value && !images.length) || !state.agent) return;
   if (state.attachments.some((a) => a.status === 'loading')) return;
   if (images.length && currentImageModel() && !value) return;   // Bildmodell braucht eine Anweisung
+  const video = videoActive();
+  if (video && !value) return;                                   // Video braucht eine Anweisung
   $('submit').disabled = true;
   try {
-    await api('POST', '/command', { agent: state.agent, kind: 'prompt', text: value, images });
+    let videoReq = null;
+    if (video) {
+      const m = videoModelData();
+      if (!m) throw new Error('Kein Videomodell');
+      const secs = (Array.isArray(m.seconds) ? m.seconds : []).filter((s) => Number.isInteger(s));
+      if (!secs.includes(state.videoSeconds)) throw new Error('Diese Länge kann das Modell nicht');
+      const att = state.attachments.find((a) => a.status === 'ready');
+      images = [await croppedImageId(att, state.videoAspect)];
+      videoReq = { model: m.id, seconds: state.videoSeconds, aspect: state.videoAspect };
+    }
+    await api('POST', '/command', { agent: state.agent, kind: 'prompt', text: value, images,
+      ...(videoReq ? { video: videoReq } : {}) });
     text.value = '';
     clearAttachments();
     resize();
@@ -1474,6 +1517,172 @@ function imageModelList() {
   return im && Array.isArray(im.models) ? im.models : [];
 }
 
+// ------------------------------------------------------------------ Video (Bild zu Video, OpenUncensored)
+
+const ASPECT_SIZE = { '1:1': [720, 720], '16:9': [1280, 720], '9:16': [720, 1280] };
+
+function videoInfo() {
+  const v = state.info && state.info.video;
+  return v && typeof v === 'object' ? v : null;
+}
+
+function videoModels() {
+  const v = videoInfo();
+  return v && Array.isArray(v.models) ? v.models : [];
+}
+
+function videoModelData() {
+  const models = videoModels();
+  const sel = $('video-model');
+  const id = (sel && sel.value) || (videoInfo() && videoInfo().model) || '';
+  return models.find((m) => m.id === id) || models[0] || null;
+}
+
+/** Video-Modus gilt nur bei genau einem angehängten Bild und bekannten Modellen. */
+function videoActive() {
+  return state.videoOn && videoModels().length > 0
+    && state.attachments.filter((a) => a.status === 'ready').length === 1;
+}
+
+function videoUsd(m, seconds) {
+  const prices = Array.isArray(m.prices) ? m.prices : [];
+  const res = m.default_resolution || null;
+  const hit = prices.find((p) => p.seconds === seconds && (p.resolution || null) === res)
+    || prices.find((p) => p.seconds === seconds);
+  return hit ? Number(hit.usd) || 0 : 0;
+}
+
+function usdText(v) {
+  return (Number(v) || 0).toFixed(2).replace('.', ',') + ' $';
+}
+
+/** Video-Auswahl (Modell, Länge, Format, Preis) im Composer zeichnen. */
+function renderVideoChoice() {
+  const box = $('video-choice');
+  if (!box) return;
+  const models = videoModels();
+  const ready = state.attachments.filter((a) => a.status === 'ready').length;
+  const show = ready === 1 && models.length > 0;
+  box.hidden = !show;
+  if (!show) return;
+  const sel = $('video-model');
+  const cur = videoInfo() && typeof videoInfo().model === 'string' ? videoInfo().model : '';
+  const key = JSON.stringify([cur, models.map((m) => [m.id, m.label])]);
+  if (sel.dataset.key !== key) {
+    const keep = sel.value;
+    sel.dataset.key = key;
+    sel.replaceChildren();
+    for (const m of models) {
+      const o = document.createElement('option');
+      o.value = m.id;
+      o.textContent = m.label || m.id;
+      sel.append(o);
+    }
+    sel.value = [keep, cur, models[0].id].find((id) => models.some((m) => m.id === id));
+  }
+  syncVideoOptions();
+}
+
+function syncVideoOptions() {
+  const m = videoModelData();
+  const slider = $('video-seconds');
+  const length = $('video-length');
+  const info = $('video-info');
+  const opts = $('video-opts');
+  const on = state.videoOn;
+  $('video-on').checked = on;
+  opts.hidden = !on;
+  if (!m) {
+    slider.disabled = true;
+    length.textContent = '–';
+    info.textContent = '';
+    return;
+  }
+  const secs = (Array.isArray(m.seconds) ? m.seconds : []).filter((s) => Number.isInteger(s));
+  if (!secs.length) {
+    slider.disabled = true;
+    length.textContent = '–';
+    info.textContent = 'Keine Längenangabe vom Anbieter';
+    return;
+  }
+  if (!secs.includes(state.videoSeconds)) {
+    state.videoSeconds = secs.includes(m.default_seconds) ? m.default_seconds : secs[0];
+  }
+  slider.disabled = !on;
+  slider.min = '0';
+  slider.max = String(secs.length - 1);
+  slider.step = '1';
+  slider.value = String(Math.max(0, secs.indexOf(state.videoSeconds)));
+  slider.dataset.seconds = secs.join(',');
+  length.textContent = state.videoSeconds + ' s';
+  const bits = [];
+  if (m.default_resolution) bits.push(m.default_resolution);
+  const price = videoUsd(m, state.videoSeconds);
+  if (price > 0) bits.push(usdText(price));
+  if (m.audio) bits.push('mit Ton');
+  if (Array.isArray(m.wait) && m.wait.length === 2) bits.push(`${m.wait[0]}–${m.wait[1]} s Wartezeit`);
+  info.textContent = bits.join(' · ');
+  for (const b of $('video-aspect').querySelectorAll('button')) {
+    b.classList.toggle('active', b.dataset.aspect === state.videoAspect);
+    b.disabled = !on;
+  }
+}
+
+/** Startbild mittig auf das Video-Format zuschneiden und hochladen; liefert die Upload-id. */
+async function croppedImageId(att, aspect) {
+  const [tw, th] = ASPECT_SIZE[aspect] || ASPECT_SIZE['16:9'];
+  const file = att.file || await (await fetch(att.url)).blob();
+  const bmp = await decodeImage(file);
+  const w = bmp.width, h = bmp.height;
+  if (!w || !h) throw new Error('Bild nicht lesbar');
+  const ratio = tw / th;
+  let sw = w, sh = h;
+  if (w / h > ratio) sw = Math.round(h * ratio);
+  else sh = Math.round(w / ratio);
+  const sx = Math.max(0, Math.round((w - sw) / 2));
+  const sy = Math.max(0, Math.round((h - sh) / 2));
+  const canvas = document.createElement('canvas');
+  canvas.width = tw;
+  canvas.height = th;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, tw, th);
+  ctx.drawImage(bmp, sx, sy, sw, sh, 0, 0, tw, th);
+  if (bmp.close) bmp.close();
+  const blob = await toBlob(canvas, 'image/jpeg', 0.9);
+  if (!blob) throw new Error('Bild nicht umwandelbar');
+  const base = (att.name || 'bild').replace(/\.[^.]*$/, '') || 'bild';
+  const form = new FormData();
+  form.append('image', blob, `${base}-${aspect.replace(':', 'x')}.jpg`);
+  const res = await api('POST', '/upload', form);
+  return res.id;
+}
+
+$('video-on').addEventListener('change', (ev) => {
+  state.videoOn = ev.target.checked;
+  renderVideoChoice();
+  updateSend();
+});
+$('video-model').addEventListener('change', () => {
+  state.videoSeconds = 0;   // Länge auf die Vorgabe des neuen Modells
+  syncVideoOptions();
+  updateSend();
+});
+$('video-seconds').addEventListener('input', (ev) => {
+  const secs = (ev.target.dataset.seconds || '').split(',').map(Number);
+  const s = secs[Number(ev.target.value)];
+  if (Number.isInteger(s)) {
+    state.videoSeconds = s;
+    syncVideoOptions();
+  }
+});
+$('video-aspect').addEventListener('click', (ev) => {
+  const b = ev.target.closest('button[data-aspect]');
+  if (!b) return;
+  state.videoAspect = b.dataset.aspect;
+  syncVideoOptions();
+});
+
 /** Auswahl "Bild bearbeiten mit": erscheint, sobald ein Bild angehängt ist und Modelle bekannt sind. */
 function renderImageChoice() {
   const box = $('image-choice');
@@ -1506,6 +1715,7 @@ function renderImageChoice() {
 }
 
 function maxImages() {
+  if (state.videoOn) return 1;   // Bilder zu Video: genau ein Startbild
   const n = (state.info || {}).images;
   let max = typeof n === 'number' && n > 0 ? Math.min(n, MAX_IMAGES) : MAX_IMAGES;
   const cur = currentImageModel();
@@ -1598,6 +1808,7 @@ function renderAttachments() {
     box.append(tile);
   }
   renderImageChoice();
+  renderVideoChoice();
   updateSend();
 }
 

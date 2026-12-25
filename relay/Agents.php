@@ -15,7 +15,7 @@ use Throwable;
 final class Agents
 {
     public const KEEP_DAYS = 7;            // getrennte Instanzen werden danach gelöscht
-    private const AGENT_KINDS = ['out', 'prompt', 'question', 'answered', 'state', 'notice', 'activity', 'switched', 'image', 'files', 'file', 'download', 'deleted', 'clear'];
+    private const AGENT_KINDS = ['out', 'prompt', 'question', 'answered', 'state', 'notice', 'activity', 'switched', 'image', 'video', 'files', 'file', 'download', 'deleted', 'clear'];
     private const COMMAND_KINDS = ['prompt', 'answer', 'interrupt', 'image', 'files', 'file', 'download', 'delete'];
     // Wie lange eine Abfrage auf Neues wartet. Jede wartende Abfrage belegt einen PHP-Thread; hat der
     // Container nur wenige (FrankenPHP: 2 je CPU), stehen alle anderen Anfragen sonst Sekunden an.
@@ -285,6 +285,11 @@ final class Agents
         Uploads::fromAgentFile(self::device());
     }
 
+    public static function uploadVideo(): void
+    {
+        Uploads::fromAgentVideo(self::device());
+    }
+
     public static function bye(): void
     {
         $device = self::device();
@@ -513,6 +518,20 @@ final class Agents
             }
             if (trim($data['text']) === '' && !$images) {
                 throw new HttpError('Leere Anweisung', 400);
+            }
+            $video = $b['video'] ?? null;
+            if ($video !== null) {
+                // Bild zu Video (OpenUncensored): genau ein Startbild, Modell, Länge und Format
+                $model = is_array($video) && is_string($video['model'] ?? null) ? trim($video['model']) : '';
+                $seconds = is_array($video) ? ($video['seconds'] ?? null) : null;
+                $aspect = is_array($video) ? ($video['aspect'] ?? null) : null;
+                if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/', $model)
+                    || !is_int($seconds) || $seconds < 1 || $seconds > 20
+                    || !in_array($aspect, ['1:1', '16:9', '9:16'], true)
+                    || count($images) !== 1 || trim($data['text']) === '') {
+                    throw new HttpError('Ungültige Videoanfrage', 400);
+                }
+                $data['video'] = ['model' => $model, 'seconds' => $seconds, 'aspect' => $aspect];
             }
         }
         Relay::exec('INSERT INTO commands (agent_id, created_at, kind, data) VALUES (?, ?, ?, ?)',

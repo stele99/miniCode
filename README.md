@@ -373,6 +373,22 @@ Dutzende unzensierte Modelle hinter einem Schlüssel.
   mit Download-Link angezeigt (im Dateibrowser steht es ebenfalls) und kostet je Bild Guthaben;
   der Chat-Verlauf bleibt unverändert. Ein OpenUncensored-Key muss eingerichtet sein
   (`/connect openuncensored` oder `OPENUNCENSORED_API_KEY`).
+- **Bild zu Video:** ein angehängtes Bild wird mit einem Videomodell aus `GET /v1/videos/models`
+  animiert (`minimax-h3-chili-image-to-video` 4–15 s mit Ton, `wan-2.2-enhanced-image-to-video`
+  5 oder 8 s ohne Ton, `ovi-image-to-video` 5 s mit Ton; Preise 0,13–0,69 $ je Clip). Die API
+  animiert genau ein Bild als ersten Frame, ein Endbild gibt es nicht. `/videomodell [name|aus]`
+  wählt das Modell, `/video <sek> [1:1|16:9|9:16]` macht die nächste Eingabe mit genau einem
+  angehängten Bild (`/bild <pfad>`) zu einem Videoauftrag; im Web-UI erscheint bei einem
+  angehängten Bild **Video erzeugen** mit Modellauswahl, Längen-Slider (nur die Längen, die das
+  Modell kann, höchstens 15 s), Formatwahl 1:1 / 16:9 / 9:16 und Preis. Das Format hat die API
+  nicht als Parameter: das Web-UI schneidet das Startbild vor dem Hochladen mittig auf
+  720×720, 1280×720 oder 720×1280 zu, im Terminal erledigt das ffmpeg; liefert das Modell ein
+  anderes Seitenverhältnis, schneidet miniCode die Ausgabe mit ffmpeg passend zu. Die Auflösung
+  ist die Vorgabe des Modells (720p bzw. 768p). `POST /v1/videos` startet den Auftrag, miniCode
+  fragt alle 5 s den Status ab (35–70 s, bei Ovi 2–4 min; Abbrechen lässt den Auftrag beim
+  Anbieter weiterlaufen), lädt das MP4 als `<name>-video-<zeit>.mp4` in den Session-Ordner und
+  zeigt es im Web-UI als Player mit Download-Link (dort höchstens 64 MB). Abgerechnet wird erst
+  bei Fertigstellung; Clips bleiben beim Anbieter 7 Tage.
 
 ### Azure-Schnittstelle
 
@@ -465,6 +481,8 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
   schickt es wie bisher an das Chat-Modell, ein OpenUncensored-Bildmodell (z.B.
   `qwen-image-3-edit`) bearbeitet es mit der eingegebenen Anweisung. Das Ergebnis erscheint als
   Bild mit **Herunterladen** im Verlauf und wird zusätzlich im Ordner der Session gespeichert.
+  Bei genau einem Bild bietet **Video erzeugen** (OpenUncensored) die Modell-, Längen- und
+  Formatwahl; das Ergebnis erscheint als Player mit **Herunterladen**.
 
 ### Nutzer und Freigabe
 
@@ -585,7 +603,9 @@ einmal.
   klein, Antippen zeigt sie groß. Senden geht auch nur mit Bild, ohne Text (mit gewähltem
   Bildmodell ist eine Anweisung nötig). Unter den Anhängen wählt **Bild bearbeiten mit** das
   Chat-Modell (Bild verstehen) oder ein OpenUncensored-Bildmodell (Bild bearbeiten); siehe
-  „OpenUncensored“.
+  „OpenUncensored“. Bei genau einem Bild kommt **Video erzeugen (Bild zu Video)** dazu: Modell,
+  Länge per Slider (was das Modell erlaubt, höchstens 15 s), Format 1:1 / 16:9 / 9:16 und der
+  Preis; das Startbild wird dafür im Browser passend zugeschnitten.
 - **Terminal:** `/bild <pfad> [pfad …]` hängt Bilder an die nächste Eingabe (Pfade mit Leerzeichen in
   Anführungszeichen; eine Datei ins Terminal ziehen fügt ihren Pfad ein), `/bild` zeigt sie,
   `/bild weg` entfernt sie. Die Fußzeile zeigt `📎 2`. Ohne Pillow werden große Bilder nicht
@@ -667,6 +687,9 @@ Befehle:
 - `/bild <pfad …>`, `/bild weg`: Bilder an die nächste Eingabe hängen bzw. wieder entfernen
 - `/bildmodell [name|aus]`: OpenUncensored-Bildmodell wählen, mit dem angehängte Bilder bearbeitet
   werden (`/bildmodell` ohne Name zeigt die Auswahl); `aus` schickt Bilder wieder ans Chat-Modell
+- `/videomodell [name|aus]`: OpenUncensored-Videomodell für Bild zu Video wählen; `/video <sek>
+  [1:1|16:9|9:16]` macht die nächste Eingabe mit einem angehängten Bild zum Videoauftrag, `/video
+  aus` nimmt ihn zurück
 - `/remote [an|aus|setup]`: Fernsteuerung übers Handy (siehe oben)
 - `/yolo`, `/memory`, `/save` (Einstellungen als Default), `/clear`, `/exit`
 

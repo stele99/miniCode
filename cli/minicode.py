@@ -65,6 +65,7 @@ DEFAULTS = {
     "subagent_model": None,       # None = gleiches Modell wie Hauptagent
     "subagent_effort": "low",
     "image_model": "",            # OpenUncensored-Bildmodell fuer angehaengte Bilder (/bildmodell)
+    "video_model": "",            # OpenUncensored-Videomodell fuer Bild zu Video (/videomodell)
     "max_tokens": 64000,          # nur Claude; bei azure gilt das Limit des Deployments
     "bash_timeout": 300,          # Sekunden je bash-Befehl (/timeout, --timeout)
     "bash_timeout_max": 3600,     # mehr darf das Modell ueber den Parameter timeout nicht verlangen
@@ -1522,6 +1523,426 @@ def run_image_edit(cfg: dict, prompt: str, images: list[dict]) -> None:
             msg = _error_text(e) if isinstance(e, urllib.error.HTTPError) else describe(e)
             with PRINT_LOCK:
                 print(color(f"⚠ Bild nicht ans Web-UI übertragen: {msg}", "yellow"))
+
+
+# --------------------------------------------------------------------------- Video (OpenUncensored)
+
+VIDEO_ASPECTS = {"1:1": (720, 720), "16:9": (1280, 720), "9:16": (720, 1280)}
+VIDEO_MAX_PROMPT = 4000           # Zeichen, die die API je Video-Prompt nimmt
+VIDEO_MAX_BYTES = 150_000_000     # MP4, das hoechstens geladen wird
+VIDEO_POLL_SECONDS = 5            # Abstand der Statusabfragen
+VIDEO_WAIT_LIMIT = 20 * 60        # Sekunden, die ein Clip hoechstens braucht (Ovi 2-4 min)
+_VIDEO_MODELS: list = []          # Bild-zu-Video-Modelle von OpenUncensored (zuletzt geladen)
+_VIDEO_MODELS_AT = 0.0
+_VIDEO_MODELS_LOADING = False
+_VIDEO_MODELS_RETRY = 0.0
+PENDING_VIDEO: dict | None = None  # Videoauftrag fuer die naechste Eingabe (Web-UI oder /video)
+
+
+def _load_video_models(cfg: dict) -> list[dict]:
+    base, key = openuncensored_endpoint(cfg)
+    headers = {"Accept": "application/json", "User-Agent": "miniCode/1"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    req = urllib.request.Request(base + "/videos/models", headers=headers)
+    with urllib.request.urlopen(req, timeout=10) as r:
+        data = json.load(r)
+    out = []
+    for m in (data.get("data") if isinstance(data, dict) else None) or []:
+        if not isinstance(m, dict) or not isinstance(m.get("id"), str):
+            continue
+        if "image-to-video" not in (m.get("operations") or []):
+            continue
+        seconds = sorted({int(s) for s in (m.get("seconds") or [])
+                          if isinstance(s, (int, float)) and int(s) > 0})
+        if not seconds:
+            continue
+        resolutions = [str(x) for x in (m.get("resolutions") or []) if isinstance(x, str)]
+        prices = []
+        for p in m.get("prices") or []:
+            if not isinstance(p, dict):
+                continue
+            try:
+                usd = float(p.get("usd") or 0)
+                sec = int(p.get("seconds") or 0)
+            except (TypeError, ValueError):
+                continue
+            if sec:
+                prices.append({"seconds": sec, "resolution": p.get("resolution") or None, "usd": usd})
+        try:
+            default_seconds = int(m.get("default_seconds") or 0)
+        except (TypeError, ValueError):
+            default_seconds = 0
+        if default_seconds not in seconds:
+            default_seconds = seconds[0]
+        default_resolution = m.get("default_resolution") if resolutions else None
+        if default_resolution not in resolutions:
+            default_resolution = resolutions[0] if resolutions else None
+        try:
+            price = float(m.get("price_per_clip_usd") or 0)
+        except (TypeError, ValueError):
+            price = 0.0
+        wait = [int(x) for x in (m.get("typical_wait_s") or []) if isinstance(x, (int, float))][:2]
+        out.append({"id": m["id"], "name": str(m.get("name") or m["id"]),
+                    "description": str(m.get("description") or ""),
+                    "seconds": seconds, "default_seconds": default_seconds,
+                    "resolutions": resolutions, "default_resolution": default_resolution,
+                    "prices": prices, "price": price, "audio": bool(m.get("audio")), "wait": wait})
+    return out
+
+
+def fetch_video_models(cfg: dict) -> list[dict]:
+    """Bild-zu-Video-Modelle von OpenUncensored (blockiert bis zu 10 s, 10 Minuten gemerkt)."""
+    global _VIDEO_MODELS_AT
+    now = time.monotonic()
+    if _VIDEO_MODELS and now - _VIDEO_MODELS_AT < 600:
+        return _VIDEO_MODELS
+    try:
+        found = _load_video_models(cfg)
+    except Exception:
+        found = []
+    if found:
+        _VIDEO_MODELS[:] = found
+        _VIDEO_MODELS_AT = now
+    return _VIDEO_MODELS
+
+
+def cached_video_models(cfg: dict) -> list[dict]:
+    """Wie fetch_video_models, ohne zu warten: laedt im Hintergrund, liefert bis dahin []."""
+    global _VIDEO_MODELS_LOADING, _VIDEO_MODELS_RETRY
+    now = time.monotonic()
+    if not _VIDEO_MODELS and not _VIDEO_MODELS_LOADING and now >= _VIDEO_MODELS_RETRY:
+        _VIDEO_MODELS_LOADING = True
+
+        def load():
+            global _VIDEO_MODELS_LOADING, _VIDEO_MODELS_RETRY
+            try:
+                found = fetch_video_models(cfg)
+                if not found:
+                    _VIDEO_MODELS_RETRY = time.monotonic() + 30
+            finally:
+                _VIDEO_MODELS_LOADING = False
+            remote = REMOTE
+            if found and remote is not None:
+                try:
+                    remote.emit("state", video=video_state(cfg))
+                except Exception:
+                    pass
+        threading.Thread(target=load, daemon=True).start()
+    return _VIDEO_MODELS
+
+
+def video_model_label(m: dict) -> str:
+    secs = m.get("seconds") or []
+    lengths = (f"{secs[0]}–{secs[-1]} s" if len(secs) > 2
+               else "/".join(str(s) for s in secs) + " s")
+    meta = [f"${m['price']:g}", lengths]
+    if m.get("audio"):
+        meta.append("Ton")
+    if m.get("wait"):
+        meta.append(f"{m['wait'][0]}–{m['wait'][1]} s")
+    return f"{m['id']}  ({' · '.join(meta)})"
+
+
+def video_state(cfg: dict) -> dict:
+    """Aktives Videomodell und Auswahl fuer das Web-UI (Modellliste erst nach dem Laden)."""
+    current = str(cfg.get("video_model") or "")
+    models = cached_video_models(cfg)
+    out = [{"id": m["id"], "label": video_model_label(m), "name": m["name"],
+            "seconds": m["seconds"], "default_seconds": m["default_seconds"],
+            "resolutions": m["resolutions"], "default_resolution": m["default_resolution"],
+            "prices": m["prices"], "price": m["price"], "audio": m["audio"],
+            "wait": m["wait"]} for m in models]
+    if current and not any(it["id"] == current for it in out):
+        out.insert(0, {"id": current, "label": current, "name": current, "seconds": [5],
+                       "default_seconds": 5, "resolutions": [], "default_resolution": None,
+                       "prices": [], "price": 0, "audio": False, "wait": []})
+    return {"model": current, "models": out}
+
+
+def resolve_video_model(cfg: dict, arg: str) -> str:
+    arg = arg.strip()
+    if arg in ("aus", "-", "kein", "keins"):
+        return ""
+    models = fetch_video_models(cfg)
+    for m in models:
+        if arg == m["id"] or arg.casefold() == m["name"].casefold():
+            return m["id"]
+    if models:
+        raise HarnessError(f"Kein Videomodell '{arg}'. Verfügbar: " + ", ".join(m["id"] for m in models))
+    return arg  # Liste nicht abrufbar: Namen ungeprueft uebernehmen
+
+
+def choose_video_model(cfg: dict, current: str = "") -> str | None:
+    """Videomodell fuer die naechste Eingabe waehlen; '' = aus, None = unveraendert lassen."""
+    models = fetch_video_models(cfg)
+    if not models:
+        raise HarnessError("Keine Videomodelle von OpenUncensored erhalten (nicht erreichbar?).")
+    labels = [video_model_label(m) for m in models] + ["aus (keine Videoerzeugung)"]
+    title = "Videomodell wählen" + (f" · aktuell: {current}" if current else "")
+    print(color("Videomodelle (OpenUncensored, Bild zu Video):", "dim"))
+    for i, m in enumerate(models, 1):
+        print(f"  {i}) {video_model_label(m)}")
+    print(f"  {len(models) + 1}) aus (keine Videoerzeugung)")
+    ans = ask_line("Videomodell [Nummer oder Name]: ",
+                   {"type": "ask", "title": title, "layout": "list", "options": labels})
+    t = ans.strip()
+    if not t:
+        return None
+    if t in ("aus", "-", "kein", "keins") or t == str(len(models) + 1):
+        return ""
+    if t.isdigit() and 1 <= int(t) <= len(models):
+        return models[int(t) - 1]["id"]
+    return resolve_video_model(cfg, t)
+
+
+def set_video_request(req: dict | None) -> None:
+    global PENDING_VIDEO
+    PENDING_VIDEO = req
+
+
+def take_video() -> dict | None:
+    global PENDING_VIDEO
+    req, PENDING_VIDEO = PENDING_VIDEO, None
+    return req
+
+
+def _ou_json(cfg: dict, path: str, payload: dict | None = None, timeout: float | None = None,
+             what: str = "Video") -> dict:
+    base, key = openuncensored_endpoint(cfg)
+    if not key:
+        raise HarnessError("OpenUncensored-Key fehlt: /connect openuncensored oder OPENUNCENSORED_API_KEY setzen.")
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(base + path, data=data, method="POST" if data is not None else "GET",
+                                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
+                                          "User-Agent": "miniCode/1"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout or cfg.get("api_timeout", 600)) as r:
+            body = json.load(r)
+    except urllib.error.HTTPError as e:
+        raise HarnessError(f"{what}: {_error_text(e)}") from e
+    except (OSError, ValueError) as e:
+        raise HarnessError(f"{what}: {e}") from e
+    if not isinstance(body, dict):
+        raise HarnessError(f"{what}: unerwartete Antwort.")
+    return body
+
+
+def _media_dims(path: Path) -> tuple[int, int]:
+    """Breite und Hoehe der ersten Bildspur (ffprobe); (0, 0) ohne ffprobe."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return 0, 0
+    try:
+        res = subprocess.run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                              "stream=width,height", "-of", "csv=s=x:p=0", str(path)],
+                             capture_output=True, text=True, timeout=30)
+        w, h = res.stdout.strip().splitlines()[0].split("x")
+        return int(w), int(h)
+    except Exception:
+        return 0, 0
+
+
+def video_image_for_aspect(img: dict, aspect: str) -> dict:
+    """Startbild auf das gewaehlte Format bringen (mittig zuschneiden, ffmpeg), sonst unveraendert."""
+    if aspect not in VIDEO_ASPECTS:
+        return img
+    tw, th = VIDEO_ASPECTS[aspect]
+    ratio = tw / th
+    w, h = int(img.get("w") or 0), int(img.get("h") or 0)
+    if w > 0 and h > 0 and abs(w / h - ratio) <= 0.01 * ratio:
+        return img
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return img
+    raw = base64.b64decode(img["data"])
+    with tempfile.TemporaryDirectory(prefix="mc-video-") as td:
+        src, dst = Path(td) / "in.bin", Path(td) / "out.jpg"
+        src.write_bytes(raw)
+        if not (w and h):
+            w, h = _media_dims(src)
+        if w <= 0 or h <= 0:
+            return img
+        if w / h > ratio:
+            cw, ch = int(round(h * ratio)), h
+        else:
+            cw, ch = w, int(round(w / ratio))
+        cw, ch = max(2, cw - cw % 2), max(2, ch - ch % 2)
+        res = subprocess.run([ffmpeg, "-v", "error", "-y", "-i", str(src),
+                              "-vf", f"crop={cw}:{ch}:(iw-{cw})/2:(ih-{ch})/2",
+                              "-frames:v", "1", "-q:v", "2", str(dst)],
+                             stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        if res.returncode != 0 or not dst.is_file():
+            raise HarnessError("Startbild konnte nicht auf das Format zugeschnitten werden (ffmpeg).")
+        data = dst.read_bytes()
+    return {**img, "data": base64.b64encode(data).decode(), "mime": "image/jpeg",
+            "w": cw, "h": ch, "bytes": len(data)}
+
+
+def normalize_video_aspect(raw: bytes, aspect: str) -> bytes:
+    """Ausgabe auf das gewuenschte Format bringen, falls das Modell ein anderes geliefert hat."""
+    if aspect not in VIDEO_ASPECTS:
+        return raw
+    ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        return raw
+    tw, th = VIDEO_ASPECTS[aspect]
+    ratio = tw / th
+    with tempfile.TemporaryDirectory(prefix="mc-video-") as td:
+        src, dst = Path(td) / "in.mp4", Path(td) / "out.mp4"
+        src.write_bytes(raw)
+        w, h = _media_dims(src)
+        if w <= 0 or h <= 0 or abs(w / h - ratio) <= 0.02 * ratio:
+            return raw
+        if w / h > ratio:
+            cw, ch = int(round(h * ratio)), h
+        else:
+            cw, ch = w, int(round(w / ratio))
+        cw, ch = max(2, cw - cw % 2), max(2, ch - ch % 2)
+        res = subprocess.run([ffmpeg, "-v", "error", "-y", "-i", str(src),
+                              "-vf", f"crop={cw}:{ch}:(iw-{cw})/2:(ih-{ch})/2,scale={tw}:{th}",
+                              "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                              "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(dst)],
+                             stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
+        if res.returncode != 0 or not dst.is_file():
+            return raw  # Format nicht anpassbar: Original behalten
+        out = dst.read_bytes()
+    return out or raw
+
+
+def _video_download(cfg: dict, video_id: str) -> bytes:
+    base, key = openuncensored_endpoint(cfg)
+    req = urllib.request.Request(base + f"/videos/{video_id}/content",
+                                 headers={"Authorization": f"Bearer {key}", "User-Agent": "miniCode/1"})
+    try:
+        with urllib.request.urlopen(req, timeout=cfg.get("api_timeout", 600)) as r:
+            raw = r.read(VIDEO_MAX_BYTES + 1)
+    except urllib.error.HTTPError as e:
+        raise HarnessError(f"Video: {_error_text(e)}") from e
+    except (OSError, ValueError) as e:
+        raise HarnessError(f"Video: {e}") from e
+    if len(raw) > VIDEO_MAX_BYTES:
+        raise HarnessError("Video: Datei zu groß.")
+    if len(raw) < 12 or raw[4:8] != b"ftyp":
+        raise HarnessError("Video: Antwort ist kein MP4-Video.")
+    return raw
+
+
+def _video_wait(cfg: dict, video_id: str) -> dict:
+    """Status abfragen, bis der Clip fertig oder gescheitert ist."""
+    deadline = time.monotonic() + VIDEO_WAIT_LIMIT
+    while True:
+        info = _ou_json(cfg, f"/videos/{video_id}")
+        st = str(info.get("status") or "")
+        if st == "completed":
+            return info
+        if st in ("failed", "error", "cancelled", "canceled", "expired"):
+            err = info.get("error")
+            if isinstance(err, dict):
+                err = err.get("message") or err.get("code")
+            raise HarnessError(f"Video fehlgeschlagen: {err or st}")
+        if time.monotonic() >= deadline:
+            raise HarnessError("Video: Zeitlimit beim Warten überschritten (der Auftrag läuft beim Anbieter weiter).")
+        time.sleep(VIDEO_POLL_SECONDS)
+
+
+def save_video(raw: bytes, source: str) -> Path:
+    """Video im aktuellen Session-Ordner ablegen (nie vorhandene Dateien ueberschreiben)."""
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(source).stem).strip("-.") or "bild"
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    for n in itertools.count(1):
+        path = Path.cwd() / f"{stem}-video-{stamp}{f'-{n}' if n > 1 else ''}.mp4"
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            continue
+        except OSError as e:
+            raise HarnessError(f"Video konnte nicht gespeichert werden: {e}") from e
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        return path
+
+
+def run_video_generation(cfg: dict, prompt: str, img: dict, req: dict) -> None:
+    """Bild zu Video mit einem OpenUncensored-Videomodell."""
+    model = str(req.get("model") or "").strip() or str(cfg.get("video_model") or "")
+    aspect = str(req.get("aspect") or "")
+    try:
+        seconds = int(req.get("seconds") or 0)
+    except (TypeError, ValueError):
+        seconds = 0
+    if not model:
+        raise HarnessError("Kein Videomodell gewählt (/videomodell).")
+    info = next((m for m in cached_video_models(cfg) if m["id"] == model), None)
+    if info is None:
+        info = next((m for m in fetch_video_models(cfg) if m["id"] == model), None)
+    if info is not None:
+        if seconds not in info["seconds"]:
+            raise HarnessError(f"{model} kann nur {', '.join(str(s) + ' s' for s in info['seconds'])}.")
+        resolution = info.get("default_resolution")
+    else:
+        if not 1 <= seconds <= 20:
+            raise HarnessError("Länge: 1 bis 20 Sekunden.")
+        resolution = None
+    prompt = prompt.strip()
+    if not prompt:
+        raise HarnessError("Keine Anweisung für das Video.")
+    if len(prompt) > VIDEO_MAX_PROMPT:
+        raise HarnessError(f"Video-Prompt zu lang (höchstens {VIDEO_MAX_PROMPT} Zeichen).")
+    if aspect and aspect not in VIDEO_ASPECTS:
+        raise HarnessError("Format: 1:1, 16:9 oder 9:16.")
+    img = video_image_for_aspect(img, aspect)
+    with PRINT_LOCK:
+        show_call("main", "video", f"{model} · {seconds}s" + (f" · {aspect}" if aspect else "")
+                  + f": {cut(prompt, 80)}")
+    t0 = time.monotonic()
+    with STATUS.task(f"Video {model}", Turn()):
+        payload = {"model": model, "prompt": prompt, "seconds": seconds,
+                   "image": f"data:{img['mime']};base64,{img['data']}"}
+        if resolution:
+            payload["resolution"] = resolution
+        job = _ou_json(cfg, "/videos", payload)
+        video_id = str(job.get("id") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", video_id):
+            raise HarnessError("Video: Antwort enthält keine gültige Video-id.")
+        try:
+            done = _video_wait(cfg, video_id)
+        except KeyboardInterrupt:
+            with PRINT_LOCK:
+                print(color(f"\n⚠ Videoauftrag {video_id} läuft beim Anbieter weiter und kann bei Fertigstellung abgerechnet werden.", "yellow"))
+            raise
+        raw = _video_download(cfg, video_id)
+    raw = normalize_video_aspect(raw, aspect)
+    path = save_video(raw, img.get("name") or "bild")
+    secs = time.monotonic() - t0
+    ou = done.get("ou") if isinstance(done.get("ou"), dict) else {}
+    note = [model, f"{seconds}s"]
+    if aspect:
+        note.append(aspect)
+    note.append(f"{len(raw) / 1_000_000:.1f} MB")
+    try:
+        price = float(ou.get("price_usd")) if ou.get("price_usd") is not None else None
+    except (TypeError, ValueError):
+        price = None
+    if price is not None:
+        note.append(f"{price:.2f} $")
+    note.append(f"{secs:.0f}s")
+    with PRINT_LOCK:
+        show_result(f"Video gespeichert: {path.name}", note=" · ".join(note))
+    remote = REMOTE
+    if remote is not None:
+        try:
+            res = remote.post_bytes(f"/api/agent/video?name={urllib.parse.quote(path.name)}", raw, timeout=300)
+            remote.emit("video", id=res.get("id"), name=path.name, path=path.name,
+                        model=model, seconds=seconds, aspect=aspect)
+        except Exception as e:
+            msg = _error_text(e) if isinstance(e, urllib.error.HTTPError) else describe(e)
+            with PRINT_LOCK:
+                print(color(f"⚠ Video nicht ans Web-UI übertragen: {msg}", "yellow"))
 
 
 VIEW_IMAGE_TOOL = {
@@ -4019,6 +4440,10 @@ class Remote:
             except Exception:
                 pass
             try:
+                data["video"] = video_state(cfg)
+            except Exception:
+                pass
+            try:
                 catalog = command_catalog(cfg)
                 key = json.dumps(catalog, sort_keys=True)
                 if key != self.sent_catalog:  # nur bei Aenderung (Relay fuehrt den Zustand zusammen)
@@ -4118,7 +4543,19 @@ class Remote:
                       if isinstance(m, dict) and re.fullmatch(r"[0-9a-f]{32}", str(m.get("id") or ""))]
             if not text and not images:
                 return
-            self.inbox.put({"text": text, "images": images[:MAX_IMAGES]})
+            item = {"text": text, "images": images[:MAX_IMAGES]}
+            video = data.get("video")
+            if isinstance(video, dict):
+                model = str(video.get("model") or "")
+                aspect = str(video.get("aspect") or "")
+                try:
+                    seconds = int(video.get("seconds"))
+                except (TypeError, ValueError):
+                    seconds = 0
+                if (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", model) and 1 <= seconds <= 20
+                        and aspect in VIDEO_ASPECTS):
+                    item["video"] = {"model": model, "seconds": seconds, "aspect": aspect}
+            self.inbox.put(item)
             if self.busy:
                 self.emit("notice", text="Kommt nach dem laufenden Zug dran.")
             self.wake()
@@ -4598,6 +5035,8 @@ COMMANDS = [
     ("/guard", "[an|aus|decision|anbieter] [modell]", "Sicherheitsprüfung: wer kritische Befehle erkennt"),
     ("/bild", "<pfad …|weg>", "Bild an die nächste Eingabe hängen (bis zu 4); weg: wieder entfernen"),
     ("/bildmodell", "[name|aus]", "Bildmodell (OpenUncensored) zum Bearbeiten angehängter Bilder wählen; aus: wieder Chat"),
+    ("/videomodell", "[name|aus]", "Videomodell (OpenUncensored) für Bild zu Video wählen; aus: keine Videoerzeugung"),
+    ("/video", "<sek> [1:1|16:9|9:16]", "nächste Eingabe mit einem angehängten Bild als Video erzeugen; aus: entfernen"),
     ("/remote", "[an|aus|setup]", "Fernsteuerung übers Handy (Relay auf dem eigenen Server)"),
     ("/update", "[an|aus]", "nach neuer Version suchen und aktualisieren; an/aus: automatisch"),
     ("/browser", "[install]", "Headless-Browser zeigen; install: Chromium installieren/aktualisieren"),
@@ -4639,6 +5078,8 @@ def status(cfg: dict, agent: "Agent | None" = None, full: bool = False) -> str:
         parts.append(f"Sub {cfg['subagent_model'] or '='}/{cfg['subagent_effort']}")
     if cfg.get("image_model"):
         parts.append(f"🖼 {cfg['image_model']}")
+    if cfg.get("video_model"):
+        parts.append(f"🎬 {cfg['video_model']}")
     if PENDING_IMAGES:
         parts.append(f"📎 {len(PENDING_IMAGES)}")
     if REMOTE is not None:
@@ -5160,6 +5601,8 @@ def arg_options(cfg: dict, cmd: str, index: int, words: list[str] = ()) -> list[
         return ["weg"]
     if cmd == "/bildmodell" and index == 0:
         return ["aus"] + [m["id"] for m in cached_image_models(cfg)]
+    if cmd == "/videomodell" and index == 0:
+        return ["aus"] + [m["id"] for m in cached_video_models(cfg)]
     if cmd == "/browser" and index == 0:
         return ["install"]
     if cmd == "/neu" and index == 0:
@@ -5287,6 +5730,8 @@ def remote_prompt() -> str | None:
     except queue.Empty:
         return None
     text, images = (item["text"], item["images"]) if isinstance(item, dict) else (item, [])
+    if isinstance(item, dict) and isinstance(item.get("video"), dict):
+        set_video_request(dict(item["video"]))
     PENDING_IMAGES.extend({"relay": meta} for meta in images)
     if not text and images:
         text = "Siehe Bild." if len(images) == 1 else "Siehe Bilder."
@@ -5557,6 +6002,55 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                     cfg["image_model"] = name
                     print(color(f"Bildmodell: {name} · angehängte Bilder werden damit bearbeitet"
                                 if name else "Bildmodell aus (Bilder gehen wieder an das Chat-Modell).", "dim"))
+                elif cmd == "/videomodell":
+                    try:
+                        if arg in ("aus", "-"):
+                            name = ""
+                        elif arg:
+                            name = resolve_video_model(cfg, arg)
+                        else:
+                            name = choose_video_model(cfg, cfg.get("video_model") or "")
+                    except (EOFError, KeyboardInterrupt):
+                        print()
+                        continue
+                    except HarnessError as e:
+                        print(color(f"✗ {e}", "red"))
+                        continue
+                    if name is None:
+                        continue
+                    cfg["video_model"] = name
+                    print(color(f"Videomodell: {name}" if name
+                                else "Videomodell aus (keine Videoerzeugung).", "dim"))
+                elif cmd == "/video":
+                    args = line.split()[1:]
+                    if args and args[0] in ("aus", "-"):
+                        set_video_request(None)
+                        print(color("Videoauftrag entfernt.", "dim"))
+                        continue
+                    if not args:
+                        print(color("Video: /video <sekunden> [1:1|16:9|9:16] · aus: entfernen · "
+                                    "Modell mit /videomodell", "dim"))
+                        continue
+                    try:
+                        seconds = int(args[0])
+                        aspect = args[1] if len(args) > 1 else "16:9"
+                        if not 1 <= seconds <= 20 or aspect not in VIDEO_ASPECTS:
+                            raise ValueError
+                    except ValueError:
+                        print(color("✗ /video <sekunden 1–20> [1:1|16:9|9:16]", "red"))
+                        continue
+                    model = str(cfg.get("video_model") or "")
+                    if not model:
+                        print(color("✗ Kein Videomodell gewählt (/videomodell).", "red"))
+                        continue
+                    info = next((m for m in fetch_video_models(cfg) if m["id"] == model), None)
+                    if info is not None and seconds not in info["seconds"]:
+                        allowed = ", ".join(f"{s} s" for s in info["seconds"])
+                        print(color(f"✗ {model} kann nur {allowed}.", "red"))
+                        continue
+                    set_video_request({"model": model, "seconds": seconds, "aspect": aspect})
+                    print(color(f"🎬 Video {model} · {seconds} s · {aspect} · geht mit der nächsten "
+                                "Eingabe (Bild anhängen) mit", "dim"))
                 elif cmd == "/effort" and arg in EFFORTS:
                     cfg["effort"] = arg
                     agent.backend.set_effort(arg)
@@ -5853,6 +6347,7 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                 print(color(f"\n✗ {describe(e)}", "red"))
                 continue
         images = take_images()
+        video = take_video()
         if images and not (REMOTE is not None and REMOTE.from_phone):
             print(color("  📎 " + ", ".join(img["name"] for img in images), "dim"))
         if REMOTE is not None:
@@ -5861,7 +6356,11 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
             REMOTE.state(cfg, agent)
         edit = bool(images and cfg.get("image_model"))
         try:
-            if edit:
+            if video:
+                if len(images) != 1:
+                    raise HarnessError("Bild zu Video braucht genau ein angehängtes Startbild (/bild <pfad>).")
+                run_video_generation(cfg, line, images[0], video)
+            elif edit:
                 agent.turn_start = len(agent.backend.messages)
                 run_image_edit(cfg, line, images)
             else:
@@ -5872,7 +6371,7 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
         except (KeyboardInterrupt, Exception) as e:
             # Zug komplett zuruecknehmen: keine halben Tool-Calls im Verlauf lassen. Nach einer
             # Zusammenfassung mitten im Zug bleibt diese stehen (sie enthaelt die Aufgabe).
-            if edit:
+            if edit or video:
                 print(color(f"\n✗ {describe(e)}", "red"))
             else:
                 del agent.backend.messages[agent.turn_start:]

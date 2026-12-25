@@ -220,6 +220,7 @@ final class Relay
             'GET /agent/upload' => Agents::upload(),
             'POST /agent/upload' => Agents::uploadImage(),
             'POST /agent/file' => Agents::uploadFile(),
+            'POST /agent/video' => Agents::uploadVideo(),
             // Verknüpfen: miniCode startet und fragt ab, der Nutzer bestätigt den Code
             'POST /pair/start' => Agents::pairStart(),
             'POST /pair/poll' => Agents::pairPoll(),
@@ -380,6 +381,23 @@ final class Relay
       <div id="image-choice" class="image-choice" hidden>
         <label for="image-model">Bild bearbeiten mit</label>
         <select id="image-model"></select>
+      </div>
+      <div id="video-choice" class="image-choice video-choice" hidden>
+        <label class="video-toggle"><input type="checkbox" id="video-on"> Video erzeugen (Bild zu Video)</label>
+        <div id="video-opts" hidden>
+          <select id="video-model" aria-label="Videomodell"></select>
+          <div class="video-row">
+            <label for="video-seconds">Länge</label>
+            <input type="range" id="video-seconds" min="0" max="0" step="1" value="0" disabled>
+            <output id="video-length" for="video-seconds">–</output>
+          </div>
+          <div class="segmented video-aspect" id="video-aspect" role="group" aria-label="Format">
+            <button type="button" data-aspect="1:1">1:1</button>
+            <button type="button" data-aspect="16:9" class="active">16:9</button>
+            <button type="button" data-aspect="9:16">9:16</button>
+          </div>
+          <div id="video-info" class="video-info"></div>
+        </div>
       </div>
       <textarea id="text" rows="1" placeholder="Anweisung an miniCode …" enterkeyhint="enter"></textarea>
       <div class="composer-row">
