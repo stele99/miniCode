@@ -363,6 +363,15 @@ Dutzende unzensierte Modelle hinter einem Schlüssel.
 - **Routing:** die API wählt standardmäßig den günstigsten Anbieter mit mindestens 100 Tokens/s;
   fixes Routing (z.B. `cheapest`, `fastest`) lässt sich im Kontobereich von openuncensored.com je
   Schlüssel einstellen.
+- **Bildbearbeitung:** `/bildmodell` wählt ein Editmodell für angehängte Bilder (z.B.
+  `qwen-image-3-edit`, `qwen-edit-uncensored`, `seedream-v5-5-edit`; die Auswahl nennt Preis und
+  wie viele Referenzbilder das Modell nimmt, die Liste kommt aus `GET /v1/images/models`).
+  Angehängte Bilder (bis zu 4, je nach Modell weniger) gehen dann mit der Anweisung an
+  `POST /v1/images/edits` statt an das Chat-Modell; `/bildmodell aus` schaltet zurück. Das Ergebnis
+  wird im Ordner der Session als `<name>-bearbeitet-<zeit>.<ext>` gespeichert, im Web-UI als Bild
+  mit Download-Link angezeigt (im Dateibrowser steht es ebenfalls) und kostet je Bild Guthaben;
+  der Chat-Verlauf bleibt unverändert. Ein OpenUncensored-Key muss eingerichtet sein
+  (`/connect openuncensored` oder `OPENUNCENSORED_API_KEY`).
 
 ### Azure-Schnittstelle
 
@@ -451,7 +460,10 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
   Geräte, die er selbst verknüpft hat.
 - **Diktieren:** Mikrofon-Knopf neben dem Eingabefeld (siehe unten).
 - **Bilder:** Büroklammer 📎 im Eingabefeld, am PC auch Einfügen (Strg+V) oder Hineinziehen
-  (siehe unten).
+  (siehe unten). Ist ein Bild angehängt, erscheint darunter **Bild bearbeiten mit**: „Chat-Modell“
+  schickt es wie bisher an das Chat-Modell, ein OpenUncensored-Bildmodell (z.B.
+  `qwen-image-3-edit`) bearbeitet es mit der eingegebenen Anweisung. Das Ergebnis erscheint als
+  Bild mit **Herunterladen** im Verlauf und wird zusätzlich im Ordner der Session gespeichert.
 
 ### Nutzer und Freigabe
 
@@ -569,7 +581,10 @@ einmal.
   Zwischenablage (Strg+V) oder Hineinziehen. Die Oberfläche verkleinert Bilder vorher auf höchstens
   1568 px an der längsten Seite und speichert sie neu (ohne EXIF/GPS); kleine Screenshots bleiben
   unverändert PNG. Vorschau mit × zum Entfernen; in der Blase der Anweisung erscheinen die Bilder
-  klein, Antippen zeigt sie groß. Senden geht auch nur mit Bild, ohne Text.
+  klein, Antippen zeigt sie groß. Senden geht auch nur mit Bild, ohne Text (mit gewähltem
+  Bildmodell ist eine Anweisung nötig). Unter den Anhängen wählt **Bild bearbeiten mit** das
+  Chat-Modell (Bild verstehen) oder ein OpenUncensored-Bildmodell (Bild bearbeiten); siehe
+  „OpenUncensored“.
 - **Terminal:** `/bild <pfad> [pfad …]` hängt Bilder an die nächste Eingabe (Pfade mit Leerzeichen in
   Anführungszeichen; eine Datei ins Terminal ziehen fügt ihren Pfad ein), `/bild` zeigt sie,
   `/bild weg` entfernt sie. Die Fußzeile zeigt `📎 2`. Ohne Pillow werden große Bilder nicht
@@ -649,6 +664,8 @@ Befehle:
 - `/sessions [nr|name]`, `/neu [ordner] [name]`, `/name <text>`, `/schliessen <nr>`: mehrere
   Sessions (siehe „Mehrere Sessions")
 - `/bild <pfad …>`, `/bild weg`: Bilder an die nächste Eingabe hängen bzw. wieder entfernen
+- `/bildmodell [name|aus]`: OpenUncensored-Bildmodell wählen, mit dem angehängte Bilder bearbeitet
+  werden (`/bildmodell` ohne Name zeigt die Auswahl); `aus` schickt Bilder wieder ans Chat-Modell
 - `/remote [an|aus|setup]`: Fernsteuerung übers Handy (siehe oben)
 - `/yolo`, `/memory`, `/save` (Einstellungen als Default), `/clear`, `/exit`
 

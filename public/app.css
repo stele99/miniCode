@@ -759,6 +759,9 @@ input[type=radio] { accent-color: var(--accent); }
 
 /* Bilder: Anhänge im Eingabefeld, Vorschau in der Blase, Großansicht */
 .attachments { display: flex; flex-wrap: wrap; gap: .5rem; padding: .15rem 0 .35rem; }
+.image-choice { display: flex; align-items: center; gap: .5rem; padding: .15rem 0 .35rem; font-size: .75rem; color: var(--dim); }
+.image-choice label { flex-shrink: 0; }
+.image-choice select { flex: 1; min-width: 0; padding: .3rem .55rem; font-size: .78rem; border-radius: .75rem; }
 .att {
   position: relative;
   width: 4rem;
@@ -823,6 +826,18 @@ button.attach svg { width: 1.25rem; height: 1.25rem; }
   cursor: zoom-in;
   background: var(--soft);
 }
+.log .result { margin: .5rem 0 .75rem; width: fit-content; max-width: 88%; display: grid; gap: .3rem; }
+.log .result img {
+  display: block;
+  max-width: min(100%, 24rem);
+  max-height: 24rem;
+  border-radius: 1rem;
+  background: var(--soft);
+  box-shadow: var(--shadow);
+  cursor: zoom-in;
+}
+.log .result figcaption { display: flex; flex-wrap: wrap; gap: .3rem; align-items: center; font-size: .75rem; color: var(--dim); overflow-wrap: anywhere; }
+.log .result figcaption a { color: var(--accent); text-decoration: none; }
 .log .prompt .chip {
   display: inline-block;
   padding: .15rem .55rem;

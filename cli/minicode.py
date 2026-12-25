@@ -64,6 +64,7 @@ DEFAULTS = {
     "effort": "medium",           # low | medium | high | xhigh | max
     "subagent_model": None,       # None = gleiches Modell wie Hauptagent
     "subagent_effort": "low",
+    "image_model": "",            # OpenUncensored-Bildmodell fuer angehaengte Bilder (/bildmodell)
     "max_tokens": 64000,          # nur Claude; bei azure gilt das Limit des Deployments
     "bash_timeout": 300,          # Sekunden je bash-Befehl (/timeout, --timeout)
     "bash_timeout_max": 3600,     # mehr darf das Modell ueber den Parameter timeout nicht verlangen
@@ -1255,6 +1256,272 @@ def run_view_image(args: dict, label: str) -> dict | str:
                         else f"{max(1, img['bytes'] // 1024)} KB")
     return {"text": f"Bild {img['name']}" + (f" ({img['w']}×{img['h']})" if img["w"] else "")
                     + " folgt.", "images": [img]}
+
+
+# --------------------------------------------------------------------------- Bildbearbeitung (OpenUncensored)
+
+IMAGE_EDIT_PREFERRED = ["qwen-image-3-edit", "qwen-edit-uncensored", "seedream-v5-5-edit"]
+_IMAGE_MODELS: list = []         # editierbare Bildmodelle von OpenUncensored (zuletzt geladen)
+_IMAGE_MODELS_AT = 0.0
+_IMAGE_MODELS_LOADING = False
+_IMAGE_MODELS_RETRY = 0.0
+
+
+def openuncensored_endpoint(cfg: dict) -> tuple[str, str]:
+    """(Base-URL ohne Schraegstrich, API-Key oder '') fuer die OpenUncensored-API."""
+    creds = cfg.get("credentials", {}).get("openuncensored", {})
+    base = creds.get("base_url") or COMPAT["openuncensored"]["base_url"]
+    key = creds.get("api_key") or os.environ.get("OPENUNCENSORED_API_KEY", "")
+    return str(base).rstrip("/"), str(key or "")
+
+
+def _load_image_models(cfg: dict) -> list[dict]:
+    base, key = openuncensored_endpoint(cfg)
+    headers = {"Accept": "application/json", "User-Agent": "miniCode/1"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    req = urllib.request.Request(base + "/images/models", headers=headers)
+    with urllib.request.urlopen(req, timeout=10) as r:
+        data = json.load(r)
+    out = []
+    for m in (data.get("data") if isinstance(data, dict) else None) or []:
+        if not isinstance(m, dict) or not isinstance(m.get("id"), str):
+            continue
+        if "edit" not in (m.get("operations") or []):
+            continue
+        try:
+            price = float(m.get("price_per_image_usd") or 0)
+        except (TypeError, ValueError):
+            price = 0.0
+        try:
+            price_in = float(m.get("price_per_input_image_usd") or 0)
+        except (TypeError, ValueError):
+            price_in = 0.0
+        try:
+            max_in = int(m.get("max_input_images") or 1)
+        except (TypeError, ValueError):
+            max_in = 1
+        out.append({"id": m["id"], "name": str(m.get("name") or m["id"]),
+                    "description": str(m.get("description") or ""),
+                    "price": price, "price_input": price_in, "max_input": max(1, max_in),
+                    "edit_mode": str(m.get("edit_mode") or "")})
+    order = {mid: i for i, mid in enumerate(IMAGE_EDIT_PREFERRED)}
+    out.sort(key=lambda m: (order.get(m["id"], len(order)), m["price"], m["id"]))
+    return out
+
+
+def fetch_image_models(cfg: dict) -> list[dict]:
+    """Editierbare Bildmodelle von OpenUncensored (blockiert bis zu 10 s, 10 Minuten gemerkt)."""
+    global _IMAGE_MODELS_AT
+    now = time.monotonic()
+    if _IMAGE_MODELS and now - _IMAGE_MODELS_AT < 600:
+        return _IMAGE_MODELS
+    try:
+        found = _load_image_models(cfg)
+    except Exception:
+        found = []
+    if found:
+        _IMAGE_MODELS[:] = found
+        _IMAGE_MODELS_AT = now
+    return _IMAGE_MODELS
+
+
+def cached_image_models(cfg: dict) -> list[dict]:
+    """Wie fetch_image_models, ohne zu warten: laedt im Hintergrund, liefert bis dahin []."""
+    global _IMAGE_MODELS_LOADING, _IMAGE_MODELS_RETRY
+    now = time.monotonic()
+    if not _IMAGE_MODELS and not _IMAGE_MODELS_LOADING and now >= _IMAGE_MODELS_RETRY:
+        _IMAGE_MODELS_LOADING = True
+
+        def load():
+            global _IMAGE_MODELS_LOADING, _IMAGE_MODELS_RETRY
+            try:
+                found = fetch_image_models(cfg)
+                if not found:
+                    _IMAGE_MODELS_RETRY = time.monotonic() + 30
+            finally:
+                _IMAGE_MODELS_LOADING = False
+            remote = REMOTE
+            if found and remote is not None:
+                try:
+                    remote.refresh_catalog(cfg)
+                    remote.emit("state", image=image_state(cfg))
+                except Exception:
+                    pass
+        threading.Thread(target=load, daemon=True).start()
+    return _IMAGE_MODELS
+
+
+def image_model_label(m: dict) -> str:
+    meta = []
+    if m.get("price"):
+        meta.append(f"${m['price']:g}/Bild")
+    if m.get("price_input"):
+        meta.append(f"+${m['price_input']:g} je Referenzbild")
+    much = m.get("max_input") or 1
+    meta.append(f"bis {much} Bilder" if much > 1 else "1 Bild")
+    return f"{m['id']}  ({' · '.join(meta)})"
+
+
+def image_state(cfg: dict) -> dict:
+    """Aktives Bildmodell und Auswahl fuer das Web-UI (Modellliste erst nach dem Laden)."""
+    current = str(cfg.get("image_model") or "")
+    models = cached_image_models(cfg)
+    out = [{"id": m["id"], "label": image_model_label(m), "max": m["max_input"]} for m in models]
+    if current and not any(it["id"] == current for it in out):
+        out.append({"id": current, "label": current, "max": MAX_IMAGES})
+    return {"model": current, "models": out}
+
+
+def resolve_image_model(cfg: dict, arg: str) -> str:
+    arg = arg.strip()
+    if arg in ("aus", "-", "kein", "keins"):
+        return ""
+    models = fetch_image_models(cfg)
+    for m in models:
+        if arg == m["id"] or arg.casefold() == m["name"].casefold():
+            return m["id"]
+    if models:
+        raise HarnessError(f"Kein Bildmodell '{arg}'. Verfügbar: " + ", ".join(m["id"] for m in models))
+    return arg  # Liste nicht abrufbar: Namen ungeprueft uebernehmen
+
+
+def choose_image_model(cfg: dict, current: str = "") -> str | None:
+    """Bildmodell fuer die Bearbeitung waehlen; '' = aus, None = unveraendert lassen."""
+    models = fetch_image_models(cfg)
+    if not models:
+        raise HarnessError("Keine Bildmodelle von OpenUncensored erhalten (nicht erreichbar?).")
+    labels = [image_model_label(m) for m in models] + ["aus (kein Bildmodell, Bild an Chat-Modell)"]
+    title = "Bildmodell wählen" + (f" · aktuell: {current}" if current else "")
+    print(color("Bildmodelle (OpenUncensored, Bearbeiten):", "dim"))
+    for i, m in enumerate(models, 1):
+        print(f"  {i}) {image_model_label(m)}")
+    print(f"  {len(models) + 1}) aus (kein Bildmodell, Bild an Chat-Modell)")
+    ans = ask_line("Bildmodell [Nummer oder Name]: ",
+                   {"type": "ask", "title": title, "layout": "list", "options": labels})
+    t = ans.strip()
+    if not t:
+        return None
+    if t in ("aus", "-", "kein", "keins") or t == str(len(models) + 1):
+        return ""
+    if t.isdigit() and 1 <= int(t) <= len(models):
+        return models[int(t) - 1]["id"]
+    return resolve_image_model(cfg, t)
+
+
+def _error_text(e: BaseException) -> str:
+    if isinstance(e, urllib.error.HTTPError):
+        try:
+            data = json.loads(e.read() or b"{}")
+        except Exception:
+            data = {}
+        err = data.get("error") if isinstance(data, dict) else None
+        if isinstance(err, dict):
+            return str(err.get("message") or err.get("type") or f"HTTP {e.code}")
+        if err:
+            return str(err)
+        return f"HTTP {e.code} {e.reason or ''}".strip()
+    return str(e)
+
+
+def edit_image_openuncensored(cfg: dict, model: str, prompt: str, images: list[dict]) -> tuple[bytes, str, str]:
+    """Bilder mit einem OpenUncensored-Editmodell bearbeiten. -> (Bytes, MIME, Anbieter)."""
+    base, key = openuncensored_endpoint(cfg)
+    if not key:
+        raise HarnessError("OpenUncensored-Key fehlt: /connect openuncensored oder OPENUNCENSORED_API_KEY setzen.")
+    prompt = prompt.strip()
+    if not prompt:
+        raise HarnessError("Keine Anweisung für die Bildbearbeitung.")
+    payload = {"model": model, "prompt": prompt, "size": "auto", "response_format": "b64_json",
+               "images": [f"data:{img['mime']};base64,{img['data']}" for img in images]}
+    req = urllib.request.Request(base + "/images/edits", data=json.dumps(payload).encode(), method="POST",
+                                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
+                                          "User-Agent": "miniCode/1"})
+    try:
+        with urllib.request.urlopen(req, timeout=cfg.get("api_timeout", 600)) as r:
+            body = json.load(r)
+    except urllib.error.HTTPError as e:
+        raise HarnessError(f"Bildbearbeitung: {_error_text(e)}") from e
+    except (OSError, ValueError) as e:
+        raise HarnessError(f"Bildbearbeitung: {e}") from e
+    data = body.get("data") if isinstance(body, dict) else None
+    item = data[0] if isinstance(data, list) and data and isinstance(data[0], dict) else {}
+    raw64 = item.get("b64_json") or item.get("url") or ""
+    if not isinstance(raw64, str) or not raw64:
+        raise HarnessError("Bildbearbeitung: Antwort enthält kein Bild.")
+    if raw64.startswith("data:") and "," in raw64:
+        raw64 = raw64.split(",", 1)[1]
+    try:
+        raw = base64.b64decode(raw64)
+    except Exception as e:
+        raise HarnessError("Bildbearbeitung: Bilddaten nicht lesbar.") from e
+    mime = sniff_image(raw[:16])
+    if mime is None:
+        raise HarnessError("Bildbearbeitung: Antwort ist kein PNG-, JPEG-, WebP- oder GIF-Bild.")
+    ou = body.get("ou") if isinstance(body, dict) and isinstance(body.get("ou"), dict) else {}
+    providers = ou.get("providers") if isinstance(ou, dict) else None
+    how = ", ".join(str(p) for p in providers) if isinstance(providers, list) and providers else ""
+    return raw, mime, how
+
+
+def save_edited_image(raw: bytes, mime: str, source: str) -> Path:
+    """Bearbeitetes Bild im aktuellen Session-Ordner ablegen (nie vorhandene Dateien ueberschreiben)."""
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(source).stem).strip("-.") or "bild"
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    ext = IMAGE_EXT.get(mime, "png")
+    for n in itertools.count(1):
+        path = Path.cwd() / f"{stem}-bearbeitet-{stamp}{f'-{n}' if n > 1 else ''}.{ext}"
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            continue
+        except OSError as e:
+            raise HarnessError(f"Bild konnte nicht gespeichert werden: {e}") from e
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        return path
+
+
+def run_image_edit(cfg: dict, prompt: str, images: list[dict]) -> None:
+    model = str(cfg.get("image_model") or "")
+    if not model:
+        raise HarnessError("Kein Bildmodell gewählt (/bildmodell).")
+    info = next((m for m in cached_image_models(cfg) if m["id"] == model), None)
+    limit = (info or {}).get("max_input") or MAX_IMAGES
+    if len(images) > limit:
+        raise HarnessError(f"{model} nimmt höchstens {limit} Bild(er) (angehängt: {len(images)}).")
+    prompt = prompt.strip()
+    with PRINT_LOCK:
+        show_call("main", "bild", f"{model} · {len(images)} Bild{'er' if len(images) != 1 else ''}: {cut(prompt, 80)}")
+    t0 = time.monotonic()
+    with STATUS.task(f"Bild {model}", Turn()):
+        raw, mime, how = edit_image_openuncensored(cfg, model, prompt, images)
+    path = save_edited_image(raw, mime, images[0].get("name") or "bild")
+    secs = time.monotonic() - t0
+    remote = REMOTE
+    display = None
+    w = h = 0
+    if remote is not None:
+        try:
+            display, _, w, h = prepare_image(raw, path.name, edge=PHONE_IMAGE_EDGE, limit=PHONE_IMAGE_BYTES)
+        except Exception as e:
+            print(color(f"⚠ Bild nicht fürs Web-UI verkleinert: {describe(e)}", "yellow"))
+    note = (f"{w}×{h} · " if w and h else "") + model + f" · {secs:.0f}s" + (f" · {how}" if how else "")
+    with PRINT_LOCK:
+        show_result(f"Bild gespeichert: {path.name}", note=note)
+    if remote is not None and display is not None:
+        try:
+            res = remote.post_bytes(f"/api/agent/upload?name={urllib.parse.quote(path.name)}", display)
+            remote.emit("image", id=res.get("id"), name=path.name, path=path.name,
+                        width=res.get("width") or w, height=res.get("height") or h)
+        except Exception as e:
+            msg = _error_text(e) if isinstance(e, urllib.error.HTTPError) else describe(e)
+            with PRINT_LOCK:
+                print(color(f"⚠ Bild nicht ans Web-UI übertragen: {msg}", "yellow"))
 
 
 VIEW_IMAGE_TOOL = {
@@ -3744,6 +4011,10 @@ class Remote:
         if cfg is not None:
             data["status"] = status(cfg, agent)
             try:
+                data["image"] = image_state(cfg)
+            except Exception:
+                pass
+            try:
                 catalog = command_catalog(cfg)
                 key = json.dumps(catalog, sort_keys=True)
                 if key != self.sent_catalog:  # nur bei Aenderung (Relay fuehrt den Zustand zusammen)
@@ -4322,6 +4593,7 @@ COMMANDS = [
     ("/yolo", "", "Rückfrage vor bash-Befehlen an/aus"),
     ("/guard", "[an|aus|decision|anbieter] [modell]", "Sicherheitsprüfung: wer kritische Befehle erkennt"),
     ("/bild", "<pfad …|weg>", "Bild an die nächste Eingabe hängen (bis zu 4); weg: wieder entfernen"),
+    ("/bildmodell", "[name|aus]", "Bildmodell (OpenUncensored) zum Bearbeiten angehängter Bilder wählen; aus: wieder Chat"),
     ("/remote", "[an|aus|setup]", "Fernsteuerung übers Handy (Relay auf dem eigenen Server)"),
     ("/update", "[an|aus]", "nach neuer Version suchen und aktualisieren; an/aus: automatisch"),
     ("/browser", "[install]", "Headless-Browser zeigen; install: Chromium installieren/aktualisieren"),
@@ -4361,6 +4633,8 @@ def status(cfg: dict, agent: "Agent | None" = None, full: bool = False) -> str:
         parts.append(f"Timeout {cfg['bash_timeout']:g}s")
     if full or cfg["subagent_model"] or cfg["subagent_effort"] != DEFAULTS["subagent_effort"]:
         parts.append(f"Sub {cfg['subagent_model'] or '='}/{cfg['subagent_effort']}")
+    if cfg.get("image_model"):
+        parts.append(f"🖼 {cfg['image_model']}")
     if PENDING_IMAGES:
         parts.append(f"📎 {len(PENDING_IMAGES)}")
     if REMOTE is not None:
@@ -4445,6 +4719,9 @@ def connect(cfg: dict, provider: str | None = None) -> None:
     _ALL_MODELS.pop(provider, None)
     _MODELS_LOADING.discard(provider)
     _MODELS_RETRY.pop(provider, None)
+    global _IMAGE_MODELS_AT
+    _IMAGE_MODELS.clear()
+    _IMAGE_MODELS_AT = 0.0
     _PRICES = {k: v for k, v in _PRICES.items() if k[0] != provider}
     trial = {**cfg, "credentials": {**cfg.get("credentials", {}), provider: creds}}
     model = choose_model(trial, provider, default_model)
@@ -4877,6 +5154,8 @@ def arg_options(cfg: dict, cmd: str, index: int, words: list[str] = ()) -> list[
         return ["an", "aus", "setup"]
     if cmd == "/bild" and index == 0:
         return ["weg"]
+    if cmd == "/bildmodell" and index == 0:
+        return ["aus"] + [m["id"] for m in cached_image_models(cfg)]
     if cmd == "/browser" and index == 0:
         return ["install"]
     if cmd == "/neu" and index == 0:
@@ -5253,6 +5532,25 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                                     else "/bild <pfad …> hängt Bilder an die nächste Eingabe (Datei hierher ziehen fügt den Pfad ein)", "dim"))
                     prune_images()
                     continue
+                elif cmd == "/bildmodell":
+                    try:
+                        if arg in ("aus", "-"):
+                            name = ""
+                        elif arg:
+                            name = resolve_image_model(cfg, arg)
+                        else:
+                            name = choose_image_model(cfg, cfg.get("image_model") or "")
+                    except (EOFError, KeyboardInterrupt):
+                        print()
+                        continue
+                    except HarnessError as e:
+                        print(color(f"✗ {e}", "red"))
+                        continue
+                    if name is None:
+                        continue
+                    cfg["image_model"] = name
+                    print(color(f"Bildmodell: {name} · angehängte Bilder werden damit bearbeitet"
+                                if name else "Bildmodell aus (Bilder gehen wieder an das Chat-Modell).", "dim"))
                 elif cmd == "/effort" and arg in EFFORTS:
                     cfg["effort"] = arg
                     agent.backend.set_effort(arg)
@@ -5551,16 +5849,24 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
             REMOTE.emit("prompt", text=line, **({"images": image_meta(images)} if images else {}))
             REMOTE.busy = True
             REMOTE.state(cfg, agent)
+        edit = bool(images and cfg.get("image_model"))
         try:
-            agent.run(line, images=images)
-            save_session(cfg, agent)  # nur nach einem abgeschlossenen Zug: der Verlauf ist dann gueltig
-            if agent.backend.used and session is None:
-                print(color(context_line(agent), "dim"))
+            if edit:
+                agent.turn_start = len(agent.backend.messages)
+                run_image_edit(cfg, line, images)
+            else:
+                agent.run(line, images=images)
+                save_session(cfg, agent)  # nur nach einem abgeschlossenen Zug: der Verlauf ist dann gueltig
+                if agent.backend.used and session is None:
+                    print(color(context_line(agent), "dim"))
         except (KeyboardInterrupt, Exception) as e:
             # Zug komplett zuruecknehmen: keine halben Tool-Calls im Verlauf lassen. Nach einer
             # Zusammenfassung mitten im Zug bleibt diese stehen (sie enthaelt die Aufgabe).
-            del agent.backend.messages[agent.turn_start:]
-            print(color(f"\n✗ {describe(e)} · Zug verworfen, Verlauf davor bleibt erhalten", "red"))
+            if edit:
+                print(color(f"\n✗ {describe(e)}", "red"))
+            else:
+                del agent.backend.messages[agent.turn_start:]
+                print(color(f"\n✗ {describe(e)} · Zug verworfen, Verlauf davor bleibt erhalten", "red"))
         finally:
             if REMOTE is not None:
                 REMOTE.busy = False

@@ -377,6 +377,10 @@ final class Relay
     <div id="slash" class="slash" role="listbox" aria-label="Slash-Befehle" hidden></div>
     <form id="send" class="composer">
       <div id="attachments" class="attachments" hidden></div>
+      <div id="image-choice" class="image-choice" hidden>
+        <label for="image-model">Bild bearbeiten mit</label>
+        <select id="image-model"></select>
+      </div>
       <textarea id="text" rows="1" placeholder="Anweisung an miniCode …" enterkeyhint="enter"></textarea>
       <div class="composer-row">
         <button id="attach" type="button" class="icon attach" aria-label="Bild anhängen" title="Bild anhängen (auch einfügen oder hierher ziehen)" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 11.5 12 20a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.5 8.6a1.8 1.8 0 0 1-2.6-2.6L15 7"/></svg></button>

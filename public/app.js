@@ -374,6 +374,26 @@ function promptLine(d) {
   append(div);
 }
 
+/** Ergebnisbild (z.B. mit einem Bildmodell bearbeitet): groß, mit Download-Link. */
+function appendResultImage(d) {
+  const fig = document.createElement('figure');
+  fig.className = 'result';
+  const img = document.createElement('img');
+  img.src = '/api/upload?id=' + d.id;
+  img.alt = d.name || 'Bild';
+  img.loading = 'lazy';
+  img.addEventListener('click', () => openLightbox(img.src, img.alt));
+  fig.append(img);
+  const cap = document.createElement('figcaption');
+  cap.textContent = d.path || d.name || 'Bild';
+  const dl = document.createElement('a');
+  dl.href = '/api/upload?id=' + d.id + '&dl=1';
+  dl.textContent = 'Herunterladen';
+  cap.append(' · ', dl);
+  fig.append(cap);
+  append(fig);
+}
+
 function openLightbox(src, alt) {
   const box = $('lightbox');
   const img = box.querySelector('img');
@@ -549,6 +569,7 @@ function apply(ev) {
       if (wait) wait(d);
       const fw = state.fileWaits[d.req];
       if (fw) fw({ ...d, image: true });   // Bild aus dem Dateibrowser
+      if (!d.req && typeof d.id === 'string' && /^[a-f0-9]{32}$/.test(d.id)) appendResultImage(d);
       break;
     }
     case 'files':
@@ -1196,6 +1217,7 @@ function renderState() {
   $('status').textContent = info.status || '';
   $('stop').hidden = !(info.busy && state.online);
   $('attach').hidden = !info.images;   // ältere miniCode-Versionen können keine Bilder
+  renderImageChoice();
   renderSessions();
   filesStateSync();
   renderActivity();
@@ -1356,7 +1378,8 @@ function resize() {
 function updateSend() {
   const ready = state.attachments.filter((a) => a.status === 'ready').length;
   const loading = state.attachments.some((a) => a.status === 'loading');
-  $('submit').disabled = (!text.value.trim() && !ready) || loading || !state.agent;
+  const needText = ready > 0 && !!currentImageModel() && !text.value.trim();
+  $('submit').disabled = (!text.value.trim() && !ready) || loading || !state.agent || needText;
 }
 text.addEventListener('input', () => { resize(); updateSend(); slash.dismissed = false; renderSlash(); });
 text.addEventListener('focus', () => renderSlash());
@@ -1394,6 +1417,7 @@ $('send').addEventListener('submit', async (ev) => {
   const images = state.attachments.filter((a) => a.status === 'ready').map((a) => a.id);
   if ((!value && !images.length) || !state.agent) return;
   if (state.attachments.some((a) => a.status === 'loading')) return;
+  if (images.length && currentImageModel() && !value) return;   // Bildmodell braucht eine Anweisung
   $('submit').disabled = true;
   try {
     await api('POST', '/command', { agent: state.agent, kind: 'prompt', text: value, images });
@@ -1423,9 +1447,61 @@ const MAX_IMAGES = 4;
 const IMAGE_EDGE = 1568;          // längste Seite (größere verkleinert Claude ohnehin)
 const KEEP_BYTES = 1500000;       // kleine PNG/WebP/GIF unverändert hochladen (Text bleibt scharf)
 
+function imageInfo() {
+  const im = state.info && state.info.image;
+  return im && typeof im === 'object' ? im : null;
+}
+
+function currentImageModel() {
+  const im = imageInfo();
+  return im && typeof im.model === 'string' ? im.model : '';
+}
+
+function imageModelList() {
+  const im = imageInfo();
+  return im && Array.isArray(im.models) ? im.models : [];
+}
+
+/** Auswahl "Bild bearbeiten mit": erscheint, sobald ein Bild angehängt ist und Modelle bekannt sind. */
+function renderImageChoice() {
+  const box = $('image-choice');
+  const sel = $('image-model');
+  if (!box || !sel) return;
+  const models = imageModelList();
+  const ready = state.attachments.some((a) => a.status === 'ready');
+  const show = ready && models.length > 0;
+  box.hidden = !show;
+  if (show) {
+    const cur = currentImageModel();
+    const key = JSON.stringify([cur, models.map((m) => [m.id, m.label])]);
+    if (sel.dataset.key !== key) {
+      sel.dataset.key = key;
+      sel.replaceChildren();
+      const none = document.createElement('option');
+      none.value = '';
+      none.textContent = 'Chat-Modell (Bild verstehen)';
+      sel.append(none);
+      for (const m of models) {
+        const o = document.createElement('option');
+        o.value = m.id;
+        o.textContent = m.label || m.id;
+        sel.append(o);
+      }
+      sel.value = models.some((m) => m.id === cur) ? cur : '';
+    }
+  }
+  updateSend();   // Bildmodell braucht eine Anweisung
+}
+
 function maxImages() {
   const n = (state.info || {}).images;
-  return typeof n === 'number' && n > 0 ? Math.min(n, MAX_IMAGES) : MAX_IMAGES;
+  let max = typeof n === 'number' && n > 0 ? Math.min(n, MAX_IMAGES) : MAX_IMAGES;
+  const cur = currentImageModel();
+  if (cur) {
+    const m = imageModelList().find((x) => x.id === cur);
+    if (m && Number.isInteger(m.max) && m.max > 0) max = Math.min(max, m.max);
+  }
+  return max;
 }
 
 async function decodeImage(file) {
@@ -1509,6 +1585,7 @@ function renderAttachments() {
     tile.append(x);
     box.append(tile);
   }
+  renderImageChoice();
   updateSend();
 }
 
@@ -1553,6 +1630,11 @@ $('attach').addEventListener('click', () => $('attach-file').click());
 $('attach-file').addEventListener('change', (ev) => {
   addImages(ev.target.files);
   ev.target.value = '';
+});
+$('image-model').addEventListener('change', async (ev) => {
+  const id = ev.target.value;
+  const ok = await sendLine(id ? `/bildmodell ${id}` : '/bildmodell aus');
+  if (!ok) renderImageChoice();
 });
 // Einfügen (Strg+V / Screenshot aus der Zwischenablage) und Hineinziehen
 text.addEventListener('paste', (ev) => {
