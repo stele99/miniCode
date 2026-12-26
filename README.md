@@ -367,7 +367,7 @@ Dutzende unzensierte Modelle hinter einem Schlüssel.
 - **Bildbearbeitung:** `/bildmodell` wählt ein Editmodell für angehängte Bilder (z.B.
   `qwen-image-3-edit`, `qwen-edit-uncensored`, `seedream-v5-5-edit`; die Auswahl nennt Preis und
   wie viele Referenzbilder das Modell nimmt, die Liste kommt aus `GET /v1/images/models`).
-  Angehängte Bilder (bis zu 4, je nach Modell weniger) gehen dann mit der Anweisung an
+  Angehängte Bilder (bis zu 10, je nach Modell weniger) gehen dann mit der Anweisung an
   `POST /v1/images/edits` statt an das Chat-Modell; `/bildmodell aus` schaltet zurück. Das Ergebnis
   wird im Ordner der Session als `<name>-bearbeitet-<zeit>.<ext>` gespeichert, im Web-UI als Bild
   mit Download-Link angezeigt (im Dateibrowser steht es ebenfalls) und kostet je Bild Guthaben;
@@ -443,11 +443,15 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
   Spinner, bis die Antwort da ist, dann: Textdateien in Code-Ansicht (höchstens 60 000 Zeichen,
   größere gekürzt), `.md`-Dateien gerendert, `.html`-Dateien als Seitenvorschau (in einer
   sandbox-iframe: Skripte aus, kein Zugriff auf die Oberfläche), Bilder in der Lightbox,
-  Binärdateien nur mit Hinweis und Download. Herunterladen: ⤓ in der Liste oder im Vorschaufenster
-  (miniCode lädt die Datei dafür ans Relay, höchstens 20 MB, dort wie Bilder nach 10 Tagen
-  gelöscht). Löschen: Papierkorb in der Liste, nach Rückfrage – nur Dateien im Ordner der aktiven
-  Session und nicht in `.minicode`. miniCode liest und löscht die Dateien selbst (Befehle
-  `files`/`file`/`download`/`delete` über das Relay).
+  Videos (`.mp4`, `.m4v`, `.mov`, `.webm`, bis 64 MB) in einem Player mit Steuerung, Binärdateien
+  nur mit Hinweis und Download. Herunterladen: ⤓ in der Liste oder im Vorschaufenster (miniCode
+  lädt die Datei dafür ans Relay, höchstens 20 MB; Videos aus der Vorschau gehen direkt vom Relay
+  aus, bis 64 MB; alles dort wie Bilder nach 10 Tagen gelöscht). Auf iPhone/iPad (auch als
+  installierte App) und Android öffnet **Herunterladen** bzw. ⤓ den Teilen-Dialog (In Fotos sichern,
+  In Dateien sichern, iMovie …), statt die Oberfläche zu verlassen; Abbrechen führt zurück. Löschen:
+  Papierkorb in der Liste, nach Rückfrage – nur Dateien im Ordner der aktiven Session und nicht in
+  `.minicode`. miniCode liest
+  und löscht die Dateien selbst (Befehle `files`/`file`/`download`/`delete` über das Relay).
 - **Als App (PWA):** Die Oberfläche lässt sich auf den Startbildschirm legen und läuft dann in einem
   eigenen Fenster ohne Browserleiste. Android/Chrome und PC (Chrome, Edge): Menü → **App** →
   „Als App installieren“ (oder das Installieren-Symbol in der Adressleiste). iPhone/iPad: in Safari
@@ -591,7 +595,7 @@ Das Mikrofon braucht HTTPS (auf `localhost` geht es auch so).
 
 ### Bilder
 
-Screenshots und Fotos gehen mit der Anweisung ans Modell, bis zu 4 je Anweisung. Das Modell muss
+Screenshots und Fotos gehen mit der Anweisung ans Modell, bis zu 10 je Anweisung. Das Modell muss
 Bilder verstehen (Claude, GPT, Gemini, viele OpenRouter-Modelle). Lehnt der Anbieter sie ab,
 ersetzt miniCode sie durch einen Hinweis, meldet das und schickt die Anweisung ohne Bilder noch
 einmal.
@@ -634,7 +638,7 @@ Wo die Bilder liegen und wann sie gelöscht werden:
 | miniCode: `~/.minicode/images/` | verkleinerte Kopien (vom Handy, `/bild`) | nach 10 Tagen, beim Start und danach stündlich |
 
 - Das Relay prüft das Format am Dateianfang (PNG, JPEG, WebP, GIF), höchstens 8 MB und 10000 px je
-  Seite, je Nutzer höchstens 300 Bilder bzw. 500 MB innerhalb der 10 Tage. Ein Bild sehen nur sein
+  Seite, je Nutzer höchstens 600 Bilder bzw. 1000 MB innerhalb der 10 Tage. Ein Bild sehen nur sein
   Nutzer (`GET /api/upload?id=…`) und dessen verknüpfte miniCode-Geräte
   (`GET /api/agent/upload?id=…`); Anweisungen nehmen nur eigene Bild-ids an. miniCode lädt Bilder
   fürs Handy mit `POST /api/agent/upload` hoch, mit denselben Prüfungen und Grenzen.

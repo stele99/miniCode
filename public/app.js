@@ -382,6 +382,53 @@ function promptLine(d) {
   append(div);
 }
 
+/** Auf iPhone/iPad (auch als App) und Android: nativer Teilen-Dialog statt eines Downloads,
+ *  der in einer installierten Web-App als schwarzes Vollbild ohne Zurück hängen bleibt. */
+function sharePreferred() {
+  const ua = navigator.userAgent || '';
+  return /iPhone|iPad|iPod|Android/i.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+}
+
+/** Datei aus dem Relay speichern: auf dem Handy per Teilen-Dialog (Fotos, Dateien, iMovie …),
+ *  sonst als Blob-Download. Die Seite wird nie verlassen; Abbrechen führt einfach zurück. */
+async function saveUpload(id, name) {
+  const filename = String(name || 'datei').split('/').pop() || 'datei';
+  try {
+    const res = await fetch(`/api/upload?id=${id}&dl=1`, { credentials: 'same-origin' });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try { const j = await res.json(); if (j && j.error) msg = j.error; } catch (_) { /* kein JSON */ }
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const type = blob.type || 'application/octet-stream';
+    let file = null;
+    try { file = new File([blob], filename, { type }); } catch (_) { file = null; }
+    if (file && sharePreferred() && navigator.canShare && navigator.share && navigator.canShare({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file], title: filename });
+        return;
+      } catch (e) {
+        if (e && e.name === 'AbortError') return;   // abgebrochen: Oberfläche bleibt, wie sie war
+        // sonst (z. B. zu groß oder kein Teilen möglich) normal herunterladen
+      }
+    }
+    const href = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = href;
+    a.download = filename;
+    a.rel = 'noopener';
+    a.hidden = true;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(href), 60000);
+  } catch (e) {
+    if (handleError(e)) return;
+    alert('Speichern fehlgeschlagen: ' + (e.message || e));
+  }
+}
+
 /** Ergebnisvideo (Bild zu Video): Player mit Download-Link. */
 function appendResultVideo(d) {
   const fig = document.createElement('figure');
@@ -399,7 +446,9 @@ function appendResultVideo(d) {
   cap.textContent = bits.join(' · ');
   const dl = document.createElement('a');
   dl.href = '/api/upload?id=' + d.id + '&dl=1';
+  dl.download = d.name || 'video.mp4';
   dl.textContent = 'Herunterladen';
+  dl.addEventListener('click', (ev) => { ev.preventDefault(); saveUpload(d.id, d.name || 'video.mp4'); });
   cap.append(' · ', dl);
   fig.append(cap);
   append(fig);
@@ -419,7 +468,9 @@ function appendResultImage(d) {
   cap.textContent = d.path || d.name || 'Bild';
   const dl = document.createElement('a');
   dl.href = '/api/upload?id=' + d.id + '&dl=1';
+  dl.download = d.name || 'bild';
   dl.textContent = 'Herunterladen';
+  dl.addEventListener('click', (ev) => { ev.preventDefault(); saveUpload(d.id, d.name || 'bild'); });
   cap.append(' · ', dl);
   fig.append(cap);
   append(fig);
@@ -884,6 +935,7 @@ const files = {
   error: '',         // Fehler beim Laden der Liste
   note: '',          // kurze Meldung (z. B. Datei nicht lesbar)
   viewing: '',       // Datei im Vorschau-Fenster (für Herunterladen)
+  viewId: '',        // Upload-id der Vorschau (Video): Herunterladen direkt von dort
   pending: '',       // Datei, deren Anfrage gerade läuft (Spinner in der Zeile)
 };
 
@@ -932,7 +984,7 @@ function filesSessionPath() {
 }
 
 /** Anfrage an miniCode (Befehl files/file); die Antwort kommt als Ereignis mit derselben req. */
-function filesRequest(kind, path) {
+function filesRequest(kind, path, timeoutMs = 20000) {
   const req = randomHex(16);
   return new Promise((resolve) => {
     let done = false;
@@ -943,7 +995,7 @@ function filesRequest(kind, path) {
       delete state.fileWaits[req];
       resolve(res);
     };
-    const timer = setTimeout(() => finish({ error: 'miniCode antwortet nicht.' }), 20000);
+    const timer = setTimeout(() => finish({ error: 'miniCode antwortet nicht.' }), timeoutMs);
     state.fileWaits[req] = finish;
     if (!state.agent || !state.online) { finish({ error: 'miniCode ist nicht verbunden.' }); return; }
     api('POST', '/command', { agent: state.agent, kind, text: path, req }).catch((e) => {
@@ -963,6 +1015,7 @@ function filesForget() {
   files.loading = false;
   files.sessionId = null;
   files.viewing = '';
+  files.viewId = '';
   files.pending = '';
   renderFiles();
 }
@@ -1012,6 +1065,8 @@ async function filesLoad(path) {
 }
 
 /** Klick auf eine Datei: Text zeigt die Vorschau, Bilder öffnen die Lightbox (wie Bildlinks im Verlauf). */
+const VIDEO_FILE = /\.(mp4|m4v|mov|webm)$/i;
+
 /** Dateityp fürs Vorschaufenster: 'md' gerendert, 'html' als Seite (iframe), sonst Code. */
 function fileKind(name) {
   const n = String(name || '').toLowerCase();
@@ -1026,8 +1081,9 @@ async function filesPreview(rel, name) {
   files.note = '';
   files.pending = rel;   // kleiner Spinner an der Zeile, bis die Antwort da ist
   renderFiles();
-  // HTML als Vorschau: Datei wie beim Download ans Relay (dort als Dokument mit eigener CSP ausgeliefert)
-  const res = await filesRequest(kind === 'html' ? 'download' : 'file', rel);
+  // HTML als Vorschau: Datei wie beim Download ans Relay (dort als Dokument mit eigener CSP ausgeliefert);
+  // Videos lädt miniCode vorher hoch – das kann bei großen Dateien länger als 20 s dauern
+  const res = await filesRequest(kind === 'html' ? 'download' : 'file', rel, VIDEO_FILE.test(name) ? 180000 : 20000);
   if (agent !== state.agent) return;
   files.pending = '';
   if (kind === 'html') {
@@ -1143,13 +1199,7 @@ async function filesDownload(rel, name, btn) {
   }
   files.note = '';
   renderFiles();
-  const a = document.createElement('a');
-  a.href = `/api/upload?id=${res.id}&dl=1`;
-  a.download = res.name || name;
-  a.hidden = true;
-  document.body.append(a);
-  a.click();
-  a.remove();
+  await saveUpload(res.id, res.name || name);
 }
 
 function renderFiles() {
@@ -1209,7 +1259,18 @@ function openFileViewer(rel, res) {
   body.replaceChildren();
   body.className = 'fileview-body';
   $('fileview-box').classList.toggle('html', !!res.html);
-  if (res.error) {   // Binärdatei o. ä.: nur Hinweis, herunterladen über den Knopf oben
+  $('fileview-box').classList.toggle('video', !!res.video);
+  files.viewId = '';
+  if (res.video && /^[a-f0-9]{32}$/.test(res.id || '')) {   // Video: Player (Bereichsanfragen, spulbar)
+    files.viewId = res.id;
+    body.classList.add('video');
+    const v = document.createElement('video');
+    v.src = '/api/upload?id=' + res.id;
+    v.controls = true;
+    v.playsInline = true;
+    v.preload = 'metadata';
+    body.append(v);
+  } else if (res.error) {   // Binärdatei o. ä.: nur Hinweis, herunterladen über den Knopf oben
     body.classList.add('msg');
     body.textContent = res.error;
   } else if (res.html) {   // HTML als Seite: sandbox-iframe ohne Skripte und ohne Zugriff auf die Oberfläche
@@ -1243,9 +1304,15 @@ function openFileViewer(rel, res) {
   $('fileview-note').textContent = res.truncated ? `Die Datei ist größer (${size}) – angezeigt wird nur der Anfang.` : '';
   $('fileview').hidden = false;
 }
-$('fileview-close').addEventListener('click', () => { $('fileview').hidden = true; });
-$('fileview').addEventListener('click', (ev) => { if (ev.target === $('fileview')) $('fileview').hidden = true; });
+$('fileview-close').addEventListener('click', () => { $('fileview').hidden = true; files.viewId = ''; });
+$('fileview').addEventListener('click', (ev) => {
+  if (ev.target === $('fileview')) { $('fileview').hidden = true; files.viewId = ''; }
+});
 $('fileview-download').addEventListener('click', () => {
+  if (files.viewId) {   // bereits im Relay (Video-Vorschau): direkt von dort speichern
+    saveUpload(files.viewId, (files.viewing || 'video').split('/').pop());
+    return;
+  }
   if (files.viewing) filesDownload(files.viewing, files.viewing.split('/').pop(), $('fileview-download'));
 });
 renderFiles();
@@ -1498,7 +1565,7 @@ $('stop').addEventListener('click', async () => {
 
 // ------------------------------------------------------------------ Bilder anhängen
 
-const MAX_IMAGES = 4;
+const MAX_IMAGES = 10;
 const IMAGE_EDGE = 1568;          // längste Seite (größere verkleinert Claude ohnehin)
 const KEEP_BYTES = 1500000;       // kleine PNG/WebP/GIF unverändert hochladen (Text bleibt scharf)
 

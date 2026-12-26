@@ -917,6 +917,9 @@ button.attach svg { width: 1.25rem; height: 1.25rem; }
 .fileview-body.msg { padding: .8rem 1rem; font: .85rem/1.5 var(--sans); color: var(--dim); }
 .fileview-body.html { display: flex; }
 .fileview-body.html iframe { flex: 1; width: 100%; min-height: 0; border: 0; background: #fff; }
+.fileview-box.video { max-height: min(90dvh, 100%); }
+.fileview-body.video { display: grid; place-items: center; background: #000; }
+.fileview-body.video video { display: block; width: 100%; max-height: 80dvh; background: #000; }
 .fileview-note { margin: 0; padding: .45rem 1rem calc(.55rem + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); font-size: .75rem; }
 .fileview-note[hidden] { display: none; }
 .imglink {

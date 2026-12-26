@@ -987,7 +987,7 @@ def run_memory(args: dict) -> str:
 # Sandbox unsichtbar) und werden nach IMAGE_KEEP_DAYS Tagen geloescht.
 IMAGE_DIR = Path.home() / ".minicode" / "images"
 IMAGE_KEEP_DAYS = 10
-MAX_IMAGES = 4                   # je Eingabe
+MAX_IMAGES = 10                  # je Eingabe (OpenAI/Azure erlauben hoechstens 10 Bilder je Anfrage)
 IMAGE_EDGE = 1568                # laengste Seite; groessere Bilder verkleinert Claude ohnehin
 IMAGE_SEND_BYTES = 3_700_000     # Base64 darf bei Claude 5 MB je Bild nicht ueberschreiten
 IMAGE_READ_BYTES = 40_000_000    # groessere Dateien gar nicht erst lesen
@@ -1010,6 +1010,15 @@ def sniff_image(head: bytes) -> str | None:
         return "image/gif"
     if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return "image/webp"
+    return None
+
+
+def sniff_video(head: bytes) -> str | None:
+    """Videoformat anhand der ersten Bytes: MP4/MOV (ftyp) oder WebM (EBML)."""
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        return "video/mp4"
+    if len(head) >= 4 and head[:4] == b"\x1a\x45\xdf\xa3":
+        return "video/webm"
     return None
 
 
@@ -3999,6 +4008,8 @@ BROWSE_MAX = 500                 # Eintraege je Ordner (mehr zeigt der Dateibrow
 FILE_PREVIEW_BYTES = 64 * 1024   # so viel liest die Textvorschau hoechstens
 FILE_PREVIEW_CHARS = 60_000      # Zeichen; das Relay kappt Ereignisse bei 200 000 Zeichen / 500 KB JSON
 FILE_DOWNLOAD_BYTES = 20 * 1024 * 1024  # Downloads aus dem Dateibrowser (das Relay nimmt hoechstens 20 MB je Datei)
+FILE_VIDEO_BYTES = 64 * 1024 * 1024     # Videovorschau im Dateibrowser (das Relay nimmt Videos bis 64 MB)
+VIDEO_FILE_EXT = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/mp4", ".webm": "video/webm"}
 
 
 def browse_path(rel: str) -> Path:
@@ -4166,7 +4177,8 @@ class Remote:
             self.emit("files", req=req, path=rel, error=msg)
 
     def send_file(self, path: str, req: str) -> None:
-        """Datei fuer die Vorschau im Web-UI: Text als Ereignis, Bilder wie ein Bildlink (send_image)."""
+        """Datei fuer die Vorschau im Web-UI: Text als Ereignis, Bilder wie ein Bildlink (send_image),
+        Videos als Player ueber das Relay (wie ein erzeugtes Video)."""
         rel = ""
         try:
             p = browse_path(path)
@@ -4178,6 +4190,33 @@ class Remote:
                 raw = f.read(FILE_PREVIEW_BYTES)
             if sniff_image(raw[:16]):
                 self.send_image(str(p), req)  # Bild: hochladen und im Web-UI wie ein Bild aus dem Verlauf zeigen
+                return
+            v_mime = sniff_video(raw[:16]) if p.suffix.lower() in VIDEO_FILE_EXT else None
+            if v_mime is not None:
+                limit = FILE_VIDEO_BYTES // (1024 * 1024)
+                if st.st_size > FILE_VIDEO_BYTES:
+                    self.emit("file", req=req, path=rel, name=p.name, size=st.st_size, binary=True,
+                              error=f"Video zu groß für die Vorschau (höchstens {limit} MB)")
+                    return
+                with open(p, "rb") as f:
+                    raw = f.read(FILE_VIDEO_BYTES + 1)
+                if len(raw) > FILE_VIDEO_BYTES:
+                    self.emit("file", req=req, path=rel, name=p.name, size=st.st_size, binary=True,
+                              error=f"Video zu groß für die Vorschau (höchstens {limit} MB)")
+                    return
+                try:
+                    res = self.post_bytes(f"/api/agent/video?name={urllib.parse.quote(p.name)}", raw, timeout=300)
+                except urllib.error.HTTPError as e:
+                    try:
+                        msg = json.loads(e.read() or b"{}").get("error") or describe(e)
+                    except ValueError:
+                        msg = describe(e)
+                    raise HarnessError(msg) from e
+                vid = str(res.get("id") or "")
+                if not re.fullmatch(r"[0-9a-f]{32}", vid):
+                    raise HarnessError("Video konnte nicht ans Relay übertragen werden.")
+                self.emit("file", req=req, path=rel, name=p.name, size=st.st_size,
+                          video=True, mime=v_mime, id=vid)
                 return
             truncated = st.st_size > len(raw)
             text, error = None, ""
@@ -5033,7 +5072,7 @@ COMMANDS = [
     ("/timeout", "<sek>", "Zeitlimit je bash-Befehl"),
     ("/yolo", "", "Rückfrage vor bash-Befehlen an/aus"),
     ("/guard", "[an|aus|decision|anbieter] [modell]", "Sicherheitsprüfung: wer kritische Befehle erkennt"),
-    ("/bild", "<pfad …|weg>", "Bild an die nächste Eingabe hängen (bis zu 4); weg: wieder entfernen"),
+    ("/bild", "<pfad …|weg>", f"Bild an die nächste Eingabe hängen (bis zu {MAX_IMAGES}); weg: wieder entfernen"),
     ("/bildmodell", "[name|aus]", "Bildmodell (OpenUncensored) zum Bearbeiten angehängter Bilder wählen; aus: wieder Chat"),
     ("/videomodell", "[name|aus]", "Videomodell (OpenUncensored) für Bild zu Video wählen; aus: keine Videoerzeugung"),
     ("/video", "<sek> [1:1|16:9|9:16]", "nächste Eingabe mit einem angehängten Bild als Video erzeugen; aus: entfernen"),

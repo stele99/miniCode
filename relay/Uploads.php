@@ -12,13 +12,13 @@ namespace MiniCode\Relay;
 final class Uploads
 {
     public const KEEP_DAYS = 10;
-    public const MAX_PER_PROMPT = 4;
+    public const MAX_PER_PROMPT = 10;
     private const MAX_BYTES = 8 * 1024 * 1024;     // je Bild (das Web-UI schickt meist < 1 MB)
     private const MAX_FILE_BYTES = 20 * 1024 * 1024; // je Datei aus dem Dateibrowser (Download im Web-UI)
     private const MAX_VIDEO_BYTES = 64 * 1024 * 1024; // je Video von miniCode (Bild zu Video, OpenUncensored)
     private const MAX_PIXELS = 10000;               // je Seite
-    private const QUOTA_FILES = 300;                // je Nutzer innerhalb von KEEP_DAYS
-    private const QUOTA_BYTES = 500 * 1024 * 1024;
+    private const QUOTA_FILES = 600;                // je Nutzer innerhalb von KEEP_DAYS
+    private const QUOTA_BYTES = 1000 * 1024 * 1024;
     /** Erkennung am Dateianfang, nicht an der Angabe des Browsers */
     private const TYPES = ['image/png' => 'png', 'image/jpeg' => 'jpg', 'image/gif' => 'gif', 'image/webp' => 'webp'];
 
@@ -48,10 +48,16 @@ final class Uploads
         };
     }
 
-    /** MP4 anhand der ersten Bytes (ftyp-Box), sonst null. */
+    /** MP4 (ftyp-Box) oder WebM (EBML) anhand der ersten Bytes, sonst null. */
     public static function sniffVideo(string $head): ?string
     {
-        return strlen($head) >= 12 && substr($head, 4, 4) === 'ftyp' ? 'video/mp4' : null;
+        if (strlen($head) >= 12 && substr($head, 4, 4) === 'ftyp') {
+            return 'video/mp4';
+        }
+        if (strlen($head) >= 4 && substr($head, 0, 4) === "\x1a\x45\xdf\xa3") {
+            return 'video/webm';
+        }
+        return null;
     }
 
     /** Anzeigename: nur der Dateiname, ohne Steuerzeichen, höchstens 80 Zeichen. */
@@ -166,11 +172,12 @@ final class Uploads
                 ? 'Video zu groß (höchstens 64 MB)' : 'Video konnte nicht gelesen werden', 400);
         }
         try {
-            if (self::sniffVideo((string) file_get_contents($tmp, false, null, 0, 16)) === null) {
-                throw new HttpError('Nur MP4-Videos', 400);
+            $mime = self::sniffVideo((string) file_get_contents($tmp, false, null, 0, 16));
+            if ($mime === null) {
+                throw new HttpError('Nur MP4- oder WebM-Videos', 400);
             }
             $row = self::place((int) $device['user_id'], $tmp, $length, (string) ($_GET['name'] ?? ''),
-                'video.mp4', 'video/mp4', 0, 0, false);
+                $mime === 'video/webm' ? 'video.webm' : 'video.mp4', $mime, 0, 0, false);
         } finally {
             @unlink($tmp);
         }
