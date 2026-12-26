@@ -638,7 +638,8 @@ Wo die Bilder liegen und wann sie gelöscht werden:
 | miniCode: `~/.minicode/images/` | verkleinerte Kopien (vom Handy, `/bild`) | nach 10 Tagen, beim Start und danach stündlich |
 
 - Das Relay prüft das Format am Dateianfang (PNG, JPEG, WebP, GIF), höchstens 8 MB und 10000 px je
-  Seite, je Nutzer höchstens 600 Bilder bzw. 1000 MB innerhalb der 10 Tage. Ein Bild sehen nur sein
+  Seite, je Nutzer höchstens 600 Bilder bzw. 1000 MB innerhalb der 10 Tage; reicht der Platz nicht,
+  werden vorher die ältesten Uploads des Nutzers gelöscht. Ein Bild sehen nur sein
   Nutzer (`GET /api/upload?id=…`) und dessen verknüpfte miniCode-Geräte
   (`GET /api/agent/upload?id=…`); Anweisungen nehmen nur eigene Bild-ids an. miniCode lädt Bilder
   fürs Handy mit `POST /api/agent/upload` hoch, mit denselben Prüfungen und Grenzen.

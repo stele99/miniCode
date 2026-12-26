@@ -7,7 +7,8 @@ namespace MiniCode\Relay;
  * Bilder für Prompts (Screenshots, Fotos). Das Web-UI verkleinert sie vor dem Hochladen; das Relay
  * prüft Format und Größe, legt die Datei in einen eigenen Ordner je Bild (UID) und verknüpft sie in
  * der Tabelle uploads mit dem Nutzer. miniCode holt sie mit seinem Geräte-Token ab. Nach KEEP_DAYS
- * Tagen werden Zeile und Ordner gelöscht.
+ * Tagen werden Zeile und Ordner gelöscht; reicht das Kontingent vorher nicht, weichen die ältesten
+ * Uploads des Nutzers.
  */
 final class Uploads
 {
@@ -213,13 +214,39 @@ final class Uploads
         return self::place($userId, $tmp, $size, $original, 'image.' . self::TYPES[$mime], $mime, $w, $h, $uploaded);
     }
 
+    /** Platz im Kontingent schaffen: die ältesten Uploads des Nutzers löschen, bis die neue Datei passt. */
+    private static function makeRoom(int $userId, int $size, int &$files, int &$bytes): void
+    {
+        while (($files >= self::QUOTA_FILES || $bytes + $size > self::QUOTA_BYTES) && $files > 0) {
+            $old = Relay::all('SELECT id, size FROM uploads WHERE user_id = ? ORDER BY created_at ASC, id ASC LIMIT 50',
+                [$userId]);
+            if (!$old) {
+                return;
+            }
+            foreach ($old as $row) {
+                if ($files < self::QUOTA_FILES && $bytes + $size <= self::QUOTA_BYTES) {
+                    return;
+                }
+                self::removeFolder((string) $row['id']);
+                Relay::exec('DELETE FROM uploads WHERE id = ?', [$row['id']]);
+                $files--;
+                $bytes -= (int) $row['size'];
+            }
+        }
+    }
+
     /** Datei ablegen (eigener Ordner je Upload), Kontingent prüfen und in uploads eintragen. */
     private static function place(int $userId, string $tmp, int $size, string $original, string $stored, string $mime,
                                   int $w, int $h, bool $uploaded): array
     {
         self::cleanup();
         $used = Relay::one('SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM uploads WHERE user_id = ?', [$userId]);
-        if ((int) ($used['n'] ?? 0) >= self::QUOTA_FILES || (int) ($used['bytes'] ?? 0) + $size > self::QUOTA_BYTES) {
+        $files = (int) ($used['n'] ?? 0);
+        $bytes = (int) ($used['bytes'] ?? 0);
+        if ($files >= self::QUOTA_FILES || $bytes + $size > self::QUOTA_BYTES) {
+            self::makeRoom($userId, $size, $files, $bytes);
+        }
+        if ($files >= self::QUOTA_FILES || $bytes + $size > self::QUOTA_BYTES) {
             throw new HttpError('Zu viele Dateien gespeichert; sie werden nach ' . self::KEEP_DAYS . ' Tagen gelöscht.', 429);
         }
         $id = bin2hex(random_bytes(16));
