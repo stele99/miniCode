@@ -237,6 +237,7 @@ final class Relay
             'GET /agents' => Agents::list(),
             'GET /events' => Agents::feed(),
             'POST /command' => Agents::command(),
+            'GET /reply' => Agents::reply(),
             'GET /devices' => Agents::devices(),
             'POST /devices/remove' => Agents::removeDevice(),
             'POST /transcribe' => Transcribe::handle(),

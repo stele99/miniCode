@@ -219,7 +219,7 @@ function agentLabel(a) {
   const name = (a.state && a.state.name) || dir;
   // Rechnername nur, wenn es mehrere gibt: am Handy ist der Platz knapp
   const hosts = new Set(state.agents.map((x) => x.host));
-  return `${name}${hosts.size > 1 ? ` · ${a.host}` : ''}${a.online ? '' : ' (getrennt)'}`;
+  return `${name}${hosts.size > 1 ? ` · ${a.host}` : ''}${a.online || parallel(a) ? '' : ' (getrennt)'}`;
 }
 
 async function loadAgents() {
@@ -237,9 +237,16 @@ async function loadAgents() {
     // Abgemeldete Sitzung nicht festhalten: ist genau eine Instanz online (z.B. nach CLI-Neustart
     // oder -Resume mit neuer Instanz-ID), automatisch dorthin wechseln. Nie, solange hier etwas
     // Angefangenes steht: es ginge sonst an ein anderes Projekt.
+    // Ruhende Chats bleiben stehen: sie wachen auf, sobald man etwas schickt.
     const online = state.agents.filter((a) => a.online);
-    if (online.length === 1 && !unfinished()) selectAgent(online[0].id);
+    if (online.length === 1 && !parallel(current) && !unfinished()) selectAgent(online[0].id);
+  } else if (!state.online && state.poll) {   // gerade aufgewacht: nicht auf die nächste langsame Abfrage warten
+    state.online = true;
+    stopPolling();
+    pollEvents();
   }
+  noticeOthers();
+  if (state.info) renderSessions();
   const sel = $('agent');
   // Pausierte Sessions (abgemeldet) erscheinen in der Session-Liste im Menü, nicht hier
   const shown = state.agents.filter((a) => a.online || a.id === state.agent);
@@ -262,6 +269,149 @@ async function loadAgents() {
     setBadge('', '');
     $('status').textContent = '';
   }
+}
+
+// ------------------------------------------------------------------ Parallele Chats
+
+// Jeder Chat ist beim Relay eine eigene Instanz. Läuft er gerade nicht („ruht“), startet ihn eine andere
+// laufende Instanz desselben Rechners und Startordners (gleiches „home“) als eigenen Prozess.
+const parallel = (a) => !!(a && a.state && a.state.parallel);
+const thisAgent = () => state.agents.find((a) => a.id === state.agent);
+const homeOf = (id) => {
+  const a = state.agents.find((x) => x.id === id);
+  return (a && a.state && a.state.home) || (state.info || {}).home || '';
+};
+
+/** Laufende Instanz, die einen Chat öffnen oder schließen kann; not: diese nicht. */
+function helper(not = '') {
+  const home = homeOf(state.agent);
+  const able = state.agents.filter((a) => a.online && parallel(a) && a.id !== not && (!home || a.state.home === home));
+  return able.find((a) => a.id === state.agent) || able.find((a) => !a.state.worker) || able[0] || null;
+}
+const sleeping = () => !state.online && !!helper(state.agent);
+
+/** open, rename oder close an eine Instanz; wartet auf ihre Antwort. */
+async function chatCommand(kind, data, to = helper()) {
+  if (!to) throw new Error('Auf deinem Rechner läuft gerade kein miniCode, das den Chat starten kann.');
+  const req = randomHex(16);
+  await api('POST', '/command', { agent: to.id, kind, req, ...data });
+  for (let i = 0; i < 100; i++) {
+    await sleep(300);
+    const { reply } = await api('GET', `/reply?agent=${to.id}&req=${req}`);
+    if (reply && reply.error) throw new Error(reply.error);
+    if (reply) return reply;
+  }
+  throw new Error('miniCode antwortet nicht.');
+}
+
+async function untilOnline(id) {
+  for (let i = 0; i < 80; i++) {
+    await loadAgents();
+    const a = state.agents.find((x) => x.id === id);
+    if (a && a.online) return true;
+    await sleep(250);
+  }
+  throw new Error('Der Chat meldet sich nicht.');
+}
+
+const waking = {};   // id -> Promise: zwei Klicks starten nur einmal
+/** Ruhenden Chat starten. Wirft, wenn es nicht geht. */
+function wake(id = state.agent) {
+  if (!waking[id]) {
+    waking[id] = (async () => {
+      try {
+        await chatCommand('open', { text: id }, helper(id));
+        await untilOnline(id);
+      } finally {
+        delete waking[id];
+        renderState();
+      }
+    })();
+    renderState();
+  }
+  return waking[id];
+}
+
+/** Zu einem Chat wechseln: der Verlauf ist sofort da, der Prozess startet nebenbei. */
+async function goTo(id) {
+  closeSideOnPhone();
+  const a = state.agents.find((x) => x.id === id);
+  try {
+    if (a) selectAgent(id);
+    if (!a || !a.online) await wake(id);
+    if (!a) selectAgent(id);
+  } catch (e) {
+    if (!handleError(e)) toast(e.message);
+  }
+  loadAgents();
+}
+
+async function newChat(data) {
+  const buttons = [$('new-chat'), $('temp-chat')];
+  buttons.forEach((b) => { b.disabled = true; });
+  try {
+    const { id } = await chatCommand('open', { text: '', ...data });
+    await untilOnline(id);
+    selectAgent(id);
+    loadAgents();
+    closeSideOnPhone();
+    return true;
+  } catch (e) {
+    if (!handleError(e)) toast(e.message);
+    return false;
+  } finally {
+    buttons.forEach((b) => { b.disabled = false; });
+  }
+}
+
+/** Neueste Session-Liste aller Instanzen dieses Startordners: jede kennt nur den Stand ihrer letzten Meldung. */
+function sessionList() {
+  const info = state.info || {};
+  if (!info.parallel) return Array.isArray(info.sessions) && state.online ? info.sessions : null;
+  let best = info;
+  for (const a of state.agents) {
+    if (a.online && a.state && a.state.home === info.home && Array.isArray(a.state.sessions)
+      && (a.state.sessions_at || 0) > (best.sessions_at || 0)) best = a.state;
+  }
+  if (!Array.isArray(best.sessions)) return null;
+  // Ein laufender Chat, der noch keinen Zug beendet hat, steht nur in seiner eigenen Liste
+  const all = [...best.sessions];
+  for (const a of state.agents) {
+    if (!a.online || !a.state || a.state.home !== info.home || all.some((s) => s.id === a.id)) continue;
+    const own = (a.state.sessions || []).find((s) => s.id === a.id);
+    if (own) all.push(own);
+  }
+  return all.map((s) => ({ ...s, active: s.id === state.agent,
+    name: s.id === state.agent && info.name ? info.name : s.name }))
+    .sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
+}
+
+const others = {};   // letzter bekannter Zustand der anderen Chats
+/** Hinweis, wenn ein anderer Chat fertig ist oder etwas wissen will (sonst übernimmt das die Benachrichtigung). */
+function noticeOthers() {
+  for (const a of state.agents) {
+    const s = a.state || {};
+    const now = !a.online ? 'aus' : s.question ? 'fragt' : s.busy ? 'arbeitet' : 'ruhig';
+    const before = others[a.id];
+    others[a.id] = now;
+    if (a.id === state.agent || !before || before === now || pushIsOn || !parallel(a)) continue;
+    if (now === 'fragt' || (now === 'ruhig' && before === 'arbeitet')) {
+      toast(`„${s.name || 'Chat'}“ ${now === 'fragt' ? 'wartet auf deine Antwort.' : 'ist fertig.'}`,
+        { ok: true, ms: 10000, action: { label: 'Öffnen', run: () => goTo(a.id) } });
+    }
+  }
+}
+
+let folderHint = '';
+/** Zwei arbeitende Chats im selben Ordner können sich Dateien überschreiben: einmal je Chat darauf hinweisen. */
+function warnSameFolder() {
+  const list = sessionList() || [];
+  const me = list.find((s) => s.active);
+  if (!me || me.temp || folderHint === me.id) return;
+  const other = list.find((s) => !s.active && !s.temp && s.path === me.path && agentMark(s.id));
+  if (!other) return;
+  folderHint = me.id;
+  toast(`„${other.name}“ arbeitet gerade im selben Ordner. Beide können dieselben Dateien ändern.`, { ms: 9000 });
 }
 
 $('agent').addEventListener('change', (ev) => selectAgent(ev.target.value));
@@ -976,7 +1126,7 @@ function apply(ev) {
     }
     case 'prompt':
       arrived(d.cmd, d.text);
-      promptLine(d, ev.at);
+      promptLine(d, d.old ? 0 : ev.at);
       break;
     case 'notice':
       if (d.cmd) arrived(d.cmd);
@@ -1168,12 +1318,9 @@ function setBadge(text, cls) {
 
 /** miniCode hat die Session gewechselt: der neuen Instanz folgen, sobald sie angemeldet ist. */
 async function followSession(id) {
-  for (let i = 0; i < 40; i++) {
-    await loadAgents();
-    const a = state.agents.find((x) => x.id === id);
-    if (a && a.online) { selectAgent(id); loadAgents(); return; }
-    await sleep(500);
-  }
+  try { await untilOnline(id); } catch (_) { return; }
+  selectAgent(id);
+  loadAgents();
 }
 
 // ------------------------------------------------------------------ Wartende Anweisungen
@@ -1226,8 +1373,10 @@ async function unqueue(id) {
 }
 
 async function sendLine(value) {
+  const agent = state.agent;
   try {
-    await api('POST', '/command', { agent: state.agent, kind: 'prompt', text: value });
+    if (sleeping()) await wake(agent);
+    await api('POST', '/command', { agent, kind: 'prompt', text: value });
     return true;
   } catch (e) {
     if (!handleError(e)) toast(e.message);
@@ -1284,6 +1433,33 @@ function agentMark(id) {
   return !a || !a.state ? '' : a.state.question ? 'asks' : a.state.busy ? 'works' : '';
 }
 
+/** Umbenennen und Schließen bei parallelen Chats: geht auch, während sie arbeiten bzw. ruhen. */
+function sessionActions(s, live, inTerminal) {
+  const act = document.createElement('div');
+  act.className = 'sess-act';
+  const run = async (kind, data, to) => {
+    try { await chatCommand(kind, { text: s.id, ...data }, to); } catch (e) { if (!handleError(e)) toast(e.message); return false; }
+    await loadAgents();
+    return true;
+  };
+  act.append(iconButton(ICON.edit, `${s.name} umbenennen`, 'edit', async () => {
+    const n = await dialog({ title: 'Name des Chats', value: s.name, ok: 'Umbenennen' });
+    if (n && n.trim() && n.trim() !== s.name) await run('rename', { name: n.trim() }, live || helper());
+  }));
+  if (!inTerminal) {
+    act.append(iconButton(ICON.del, `${s.name} schließen`, 'del', async () => {
+      if (!await dialog(s.temp
+        ? { title: `„${s.name}“ löschen?`, message: 'Der temporäre Chat und seine Dateien werden gelöscht.', ok: 'Löschen', danger: true }
+        : { title: `„${s.name}“ aus der Liste nehmen?`, message: 'Das Gespräch bleibt im Projektordner gespeichert.', ok: 'Aus der Liste nehmen' })) return;
+      if (await run('close', {}, helper(s.id)) && s.id === state.agent) {
+        const next = helper(s.id);
+        if (next) selectAgent(next.id);
+      }
+    }));
+  }
+  return act;
+}
+
 function sessionRow(s, info) {
   const li = document.createElement('li');
   li.className = 'sess';
@@ -1303,10 +1479,20 @@ function sessionRow(s, info) {
   name.textContent = s.name;
   const meta = document.createElement('span');
   meta.className = 'sess-meta';
-  meta.textContent = [mark === 'asks' ? 'wartet auf dich' : mark === 'works' ? 'arbeitet' : '', s.path === './' ? '' : s.path, s.elsewhere ? 'andere Instanz' : s.updated].filter(Boolean).join(' · ');
-  main.title = `${s.name}\n${s.path}${s.updated ? `\n${s.updated}` : ''}${s.elsewhere ? '\nIn einer anderen miniCode-Instanz geöffnet' : ''}`;
+  const many = !!info.parallel;
+  const live = (state.agents || []).find((a) => a.id === s.id && a.online);
+  const inTerminal = many && !!live && !live.state.worker;
+  li.classList.toggle('live', many && !!live);
+  meta.textContent = [mark === 'asks' ? 'wartet auf dich' : mark === 'works' ? 'arbeitet' : '', s.path === './' ? '' : s.path,
+    s.elsewhere && !many ? 'andere Instanz' : s.updated, inTerminal ? 'Terminal' : ''].filter(Boolean).join(' · ');
+  main.title = `${s.name}\n${s.path}${s.updated ? `\n${s.updated}` : ''}${inTerminal ? '\nIm Terminal geöffnet' : s.elsewhere && !many ? '\nIn einer anderen miniCode-Instanz geöffnet' : ''}`;
   main.append(dot, name, meta);
   li.append(main);
+  if (many) {
+    main.addEventListener('click', () => { if (s.active) closeSideOnPhone(); else goTo(s.id); });
+    li.append(sessionActions(s, live, inTerminal));
+    return li;
+  }
   if (s.elsewhere) {
     // in einer anderen Instanz geladen: dorthin springen (falls verbunden), nicht übernehmen
     const there = (state.agents || []).some((a) => a.id === s.id && a.online);
@@ -1346,11 +1532,11 @@ let folderActive = -1;           // per Pfeiltasten hervorgehobener Eintrag in d
 
 function renderSessions() {
   const info = state.info || {};
-  const list = Array.isArray(info.sessions) && state.online ? info.sessions : null;
+  const list = sessionList();
   $('side-new').disabled = !list;
   if (!list) $('new-session').hidden = true;
   $('sessions-empty').textContent = !state.agent ? 'Noch keine miniCode-Instanz verbunden.'
-    : !state.online ? 'miniCode ist gerade nicht verbunden.'
+    : !list && !state.online ? 'miniCode ist gerade nicht verbunden.'
     : !list ? 'Diese miniCode-Version kennt noch keine Sessions (/update).' : '';
   $('sessions-root').textContent = list && info.root ? `Startordner ${info.root}` : '';
   $('sessions-root').title = $('sessions-root').textContent;
@@ -1364,6 +1550,7 @@ function renderSessions() {
   const rows = (list || []).filter((s) => !find || `${s.name} ${s.path}`.toLowerCase().includes(find));
   $('side-dot').hidden = !(state.agents || []).some((a) => agentMark(a.id) === 'asks');
   const rowsKey = JSON.stringify([!!info.busy, rows.map((s) => [
+    (state.agents || []).filter((a) => a.id === s.id && a.online).map((a) => !!a.state.worker),
     agentMark(s.id),
     s.id, s.name, s.path, s.active, s.updated, s.elsewhere,
     s.elsewhere ? (state.agents || []).some((a) => a.id === s.id && a.online) : null,
@@ -1501,6 +1688,7 @@ window.addEventListener('scroll', (ev) => {
 }, true);
 $('session-filter').addEventListener('input', () => renderSessions());
 async function startChat(command) {
+  if ((state.info || {}).parallel) { await newChat(command === '/temp' ? { temp: true } : { folder: currentFolder() }); return; }
   if ((state.info || {}).busy && !await dialog({ title: 'Nach diesem Zug beginnen?', message: 'miniCode arbeitet gerade und wechselt erst danach.', ok: 'Neuer Chat' })) return;
   if (await sendLine(command)) closeSideOnPhone();
 }
@@ -1514,6 +1702,10 @@ $('new-session').addEventListener('submit', async (ev) => {
   closeFolderList();
   const folder = $('new-session-path').value.trim() || '.';
   const name = $('new-session-name').value.trim();
+  if ((state.info || {}).parallel) {
+    if (await newChat({ folder, name })) showNewSession(false);
+    return;
+  }
   if ((state.info || {}).busy && !await dialog({ title: 'Nach diesem Zug anlegen?', message: 'miniCode arbeitet gerade und legt die Session erst danach an.', ok: 'Anlegen' })) return;
   if (await sendLine(`/neu ${quoteArg(folder)}${name ? ' ' + name : ''}`)) {
     showNewSession(false);
@@ -1574,7 +1766,10 @@ if (localStorage.getItem('mc-files') === '0') $('app').classList.add('files-hidd
 $('files-open').addEventListener('click', () => toggleFiles());
 $('files-close').addEventListener('click', () => toggleFiles(false));
 $('files-scrim').addEventListener('click', () => toggleFiles(false));
-$('files-refresh').addEventListener('click', () => filesLoad());
+$('files-refresh').addEventListener('click', async () => {
+  if (sleeping()) { try { await wake(); } catch (e) { if (!handleError(e)) toast(e.message); return; } }
+  filesLoad();
+});
 $('files-up').addEventListener('click', () => {
   if (files.parent !== null && files.parent !== undefined) filesLoad(files.parent);
 });
@@ -1586,9 +1781,13 @@ $('files-upload-input').addEventListener('change', (ev) => {
 });
 
 /** Ordner der aktiven Session (state.sessions), relativ zum Startordner. */
+function currentSession() {
+  const list = sessionList() || (state.info || {}).sessions || [];
+  return list.find((s) => s.active);
+}
+const currentFolder = () => filesSessionPath() || '.';
 function filesSessionPath() {
-  const list = state.info && Array.isArray(state.info.sessions) ? state.info.sessions : [];
-  const active = list.find((s) => s.active);
+  const active = currentSession();
   if (active && active.temp) return '';   // eigener Ordner, dort die oberste Ebene
   const p = active && typeof active.path === 'string' ? active.path : '';
   return p === './' ? '' : p;
@@ -1637,8 +1836,7 @@ function filesForget() {
 function filesStateSync() {
   const info = state.info || {};
   if (info.root) files.root = info.root;
-  const list = Array.isArray(info.sessions) ? info.sessions : [];
-  const active = list.find((s) => s.active);
+  const active = currentSession();
   const sid = active ? active.id : '';
   if (sid === files.sessionId && state.online === files.online) return;
   files.sessionId = sid;
@@ -1661,7 +1859,11 @@ async function filesLoad(path) {
   files.note = '';
   files.noteOk = false;
   if (!state.agent) { files.error = 'Noch keine miniCode-Instanz verbunden.'; renderFiles(); return; }
-  if (!state.online) { files.error = 'miniCode ist gerade nicht verbunden.'; renderFiles(); return; }
+  if (!state.online) {
+    files.error = sleeping() ? 'Der Chat ruht. Neu laden weckt ihn auf.' : 'miniCode ist gerade nicht verbunden.';
+    renderFiles();
+    return;
+  }
   if (files.path === null) files.path = filesSessionPath();
   const agent = state.agent;
   const want = files.path;
@@ -2037,7 +2239,7 @@ function renderTitle() {
 function renderState() {
   renderTitle();
   const info = state.info || {};
-  if (!state.online) setBadge('getrennt', 'bad');
+  if (!state.online) setBadge(waking[state.agent] ? 'startet …' : sleeping() ? 'ruht' : 'getrennt', waking[state.agent] ? 'busy' : sleeping() ? '' : 'bad');
   else if (info.busy) setBadge('arbeitet', 'busy');
   else setBadge('bereit', 'ok');
   $('status').textContent = statusLine(info);
@@ -2286,6 +2488,8 @@ $('send').addEventListener('submit', async (ev) => {
   const direct = !!(imageInfo() || {}).direct;
   $('submit').disabled = true;
   try {
+    if (sleeping()) await wake(agent);
+    warnSameFolder();
     let videoReq = null;
     if (video) {
       const m = videoModelData();
@@ -3100,7 +3304,7 @@ function modelCatalog() {
 function renderModel() {
   const info = state.info || {};
   const btn = $('model-open');
-  btn.hidden = !info.model || !state.online;
+  btn.hidden = !info.model || (!state.online && !sleeping());
   const label = `${String(info.model || '').split('/').pop()}${info.effort ? ` · ${info.effort}` : ''}`;
   $('model-label').textContent = label;
   btn.setAttribute('aria-label', `Modell: ${label}. Ändern`);
@@ -3243,7 +3447,7 @@ const TEMP_IDEAS = [
 ];
 function renderEmpty() {
   const info = state.info || {};
-  const active = (Array.isArray(info.sessions) ? info.sessions : []).find((s) => s.active);
+  const active = currentSession();
   const temp = !!(active && active.temp);
   $('empty-title').textContent = temp ? 'Worum geht es?' : info.name ? `Was soll ich in ${info.name} tun?` : 'Was soll miniCode tun?';
   $('empty-note').hidden = !temp;
@@ -3456,7 +3660,7 @@ async function start() {
   await loadAgents();
   if (state.agent && !state.poll) pollEvents();
   clearInterval(agentTimer);
-  agentTimer = setInterval(loadAgents, 10000);
+  agentTimer = setInterval(loadAgents, 5000);
 }
 
 document.addEventListener('visibilitychange', () => {
@@ -3474,7 +3678,7 @@ document.addEventListener('visibilitychange', () => {
   clearNotifications();
   if (!$('app').hidden && state.agent) {
     clearInterval(agentTimer);
-    agentTimer = setInterval(loadAgents, 10000);
+    agentTimer = setInterval(loadAgents, 5000);
     stopPolling();
     pollEvents();
     loadAgents();
@@ -3512,8 +3716,10 @@ async function pushOn() {
   await api('POST', '/push/subscribe', sub.toJSON());
 }
 
+let pushIsOn = false;
 async function renderPush() {
   const on = !!(await pushSubscription().catch(() => null));
+  pushIsOn = on;
   $('push-toggle').hidden = !pushSupported;
   $('push-toggle').textContent = on ? 'Ausschalten' : 'Einschalten';
   $('push-toggle').className = on ? '' : 'ok';
@@ -3570,7 +3776,7 @@ if ('serviceWorker' in navigator) {
     const id = (ev.data || {}).agent;
     if (!/^[a-f0-9]{32}$/.test(id || '') || $('app').hidden) return;
     await loadAgents();
-    if (state.agents.some((a) => a.id === id)) { selectAgent(id); loadAgents(); }
+    if (state.agents.some((a) => a.id === id)) goTo(id);
   });
 }
 

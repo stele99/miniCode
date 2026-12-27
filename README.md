@@ -158,10 +158,11 @@ geändert (Memory, Datum, Einstellungen), setzt miniCode ohne sie fort, Text und
 
 ### Mehrere Sessions
 
-Eine Session ist ein Gespräch mit Namen und eigenem Projektordner. miniCode hat immer genau eine
+Eine Session ist ein Gespräch mit Namen und eigenem Projektordner. Ein miniCode-Prozess hat immer genau eine
 geladen; ein Wechsel speichert die aktuelle, wechselt in den Ordner der anderen und lädt deren
 Verlauf, Anbieter und Modell. Projekt-Memory, `AGENTS.md`/`CLAUDE.md`, bash und Sandbox gelten dann
-für den neuen Ordner. Es läuft nie mehr als eine Session gleichzeitig (dafür zwei miniCode starten).
+für den neuen Ordner. Mehrere
+gleichzeitig gibt es über die Fernsteuerung, siehe „Parallele Chats“.
 
 Der Ordner, in dem miniCode gestartet wird, ist der **Startordner**. Neue Sessions laufen dort oder in
 einem Unterordner davon, nie darüber; so kann z.B. in `~/projects` eine Haupt-Session laufen und je
@@ -183,8 +184,7 @@ aktuelle Session.
 In der Web-Oberfläche stehen die Sessions in einer Leiste links: am PC (ab 900 px Breite) fest
 eingeblendet (die Dateileiste rechts ab 1200 px) und über das Leisten-Symbol oben links ausblendbar, am Handy als Schublade über dasselbe
 Symbol. Antippen einer Session wechselt, der Stift benennt um, ✕ nimmt sie aus der Liste, **+** legt
-eine neue an (Ordner aus der Vorschlagsliste, Name optional). Nur die aktive Session ist mit dem Relay verbunden; nach einem Wechsel folgt die
-Oberfläche von selbst der neuen.
+eine neue an (Ordner aus der Vorschlagsliste, Name optional).
 
 **Mehrere miniCode gleichzeitig** (z.B. zwei tmux-Fenster im selben Startordner) vertragen sich:
 
@@ -198,6 +198,30 @@ Oberfläche von selbst der neuen.
 - `settings.json` und Memory werden unter einer Sperre und atomar geschrieben. `/save` und
   `/connect` übernehmen nur, was diese Instanz geändert hat; Änderungen einer anderen Instanz
   (Favoriten, `/remote setup`, ...) bleiben erhalten.
+
+### Parallele Chats (Handy und Web)
+
+Über die Fernsteuerung laufen mehrere Chats gleichzeitig. Die Instanz im Terminal (**Haupt-Instanz**)
+startet für jeden weiteren Chat einen eigenen miniCode-Prozess im Hintergrund:
+
+- **Neuer Chat**, **Temporär** und der Wechsel in der Leiste gehen sofort, auch während ein anderer Chat
+  arbeitet. Die Liste zeigt „arbeitet“ und „wartet auf dich“; ist ein anderer Chat fertig oder fragt er
+  etwas, erscheint ein Hinweis mit **Öffnen** (oder die Benachrichtigung, wenn eingeschaltet).
+- Ein Chat ohne Arbeit beendet sich nach `chat_idle_minutes` (Default 15) und steht dann als „ruht“ da. Der
+  Verlauf bleibt lesbar, die nächste Anweisung weckt ihn.
+- Höchstens `max_chats` (Default 4, mit dem im Terminal) laufen zugleich, je etwa 60 MB. Der am längsten
+  ruhende macht einem neuen Platz; arbeiten alle, sagt die Oberfläche das. `"max_chats": 1` schaltet
+  parallele Chats ab.
+- Arbeiten zwei Chats im selben Ordner, weist die Oberfläche darauf hin: Sie können sich Dateien
+  überschreiben.
+- Modell, Denkaufwand und „ohne Rückfrage“ gelten je Chat.
+- Endet die Haupt-Instanz, beenden sich die anderen nach ihrem laufenden Zug. Updates warten, bis kein Chat
+  arbeitet; `/update` geht aus jedem Chat.
+- Im Terminal wechselt `/sessions` wie bisher die geladene Session. Einen ruhenden Hintergrund-Chat
+  übernimmt es dabei, einen arbeitenden nicht.
+
+Technik: `~/.minicode/workers/<session>.json` nennt Prozess und Zustand, die Sperre unter
+`~/.minicode/locks/` sagt, ob er noch lebt. `SIGUSR1` beendet einen Hintergrund-Chat, sobald er ruht.
 
 ### Temporäre Chats
 
@@ -596,7 +620,7 @@ Tests (laufen auch vor jedem Deploy, bis auf den Browsertest):
 composer install && vendor/bin/phpunit      # Relay über HTTP
 python -m unittest discover tests           # Kommandozeile, braucht die Pakete aus cli/pyproject.toml
 python tests/browser/ablauf.py              # CLI, Relay und Browser zusammen, braucht playwright;
-                                            # ebenso chat.py (Oberfläche) und bilder.py (Bild, Video)
+                                            # ebenso chat.py, bilder.py und parallel.py
 ```
 
 Für automatische Tests lassen sich die Google-Endpunkte mit `GOOGLE_AUTH_ENDPOINT` und

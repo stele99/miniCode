@@ -163,6 +163,38 @@ final class RelayTest extends TestCase
         self::assertSame(['qwen-image-3-edit', ''], array_map(static fn (array $c): string => $c['data']['edit']['model'], $this->poll()));
     }
 
+    public function testRuhenderChatGehtNichtWennNochEtwasWartet(): void
+    {
+        $id = $this->prompt('gerade noch');
+        $leave = fn (): bool => $this->cli('POST', '/agent/bye', ['id' => $this->agent, 'idle' => true])[1]['ok'];
+        self::assertFalse($leave());
+        self::assertSame([$id], array_column($this->poll(), 'id'));   // weiterhin verbunden
+        self::assertTrue($leave());
+        self::assertSame(409, $this->web('POST', '/command', ['agent' => $this->agent, 'kind' => 'prompt', 'text' => 'x'])[0]);
+    }
+
+    public function testChatOeffnenUndAntwortHolen(): void
+    {
+        $req = str_repeat('d', 32);
+        $open = fn (array $more): int => $this->web('POST', '/command', ['agent' => $this->agent, 'kind' => 'open', 'req' => $req, ...$more])[0];
+        self::assertSame(400, $open(['text' => '../x']));
+        self::assertSame(200, $open(['text' => '', 'folder' => 'api', 'temp' => false]));
+        self::assertSame('api', $this->poll()[0]['data']['folder']);
+        $reply = fn (string $user = 'a'): array => $this->web('GET', "/reply?agent={$this->agent}&req=$req", null, $user);
+        self::assertNull($reply()[1]['reply']);
+        $this->event('opened', ['req' => $req, 'id' => $this->agent]);
+        self::assertSame($this->agent, $reply()[1]['reply']['id']);
+        self::assertSame(404, $reply('b')[0]);
+    }
+
+    public function testListeOhneGrosseAngaben(): void
+    {
+        $this->event('state', ['name' => 'shop', 'commands' => [['name' => '/model']], 'busy' => true]);
+        $row = array_values(array_filter($this->web('GET', '/agents')[1]['agents'], fn (array $a): bool => $a['id'] === $this->agent))[0];
+        self::assertSame(['name' => 'shop', 'busy' => true], $row['state']);
+        self::assertArrayHasKey('commands', $this->web('GET', "/events?agent={$this->agent}&after=0")[1]['agent']['state']);
+    }
+
     public function testFremdeInstanzBleibtVerschlossen(): void
     {
         self::assertSame(404, $this->web('POST', '/command', ['agent' => $this->agent, 'kind' => 'prompt', 'text' => 'x'], 'b')[0]);

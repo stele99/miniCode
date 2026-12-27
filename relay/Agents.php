@@ -15,8 +15,8 @@ use Throwable;
 final class Agents
 {
     public const KEEP_DAYS = 7;            // getrennte Instanzen werden danach gelöscht
-    private const AGENT_KINDS = ['out', 'prompt', 'question', 'answered', 'state', 'notice', 'activity', 'switched', 'image', 'video', 'files', 'file', 'download', 'deleted', 'uploaded', 'clear', 'done', 'restored', 'step', 'result', 'models'];
-    private const COMMAND_KINDS = ['prompt', 'answer', 'interrupt', 'image', 'files', 'file', 'download', 'delete', 'upload', 'restore', 'unqueue', 'favorite', 'models'];
+    private const AGENT_KINDS = ['out', 'prompt', 'question', 'answered', 'state', 'notice', 'activity', 'switched', 'image', 'video', 'files', 'file', 'download', 'deleted', 'uploaded', 'clear', 'done', 'restored', 'step', 'result', 'models', 'opened', 'renamed', 'closed'];
+    private const COMMAND_KINDS = ['prompt', 'answer', 'interrupt', 'image', 'files', 'file', 'download', 'delete', 'upload', 'restore', 'unqueue', 'favorite', 'models', 'open', 'rename', 'close'];
     // Wie lange eine Abfrage auf Neues wartet. Jede wartende Abfrage belegt einen PHP-Thread; hat der
     // Container nur wenige (FrankenPHP: 2 je CPU), stehen alle anderen Anfragen sonst Sekunden an.
     // Standard 0: sofort antworten, die Clients fragen nach retryMs() wieder. Mit genug Threads
@@ -68,7 +68,7 @@ final class Agents
     private const COMMAND_SECONDS = 300;   // so lange wartet ein Befehl auf eine unterbrochene Verbindung
     private const KEEP_EVENTS = 20000;     // Ereignisse je Instanz, ältere fallen weg
     private const OLDER_LIMIT = 300;       // so viele Ereignisse liefert "älter laden" je Seite
-    private const MAX_AGENTS_PER_DEVICE = 20;
+    private const MAX_AGENTS_PER_DEVICE = 60;   // jede Session zählt, auch ruhende
     private const MAX_POLLS_PER_DEVICE = 8;
     private const MAX_EVENT_POLLS_PER_USER = 2;
     private const PAIR_SECONDS = 600;      // so lange gilt ein Verknüpfungscode
@@ -181,7 +181,8 @@ final class Agents
         }
         // Gleiche Instanz nach einem Neustart (Selbst-Update): schon zugestellte Befehle nicht erneut
         $after = Relay::one('SELECT MAX(id) AS id FROM commands WHERE agent_id = ? AND delivered_at IS NOT NULL', [$id]);
-        Relay::json(['ok' => true, 'after' => (int) ($after['id'] ?? 0)]);
+        // fresh: der Verlauf ist hier unbekannt, miniCode reicht ihn nach
+        Relay::json(['ok' => true, 'after' => (int) ($after['id'] ?? 0), 'fresh' => $existing === null]);
     }
 
     public static function events(): void
@@ -322,9 +323,14 @@ final class Agents
     public static function bye(): void
     {
         $device = self::device();
-        $id = self::agentId(Relay::body()['id'] ?? null);
-        Relay::exec('UPDATE agents SET online = 0, last_seen = ? WHERE id = ? AND device_id = ?', [time(), $id, $device['id']]);
-        Relay::json(['ok' => true]);
+        $b = Relay::body();
+        $id = self::agentId($b['id'] ?? null);
+        // idle: ein ruhender Chat will gehen, aber nicht, wenn gerade noch etwas für ihn eingetroffen ist
+        $idle = ($b['idle'] ?? false) === true;
+        $n = Relay::exec('UPDATE agents SET online = 0, last_seen = ? WHERE id = ? AND device_id = ?'
+            . ($idle ? " AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.agent_id = agents.id AND c.delivered_at IS NULL)" : ''),
+            [time(), $id, $device['id']]);
+        Relay::json(['ok' => $n === 1]);
     }
 
     // ------------------------------------------------------------------ Verknüpfen
@@ -417,14 +423,21 @@ final class Agents
     // ------------------------------------------------------------------ Oberfläche
 
     /** @return array<string, mixed> */
-    private static function row(array $r): array
+    private static function row(array $r, bool $full = true): array
     {
+        $state = json_decode($r['state'], true) ?: [];
+        if (!$full) {  // Befehle, Modell- und Sessionlisten sind groß und ändern sich selten
+            unset($state['commands'], $state['image'], $state['video']);
+            if ((int) $r['online'] !== 1) {
+                unset($state['sessions']);
+            }
+        }
         $online = (int) $r['online'] === 1 && (int) $r['last_seen'] > time() - self::ONLINE_SECONDS;
         return [
             'id' => $r['id'], 'host' => $r['host'], 'cwd' => $r['cwd'], 'provider' => $r['provider'],
             'model' => $r['model'], 'device' => $r['device_name'] ?? '', 'started_at' => (int) $r['started_at'],
             'last_seen' => (int) $r['last_seen'], 'online' => $online,
-            'state' => json_decode($r['state'], true) ?: new \stdClass(),
+            'state' => $state ?: new \stdClass(),
         ];
     }
 
@@ -444,7 +457,7 @@ final class Agents
         $user = Auth::require();
         $rows = Relay::all('SELECT a.*, d.name AS device_name FROM agents a JOIN devices d ON d.id = a.device_id
                             WHERE a.user_id = ? ORDER BY a.online DESC, a.last_seen DESC', [$user['id']]);
-        Relay::json(['agents' => array_map([self::class, 'row'], $rows)]);
+        Relay::json(['agents' => array_map(static fn (array $r): array => self::row($r, false), $rows)]);
     }
 
     public static function feed(): void
@@ -494,7 +507,7 @@ final class Agents
                 && Relay::one('SELECT 1 AS x FROM events WHERE agent_id = ? AND id < ? LIMIT 1', [$id, $first]) !== null;
             Relay::json([
                 'retry' => $rows || $waitSecs > 0.0 ? 0 : self::retryMs(),
-                'agent' => self::row(self::userAgent($user, $id)),
+                'agent' => self::row(self::userAgent($user, $id), $after === 0 && $before === 0),
                 'more' => $more,
                 'events' => array_map(static fn (array $r) => [
                     'id' => (int) $r['id'], 'at' => (int) $r['created_at'], 'kind' => $r['kind'],
@@ -504,6 +517,21 @@ final class Agents
         } finally {
             Relay::releaseSlot($slot);
         }
+    }
+
+    /** GET /reply?agent=…&req=…: Antwort auf open, rename oder close, auch von einer nicht angezeigten Instanz. */
+    public static function reply(): void
+    {
+        $user = Auth::require();
+        $id = self::agentId($_GET['agent'] ?? null);
+        self::userAgent($user, $id);
+        $req = is_string($_GET['req'] ?? null) ? $_GET['req'] : '';
+        if (!preg_match('/^[a-f0-9]{16,32}$/', $req)) {
+            throw new HttpError('Ungültige Anfrage', 400);
+        }
+        $row = Relay::one("SELECT data FROM events WHERE agent_id = ? AND kind IN ('opened', 'renamed', 'closed')
+                             AND data LIKE ? ORDER BY id DESC LIMIT 1", [$id, '%"req":"' . $req . '"%']);
+        Relay::json(['reply' => $row === null ? null : json_decode((string) $row['data'], true)]);
     }
 
     /** Hochgeladene Dateien des Nutzers zu ihren ids. @return list<array{id: string, name: string, size: int}> */
@@ -557,15 +585,23 @@ final class Agents
             }
             $data['req'] = $req;
         }
-        if ($kind === 'files' || $kind === 'file' || $kind === 'download' || $kind === 'delete' || $kind === 'restore' || $kind === 'models') {
+        if ($kind === 'files' || $kind === 'file' || $kind === 'download' || $kind === 'delete' || $kind === 'restore' || $kind === 'models' || in_array($kind, ['open', 'rename', 'close'], true)) {
             // Dateibrowser im Web-UI: miniCode antwortet mit "files" (Ordnerliste), "file" (Text),
             // "download" (Datei ans Relay) oder "deleted" (Datei gelöscht)
             $data['text'] = Relay::text($b['text'] ?? '', 1000);
             $req = is_string($b['req'] ?? null) ? $b['req'] : '';
-            if (($kind !== 'files' && trim($data['text']) === '') || !preg_match('/^[a-f0-9]{16,32}$/', $req)) {
+            if ((!in_array($kind, ['files', 'open'], true) && trim($data['text']) === '') || !preg_match('/^[a-f0-9]{16,32}$/', $req)) {
                 throw new HttpError('Ungültige Dateianfrage', 400);
             }
             $data['req'] = $req;
+        }
+        if (in_array($kind, ['open', 'rename', 'close'], true)) {
+            // Chats verwalten: text ist die Session (leer = neu anlegen), die Antwort holt GET /reply
+            if ($data['text'] !== '' && !preg_match('/^[a-f0-9]{32}$/', $data['text'])) {
+                throw new HttpError('Ungültige Session', 400);
+            }
+            $data += ['folder' => Relay::text($b['folder'] ?? '', 500), 'name' => Relay::text($b['name'] ?? '', 80),
+                'temp' => ($b['temp'] ?? false) === true];
         }
         if ($kind === 'unqueue' && !preg_match('/^\d{1,18}$/', $data['text'])) {
             throw new HttpError('Ungültige Anfrage', 400);

@@ -202,6 +202,73 @@ class TemporaererChat(MitOrdner):
         self.assertEqual(mc.index_read(), [])
 
 
+class HintergrundChats(MitOrdner):
+    def setUp(self):
+        super().setUp()
+        self.saved = (mc.WORKER_DIR, mc.LOCK_DIR, mc.SESSION_INDEX, mc.open_elsewhere, mc.stop_worker, mc.subprocess.Popen)
+        mc.WORKER_DIR, mc.LOCK_DIR = self.root / ".minicode/workers", self.root / ".minicode/locks"
+        mc.SESSION_INDEX = self.root / ".minicode/sessions.json"
+        mc.WORKER_DIR.mkdir()
+        self.open, self.stopped, self.started = set(), [], []
+        mc.open_elsewhere = lambda sid: sid in self.open
+        mc.stop_worker = lambda w, wait=8: (self.stopped.append(w["id"]), self.open.discard(w["id"]))[0] is None
+
+        def popen(argv, env, **k):
+            self.started.append((argv, env))
+            self.run_chat(env["MINICODE_SESSION"], False)
+            return type("P", (), {"wait": lambda s: 0, "poll": lambda s: None})()
+        mc.subprocess.Popen = popen
+        self.cfg.update(provider="test", model="m", effort="low", bash_timeout=5, confirm_bash=True, max_chats=3)
+
+    def tearDown(self):
+        (mc.WORKER_DIR, mc.LOCK_DIR, mc.SESSION_INDEX, mc.open_elsewhere, mc.stop_worker, mc.subprocess.Popen) = self.saved
+        super().tearDown()
+
+    def run_chat(self, sid, busy, since=0):
+        self.open.add(sid)
+        (mc.WORKER_DIR / f"{sid}.json").write_text(mc.json.dumps({"pid": 1, "busy": busy, "since": since}))
+
+    def test_ruhender_weicht_arbeitender_nicht(self):
+        self.run_chat("a" * 32, True, 1)
+        self.run_chat("b" * 32, False, 5)
+        mc.open_chat(self.cfg, mc.new_entry())
+        self.assertEqual(self.stopped, ["b" * 32])
+
+    def test_grenze_wenn_alle_arbeiten(self):
+        self.run_chat("a" * 32, True)
+        self.run_chat("b" * 32, True)
+        with self.assertRaisesRegex(mc.HarnessError, "schon 3 Chats"):
+            mc.open_chat(self.cfg, mc.new_entry())
+        self.assertEqual(self.started, [])
+
+    def test_ohne_rueckfrage_gilt_je_chat(self):
+        entry = {**mc.new_entry(), "yolo": False}
+        mc.open_chat({**self.cfg, "confirm_bash": False}, entry)   # die startende Instanz fragt nicht nach
+        self.assertNotIn("--yolo", self.started[0][0])
+
+    def test_nur_ordner_unter_dem_startordner(self):
+        with self.assertRaises(mc.HarnessError):
+            mc.new_entry("..")
+        with self.assertRaises(mc.HarnessError):
+            mc.open_chat(self.cfg, {"id": "c" * 32, "cwd": "/etc"})
+
+    def test_update_wartet_auf_arbeitende(self):
+        u = mc.Updater()
+        u.ready = True
+        self.run_chat("a" * 32, True)
+        self.assertFalse(u.due())
+        self.run_chat("a" * 32, False)
+        self.assertFalse(u.due())   # erst nach der Wartezeit wieder schauen
+        u.hold = 0
+        self.assertTrue(u.due())
+
+    def test_abgestuerzte_zaehlen_nicht(self):
+        self.run_chat("a" * 32, True)
+        self.open.clear()
+        self.assertEqual(mc.workers(), [])
+        self.assertEqual(list(mc.WORKER_DIR.glob("*.json")), [])
+
+
 class Schritte(MitOrdner):
     def run_bash(self, command, reply=None, **cfg):
         old = (mc.REMOTE, mc.ask_line)

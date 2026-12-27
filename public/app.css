@@ -1123,6 +1123,7 @@ code.filelink:hover { color: var(--accent); }
 .new-chat svg { width: 1.05rem; height: 1.05rem; }
 .session-filter { margin: 0 .6rem .5rem; padding: .4rem .8rem; font-size: .88rem; border-radius: 999px; }
 #side-open { position: relative; }
+.sess.live:not(.active) .sess-dot { box-shadow: inset 0 0 0 1.5px var(--dim); }
 .sess.asks .sess-dot { background: var(--warn); }
 .sess.asks .sess-meta { color: var(--warn); font-weight: 600; }
 .sess.works .sess-dot { background: var(--dim); animation: pulse 1.2s ease-in-out infinite; }

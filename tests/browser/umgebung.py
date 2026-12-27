@@ -10,6 +10,7 @@ import http.server
 import io
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -162,7 +163,7 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 
 class Env:
-    def __init__(self, tmp: Path, provider: str, media: bool):
+    def __init__(self, tmp: Path, provider: str, media: bool, settings: dict):
         self.tmp, self.data, self.home = tmp, tmp / "data", tmp / "home"
         self.project = self.home / "projekte" / "webshop"
         self.project.mkdir(parents=True)
@@ -172,7 +173,7 @@ class Env:
                  "openuncensored": {"base_url": f"http://127.0.0.1:{MODEL}/v1", **({"api_key": "x"} if media else {})}}
         (self.home / ".minicode" / "settings.json").write_text(json.dumps({
             "provider": provider, "model": "m", "guard": False, "sandbox": False, "auto_update": False,
-            "browser_install_declined": True, "credentials": creds, "remote_url": WEB, "remote_token": "c" * 64}))
+            "browser_install_declined": True, **settings, "credentials": creds, "remote_url": WEB, "remote_token": "c" * 64}))
         self.now, self.cli = int(time.time()), None
 
     def sql(self, q, a=()):
@@ -180,7 +181,7 @@ class Env:
             return c.execute(q, a).fetchall()
 
     def link(self):
-        self.sql("INSERT INTO devices VALUES(1,1,'pc',?,?,?)", (hashlib.sha256(b"c" * 64).hexdigest(), self.now, self.now))
+        self.sql("INSERT OR IGNORE INTO devices VALUES(1,1,'pc',?,?,?)", (hashlib.sha256(b"c" * 64).hexdigest(), self.now, self.now))
 
     def start_cli(self):
         env = {**{k: v for k, v in os.environ.items() if k in ("PATH", "LANG")}, "HOME": str(self.home), "PYTHONDONTWRITEBYTECODE": "1"}
@@ -218,9 +219,9 @@ async def shot(p, name):
 
 
 @contextmanager
-def environment(provider="test", media=False):
+def environment(provider="test", media=False, **settings):
     with tempfile.TemporaryDirectory() as t:
-        e = Env(Path(t), provider, media)
+        e = Env(Path(t), provider, media, settings)
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", MODEL), Model)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         env = {"PATH": os.environ["PATH"], "APP_DATA_DIR": str(e.data), "APP_URL": WEB, "ADMIN_EMAILS": "",
@@ -241,6 +242,17 @@ def environment(provider="test", media=False):
             if e.cli:
                 e.cli.terminate()
                 e.cli.wait(10)
+            for f in (e.home / ".minicode" / "workers").glob("*.json"):   # Chats im Hintergrund
+                try:
+                    os.kill(json.loads(f.read_text())["pid"], 9)
+                except (OSError, ValueError):
+                    pass
+            try:   # Ordner temporärer Chats liegen außerhalb von tmp
+                for s in json.loads((e.home / ".minicode" / "sessions.json").read_text())["sessions"]:
+                    if s["cwd"].startswith("/tmp/minicode-chat-"):
+                        shutil.rmtree(s["cwd"], ignore_errors=True)
+            except (OSError, ValueError, KeyError):
+                pass
             os.killpg(php.pid, 15)
             srv.shutdown()
             srv.server_close()

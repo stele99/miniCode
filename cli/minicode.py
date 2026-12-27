@@ -106,6 +106,9 @@ DEFAULTS = {
     # im Hintergrund erkennen, sobald miniCode wartet installieren und mit derselben Sitzung neu starten
     "auto_update": True,
     "update_check_hours": 6,
+    # Parallele Chats: jeder weitere Chat vom Handy laeuft als eigener Prozess im Hintergrund
+    "max_chats": 4,               # so viele Chats gleichzeitig, mit dem im Terminal (1 = immer nur einer)
+    "chat_idle_minutes": 15,      # so lange bleibt ein Hintergrund-Chat ohne Arbeit geladen
 }
 
 # Felder, die /connect je Provider abfragt: (Schluessel, Beschriftung, geheim?)
@@ -3863,6 +3866,15 @@ def prompt_text(m) -> str | None:
     return content
 
 
+def answer_text(m: dict) -> str:
+    """Text einer Antwort des Modells (Claude-Messages, auch SDK-Objekte, oder Responses-Items)."""
+    content = m.get("content")
+    if isinstance(content, str):
+        return content
+    get = lambda b, k: b.get(k) if isinstance(b, dict) else getattr(b, k, None)
+    return "".join(str(get(b, "text") or "") for b in content or [] if get(b, "type") in ("text", "output_text"))
+
+
 def session_prompts(data: dict) -> list[str]:
     return [t for t in map(prompt_text, data["messages"]) if t is not None]
 
@@ -3972,7 +3984,9 @@ def index_change(change) -> list[dict]:
 def register_session(agent: "Agent", touch: bool = True) -> None:
     """Session (neu) eintragen oder aktualisieren: Name, Ordner, Gespraechsdatei."""
     entry = {"id": agent.remote_id, "name": agent.name, "cwd": os.getcwd(), "file": str(agent.session_file),
-             "updated": datetime.datetime.now().isoformat(timespec="seconds")}
+             "updated": datetime.datetime.now().isoformat(timespec="seconds"),
+             "yolo": not agent.cfg.get("confirm_bash", True),  # gilt je Chat, auch nach dem Aufwachen
+             **({"auto": True} if agent.auto_title and not agent.name else {})}
 
     def change(entries: list[dict]) -> list[dict]:
         old = next((e for e in entries if e["id"] == entry["id"]), None)
@@ -4133,6 +4147,14 @@ def prune_session_tmp(cutoff: float) -> None:
             index_change(lambda es: [e for e in es if e["id"] not in gone])
         except OSError:
             pass
+    day_ago = (datetime.datetime.now() - datetime.timedelta(days=1)).isoformat(timespec="seconds")
+    unused = [e["id"] for e in index_read() if e.get("auto") and not Path(e.get("file") or "").is_file()
+              and str(e.get("updated", "")) < day_ago and not open_elsewhere(e["id"])]
+    if unused:  # angelegt, aber nie etwas gefragt
+        try:
+            index_change(lambda es: [e for e in es if e["id"] not in unused])
+        except OSError:
+            pass
     known = {e["id"] for e in index_read()}
     try:
         locks = list(LOCK_DIR.glob("*.lock"))
@@ -4184,7 +4206,7 @@ def sessions_state(agent: "Agent") -> list[dict]:
     """Liste fuers Handy (state.sessions)."""
     return [{"id": e["id"], "name": session_title(e), "path": session_folder(e),
              "active": e["id"] == agent.remote_id, "updated": session_when(e),
-             "elsewhere": open_elsewhere(e["id"]), "temp": bool(temp_chat(e["cwd"]))}
+             "elsewhere": open_elsewhere(e["id"]), "temp": bool(temp_chat(e["cwd"])), "at": e.get("updated", "")}
             for e in root_sessions(agent)[:50]]
 
 
@@ -4222,6 +4244,7 @@ def load_session_entry(cfg: dict, entry: dict) -> "Agent":
             agent.session_file = f
             agent.system = agent.build_system()
     agent.remote_id, agent.name = entry["id"], entry.get("name") or ""
+    agent.auto_title = bool(entry.get("auto")) and not agent.name
     return agent
 
 
@@ -4257,7 +4280,12 @@ def switch_session(cfg: dict, agent: "Agent", entry: dict) -> "Agent":
     if not target.is_dir():
         raise HarnessError(f"Ordner {tilde(str(target))} gibt es nicht (mehr).")
     if not claim_session(entry["id"]):
-        raise HarnessError(f"{session_title(entry)} ist gerade in einer anderen miniCode-Instanz geöffnet.")
+        w = next((w for w in workers() if w["id"] == entry["id"]), None)
+        if w and w.get("busy"):
+            raise HarnessError(f"{session_title(entry)} arbeitet gerade im Hintergrund.")
+        # ein ruhender Hintergrund-Chat gibt die Session her
+        if not w or not stop_worker(w) or not claim_session(entry["id"]):
+            raise HarnessError(f"{session_title(entry)} ist gerade in einer anderen miniCode-Instanz geöffnet.")
     leaving = os.getcwd() if temp_chat(os.getcwd()) and not agent.backend.messages else ""
     if agent.backend.messages:
         save_session(cfg, agent)
@@ -4267,7 +4295,7 @@ def switch_session(cfg: dict, agent: "Agent", entry: dict) -> "Agent":
         here = os.getcwd()
         try:
             index_change(lambda es: [e for e in es if e["id"] == agent.remote_id or e.get("name")
-                                     or e["cwd"] != here or Path(e.get("file") or "").is_file()])
+                                     or e["cwd"] != here or e.get("auto") or Path(e.get("file") or "").is_file()])
         except OSError:
             pass
         register_session(agent, touch=False)
@@ -4288,15 +4316,182 @@ def switch_session(cfg: dict, agent: "Agent", entry: dict) -> "Agent":
     return new
 
 
-def new_session(cfg: dict, agent: "Agent", args: list[str]) -> "Agent":
-    """/neu [ordner] [name]: Ordner relativ zum Startordner ('.' = der Startordner selbst)."""
-    folder = args[0] if args else "."
-    target = Path(folder).expanduser()
+# --------------------------------------------------------------------------- Parallele Chats
+# Ein Prozess hat genau einen Chat geladen (Arbeitsordner, Stopp-Signal, Rueckfrage und Verbindung zum
+# Relay gibt es je Prozess einmal). Weitere Chats vom Handy laufen deshalb als eigene Prozesse ohne
+# Terminal ("Worker"), gestartet von der Instanz, die gerade gefragt wird. Ein Worker endet von selbst:
+# nach chat_idle_minutes ohne Arbeit, wenn die Haupt-Instanz weg ist, oder auf SIGUSR1 (Platz fuer einen
+# anderen Chat, Update, Uebernahme ins Terminal), aber nie mitten in einem Zug. Der Verlauf bleibt, beim
+# naechsten Oeffnen startet ein neuer. WORKER_DIR/<session>.json nennt Prozess und Zustand; ob es ihn
+# noch gibt, sagt die Sperre der Session.
+WORKER_DIR = Path.home() / ".minicode" / "workers"
+WORKER: dict | None = None          # im Worker: {"main": PID der Haupt-Instanz, "stop": bald beenden?}
+SELF = os.path.abspath(__file__)
+
+
+def is_minicode(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        proc = Path(f"/proc/{pid}/cmdline")
+        return b"minicode" in proc.read_bytes() if proc.exists() else sys.platform != "linux"
+    except (OSError, ValueError):
+        return False
+
+
+def workers() -> list[dict]:
+    """Laufende Hintergrund-Chats: id, pid, busy, since."""
+    out = []
+    for f in WORKER_DIR.glob("*.json"):
+        if f.stem != _SESSION_LOCK[1] and not open_elsewhere(f.stem):
+            f.unlink(missing_ok=True)  # abgestuerzt
+            continue
+        try:
+            out.append({**json.loads(f.read_text()), "id": f.stem})
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def worker_note(busy: bool) -> None:
+    if WORKER is None or not _SESSION_LOCK[1]:
+        return
+    try:
+        WORKER_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        write_atomic(WORKER_DIR / f"{_SESSION_LOCK[1]}.json",
+                     json.dumps({"pid": os.getpid(), "busy": busy, "since": time.time()}))
+    except OSError:
+        pass
+
+
+def stop_worker(w: dict, wait: float = 8) -> bool:
+    """Ruhenden Worker beenden. True, sobald er seine Session freigegeben hat."""
+    if is_minicode(int(w.get("pid") or 0)):
+        try:
+            os.kill(int(w["pid"]), signal.SIGUSR1)
+        except OSError:
+            pass
+    end = time.monotonic() + wait
+    while open_elsewhere(w["id"]):
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def new_entry(folder: str = ".", name: str = "", temp: bool = False) -> dict:
+    """Neue Session fuer einen Hintergrund-Chat anlegen und eintragen."""
+    sid = uuid.uuid4().hex
+    if temp:
+        target = Path(f"/tmp/minicode-chat-{sid}")
+        target.mkdir(mode=0o700)
+    else:
+        target = session_target(folder)
+    entry = {"id": sid, "name": name.strip()[:80], "cwd": str(target), "file": "",
+             "updated": datetime.datetime.now().isoformat(timespec="seconds"), **({} if name.strip() else {"auto": True})}
+    index_change(lambda es: [entry] + es)
+    return entry
+
+
+def drop_entry(entry: dict) -> None:
+    index_change(lambda es: [e for e in es if e["id"] != entry["id"]])
+    drop_temp_chat(entry["cwd"])
+
+
+def open_chat(cfg: dict, entry: dict) -> None:
+    """Session als Hintergrund-Chat laden. Laeuft sie schon irgendwo, ist nichts zu tun."""
+    sid = entry["id"]
+    if sid == _SESSION_LOCK[1]:
+        return
+    if not (in_root(entry["cwd"]) or temp_chat(entry["cwd"])) or not Path(entry["cwd"]).is_dir():
+        raise HarnessError(f"Den Ordner {tilde(entry['cwd'])} gibt es nicht (mehr).")
+    WORKER_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with file_lock(WORKER_DIR / "start"):  # zwei Anfragen zugleich: nacheinander, sonst zaehlen beide falsch
+        if open_elsewhere(sid):
+            return
+        running = workers()
+        leave = False
+        if len(running) + 1 >= int(cfg.get("max_chats") or 1):
+            idle = sorted((w for w in running if not w.get("busy") and w["id"] != _SESSION_LOCK[1]),
+                          key=lambda w: w.get("since", 0))
+            if idle:
+                stop_worker(idle[0])  # der am laengsten ruhende macht Platz
+            elif WORKER is not None and REMOTE is not None and not REMOTE.busy:
+                leave = True
+            else:
+                raise HarnessError(f"Es arbeiten schon {cfg.get('max_chats')} Chats gleichzeitig. Warte, bis einer "
+                                   "fertig ist, oder stoppe einen.")
+        yolo = entry.get("yolo", not cfg.get("confirm_bash", True))
+        argv = [sys.executable, SELF, "-p", cfg["provider"], "-m", cfg["model"], "-e", cfg["effort"],
+                "--timeout", str(cfg["bash_timeout"]), "--remote", *(["--yolo"] if yolo else [])]
+        env = dict(os.environ, MINICODE_SESSION=sid, MINICODE_ROOT=str(ROOT),
+                   MINICODE_WORKER=str(WORKER["main"] if WORKER else os.getpid()))
+        log = WORKER_DIR / f"{sid}.log"
+        with open(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as err:
+            proc = subprocess.Popen(argv, cwd=entry["cwd"], env=env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=err, start_new_session=True)
+        threading.Thread(target=proc.wait, daemon=True).start()  # keine Zombies
+        end = time.monotonic() + 25
+        while not (WORKER_DIR / f"{sid}.json").exists():
+            if proc.poll() is not None or time.monotonic() > end:
+                lines = log.read_text().strip().splitlines()
+                raise HarnessError(f"Der Chat startet nicht: {lines[-1][:300] if lines else 'keine Meldung'}")
+            time.sleep(0.05)
+        if leave:
+            WORKER["stop"] = True
+
+
+def worker_done(r: "Remote", cfg: dict) -> bool:
+    """Soll der Worker jetzt enden? Nur in Ruhe, und nur, wenn beim Relay nichts mehr wartet."""
+    if WORKER is None or r.waiting:
+        return False
+    now = time.monotonic()
+    if now - WORKER.get("checked", 0) < 2 and not WORKER["stop"]:
+        return False
+    WORKER["checked"] = now
+    idle = now - r.quiet_since > max(float(cfg.get("chat_idle_minutes") or 15), 0.05) * 60
+    if not (WORKER["stop"] or idle or not is_minicode(WORKER["main"])) or not r.leave():
+        return False
+    if r.waiting:  # kam im letzten Augenblick noch herein
+        r.rejoin()
+        return False
+    return True
+
+
+def worker_exit(agent: "Agent") -> None:
+    """Aufraeumen beim Ende eines Workers; ein nie benutzter Chat verschwindet ganz."""
+    sid = agent.remote_id
+    if not agent.backend.messages and not agent.name:
+        try:
+            drop_entry({"id": sid, "cwd": os.getcwd()})
+        except OSError:
+            pass
+    for ext in ("json", "log"):
+        (WORKER_DIR / f"{sid}.{ext}").unlink(missing_ok=True)
+
+
+def session_target(folder: str) -> Path:
+    target = Path(folder or ".").expanduser()
     target = (target if target.is_absolute() else ROOT / target).resolve()
     if not in_root(target):
         raise HarnessError(f"Neue Sessions nur im Startordner {tilde(str(ROOT))} oder darunter.")
     if not target.is_dir():
         raise HarnessError(f"Ordner {tilde(str(target))} gibt es nicht.")
+    return target
+
+
+def in_background(cfg: dict) -> bool:
+    """Neue Chats als eigener Prozess? Nur vom Handy aus: am Terminal wechselt miniCode wie bisher."""
+    return int(cfg.get("max_chats") or 1) > 1 and REMOTE is not None and REMOTE.from_phone
+
+
+def go_background(cfg: dict, entry: dict) -> None:
+    open_chat(cfg, entry)
+    REMOTE.emit("switched", to=entry["id"], name=session_title(entry))
+
+
+def new_session(cfg: dict, agent: "Agent", args: list[str]) -> "Agent":
+    """/neu [ordner] [name]: Ordner relativ zum Startordner ('.' = der Startordner selbst)."""
+    target = session_target(args[0] if args else ".")
     name = " ".join(args[1:]).strip()[:80]
     new = switch_session(cfg, agent, {"id": uuid.uuid4().hex, "name": name, "cwd": str(target), "file": ""})
     new.auto_title = not name
@@ -4323,12 +4518,15 @@ def new_temp_chat(cfg: dict, agent: "Agent", name: str = "") -> "Agent":
 def print_sessions(found: list[dict], agent: "Agent") -> None:
     print(color(f"Sessions unter {tilde(str(ROOT))}:", "dim"))
     width = len(str(len(found)))
+    background = {w["id"]: bool(w.get("busy")) for w in workers()}
     for i, e in enumerate(found, 1):
         here = e["id"] == agent.remote_id
         other = not here and open_elsewhere(e["id"])
         line = f"  {i:>{width}}) {'● ' if here else '  '}{session_title(e)}"
         meta = f"  {session_folder(e)}" + (f" · {session_when(e)}" if session_when(e) else "")
-        tag = "  ← aktiv" if here else "  (in anderer Instanz offen)" if other else ""
+        busy = background.get(e["id"])
+        tag = ("  ← aktiv" if here else "  (arbeitet im Hintergrund)" if busy else "" if busy is False
+               else "  (in anderer Instanz offen)" if other else "")
         print((color(line, "cyan") if here else color(line, "dim") if other else line) + color(meta + tag, "dim"))
 
 
@@ -4528,7 +4726,11 @@ class Remote:
         self.cmd = 0                             # Befehls-id des Prompts, der gerade laeuft
         self.answers: dict = {}                  # Frage-id -> Antworten vom Handy (Liste, aelteste zuerst)
         self.open_question = None
-        self.busy = False
+        self.agent = agent
+        self._busy = False
+        self.quiet_since = time.monotonic()      # seit wann nichts zu tun ist
+        self.fresh = False                       # kennt das Relay diese Session noch nicht?
+        self.index_seen = 0.0                    # Stand des Session-Verzeichnisses (Haupt-Instanz)
         self.from_phone = False                  # kam die letzte Eingabe vom Handy?
         self.emitted = 0                         # gemeldete Ereignisse
         self.delivered = 0                       # davon beim Relay angekommen
@@ -4900,6 +5102,7 @@ class Remote:
         try:
             res = self.call("POST", "/api/agent/hello", info)
             self.cmd_after = int(res.get("after") or 0)
+            self.fresh = bool(res.get("fresh"))
             self.sent_catalog = None  # neue Anmeldung: Befehlsliste wieder mitschicken
         except urllib.error.HTTPError as e:
             if e.code == 401:
@@ -4970,6 +5173,99 @@ class Remote:
             else:
                 self.emit("out", text=text)
 
+    @property
+    def busy(self) -> bool:
+        return self._busy
+
+    @busy.setter
+    def busy(self, value: bool) -> None:
+        self.quiet_since = time.monotonic()
+        if value != self._busy:
+            self._busy = value
+            worker_note(value)
+
+    def leave(self) -> bool:
+        """Abmelden, aber nur, wenn im Relay keine Anweisung mehr wartet."""
+        try:
+            return bool(self.call("POST", "/api/agent/bye", {"id": self.id, "idle": True}).get("ok"))
+        except Exception:
+            return WORKER is not None and not is_minicode(WORKER["main"])  # Relay weg: nur mit der Haupt-Instanz gehen
+
+    def rejoin(self) -> None:
+        self.quiet_since = time.monotonic()
+        try:
+            self.call("POST", "/api/agent/hello", {"id": self.id, "host": socket.gethostname(), "cwd": os.getcwd(),
+                                                   "pid": os.getpid()})
+        except Exception:
+            pass
+
+    def share_sessions(self) -> None:
+        """Session-Liste melden, wenn ein anderer Prozess sie geaendert hat."""
+        if self.agent is not None:
+            self.partial(sessions=sessions_state(self.agent), sessions_at=time.time())
+
+    def watch_index(self) -> None:
+        try:
+            seen = SESSION_INDEX.stat().st_mtime
+        except OSError:
+            return
+        if self.index_seen and seen != self.index_seen:
+            self.share_sessions()
+        self.index_seen = seen
+
+    def replay(self, agent) -> None:
+        """Das Relay kennt den Chat nicht (mehr): das Ende des Gespraechs aus der Datei nachreichen."""
+        for m in agent.backend.messages[-80:]:
+            text = prompt_text(m)
+            if text is not None:
+                self.emit("prompt", text=text[:20_000], old=True)
+            elif isinstance(m, dict) and m.get("role") == "assistant":
+                text = answer_text(m)
+                if text:
+                    self.emit("out", text=text, md=True)
+
+    # -- Chats oeffnen, umbenennen, schliessen: laeuft neben einem arbeitenden Zug
+    def chat_job(self, kind: str, data: dict, req: str) -> None:
+        sid, done = str(data.get("text") or ""), {"open": "opened", "rename": "renamed", "close": "closed"}[kind]
+        try:
+            entry = next((e for e in index_read() if e["id"] == sid), None)
+            if kind == "open" and not sid:
+                entry = new_entry(str(data.get("folder") or "."), str(data.get("name") or ""), bool(data.get("temp")))
+                try:
+                    open_chat(self.cfg, entry)
+                except BaseException:
+                    drop_entry(entry)
+                    raise
+            elif entry is None and sid != self.id:
+                raise HarnessError("Diese Session gibt es nicht mehr.")
+            elif kind == "open":
+                open_chat(self.cfg, entry or {})
+            elif kind == "rename":
+                name = " ".join(str(data.get("name") or "").split())[:80]
+                if not name:
+                    raise HarnessError("Name fehlt.")
+                if sid == self.id:
+                    self.agent.name = name
+                    register_session(self.agent, touch=False)
+                    self.partial(name=name)
+                elif open_elsewhere(sid):
+                    raise HarnessError("Die Session ist in einer anderen Instanz offen.")
+                else:
+                    index_change(lambda es: [{**e, "name": name, "auto": False} if e["id"] == sid else e for e in es])
+            else:
+                w = next((w for w in workers() if w["id"] == sid), None)
+                if sid == self.id or (w is None and open_elsewhere(sid)):
+                    raise HarnessError("Diese Session ist im Terminal geöffnet.")
+                if w and w.get("busy"):
+                    raise HarnessError("Dieser Chat arbeitet gerade. Erst stoppen, dann schließen.")
+                if w and not stop_worker(w):
+                    raise HarnessError("Der Chat reagiert nicht.")
+                drop_entry(entry)
+            self.emit(done, req=req, id=entry["id"] if entry else sid)
+            self.share_sessions()
+        except Exception as e:
+            self.emit(done, req=req, error=str(e) if isinstance(e, HarnessError) else describe(e))
+
     # -- Warteschlange der Prompts vom Handy
     def take(self) -> dict | None:
         with self.lock:
@@ -5002,12 +5298,16 @@ class Remote:
             pass
 
     def state(self, cfg: dict | None = None, agent=None, **extra) -> None:
+        self.agent = agent or self.agent
         data = {"busy": self.busy, "question": self.open_question, "images": MAX_IMAGES,
+                "parallel": int(self.cfg.get("max_chats") or 1) if int(self.cfg.get("max_chats") or 1) > 1 else 0,
+                "worker": WORKER is not None,
+                "home": hashlib.sha256(f"{socket.gethostname()}:{os.getuid()}:{ROOT}".encode()).hexdigest()[:16],
                 "queue": self.queue_state(), "trash": True, **extra}
         if agent is not None and not getattr(agent, "is_sub", False):
             try:
                 data["name"] = session_title({"name": agent.name, "cwd": os.getcwd()})
-                data["sessions"] = sessions_state(agent)
+                data["sessions"], data["sessions_at"] = sessions_state(agent), time.time()
                 data["root"] = ROOT.name or str(ROOT)
             except Exception:
                 pass
@@ -5124,11 +5424,17 @@ class Remote:
             for cmd in res.get("commands", []):
                 after = max(after, int(cmd["id"]))
                 self.handle(cmd.get("kind"), cmd.get("data") or {}, int(cmd["id"]))
+            if WORKER is None:
+                self.watch_index()
             if not res.get("commands") and res.get("retry"):
                 # Relay antwortet sofort statt zu warten (schont seine PHP-Threads): kurz Pause
-                self.stopped.wait(min(float(res["retry"]), 5000) / 1000)
+                pause = min(float(res["retry"]), 5000) / 1000
+                if WORKER is not None and not self.busy and time.monotonic() - self.quiet_since > 60:
+                    pause = max(pause, 1.5)  # ruhende Hintergrund-Chats fragen seltener
+                self.stopped.wait(pause)
 
     def handle(self, kind: str, data: dict, cid: int = 0) -> None:
+        self.quiet_since = time.monotonic()
         if kind == "prompt":
             text = str(data.get("text") or "").strip()
             images = [m for m in data.get("images") or []
@@ -5184,6 +5490,10 @@ class Remote:
             path, req = str(data.get("text") or "").strip(), str(data.get("req") or "")
             if path and re.fullmatch(r"[0-9a-f]{16,32}", req):
                 threading.Thread(target=self.send_delete, args=(path, req), daemon=True).start()
+        elif kind in ("open", "rename", "close"):
+            req = str(data.get("req") or "")
+            if re.fullmatch(r"[0-9a-f]{16,32}", req):
+                threading.Thread(target=self.chat_job, args=(kind, data, req), daemon=True).start()
         elif kind == "favorite":
             model = str(data.get("text") or "").strip()
             if model:
@@ -5390,10 +5700,12 @@ def remote_start(cfg: dict, session=None, agent=None, quiet: bool = False) -> bo
         REMOTE.start(cfg)
     except HarnessError as e:
         REMOTE = None
-        print(color(f"✗ {e}", "red"))
+        print(color(f"✗ {e}", "red"), file=sys.stdout if WORKER is None else sys.stderr)  # Worker: nur stderr liest jemand
         return False
     if agent is not None:
         agent.remote_id = REMOTE.id  # in der Sitzung mit speichern, damit /resume weiter verbindet
+        if REMOTE.fresh:
+            REMOTE.replay(agent)
     if not quiet:
         with terminal_only():
             print(color(f"📱 Fernsteuerung an · {cfg['remote_url']}", "dim"))
@@ -5475,6 +5787,7 @@ class Updater:
         self.ready = False          # neue Version gefunden, wartet auf eine ruhige Gelegenheit
         self.current = ""           # installierter Commit
         self.latest = ""            # neuer Commit
+        self.hold = 0.0             # vorher nicht installieren (Hintergrund-Chats arbeiten noch)
         self.failed = ""            # Commit, dessen Installation scheiterte (nicht erneut versuchen)
         self.session = None         # prompt_toolkit-Sitzung zum Aufwecken
         self.thread = None
@@ -5569,6 +5882,23 @@ class Updater:
         finally:
             self.thread = None
 
+    def due(self) -> bool:
+        """Jetzt installieren? Nicht, solange ein Hintergrund-Chat arbeitet: er liefe mit halb
+        ausgetauschten Dateien weiter."""
+        if not self.ready or time.monotonic() < self.hold:
+            return False
+        if any(w.get("busy") for w in workers()):
+            self.hold = time.monotonic() + 15
+            return False
+        return True
+
+    def ask(self, cfg: dict) -> None:
+        """/update aus einem Hintergrund-Chat: die Haupt-Instanz sucht und startet neu."""
+        self.check(cfg, force=True)
+        while self.ready:
+            self.wake()
+            time.sleep(20)
+
     def wake(self) -> None:
         """Beendet eine leere, wartende Eingabezeile, damit das Update drankommt."""
         app = getattr(self.session, "app", None)
@@ -5597,6 +5927,8 @@ def apply_update(cfg: dict, agent: "Agent") -> None:
     spec = f"git+{src['url']}" + (f"@{src['rev']}" if src["rev"] else "") + \
         (f"#subdirectory={src['subdir']}" if src["subdir"] else "")
     print(color(f"⟳ Installiere miniCode {UPDATE.latest[:7]} …", "cyan"), flush=True)
+    for w in workers():  # sie starten beim naechsten Oeffnen mit der neuen Version
+        stop_worker(w)
     if REMOTE is not None:
         REMOTE.busy = True
         REMOTE.state(cfg, agent)
@@ -6416,8 +6748,10 @@ def read_prompt_remote(session, toolbar: str) -> str:
         text = remote_prompt()
         if text is not None:
             return text
-        if UPDATE.ready:  # Selbst-Update wartet
+        if UPDATE.due():  # Selbst-Update wartet
             return ""
+        if worker_done(r, r.cfg):
+            raise EOFError
         if not stdin_open:  # ohne Terminal (z.B. als Dienst): nur das Handy gibt Prompts
             time.sleep(0.2)
             continue
@@ -6447,7 +6781,11 @@ def main():
     ap.add_argument("prompt", nargs="*", help="einmaliger Prompt (ohne: interaktiv)")
     a = ap.parse_args()
 
-    global ROOT
+    global ROOT, WORKER
+    main_pid = os.environ.pop("MINICODE_WORKER", "")
+    if main_pid.isdigit():
+        WORKER = {"main": int(main_pid), "stop": False}
+        signal.signal(signal.SIGUSR1, lambda *_: WORKER.update(stop=True))
     root = os.environ.pop("MINICODE_ROOT", "")  # Neustart nach Selbst-Update: Startordner behalten
     if root and Path(root).is_dir() and (in_root_of(Path(root), Path.cwd()) or temp_chat(os.getcwd())):
         ROOT = Path(root).resolve()
@@ -6481,7 +6819,12 @@ def main():
     if a.resume and not saved:
         print(color("Keine gespeicherte Sitzung in diesem Verzeichnis, neues Gespräch.", "yellow"))
     try:
-        if saved and (a.resume or cfg.get("session_resume") and not a.prompt):
+        if WORKER is not None:
+            entry = next((e for e in index_read() if e["id"] == session_id), None)
+            if entry is None or not claim_session(session_id):
+                sys.exit("Die Session gibt es nicht mehr oder sie ist schon offen.")
+            agent = load_session_entry(cfg, entry)
+        elif saved and (a.resume or cfg.get("session_resume") and not a.prompt):
             try:
                 agent = resumed = resume_session(cfg, saved, given)
             except HarnessError as e:
@@ -6527,12 +6870,15 @@ def main():
     updated = os.environ.pop("MINICODE_UPDATED", "")
     if updated:
         print(color(f"✓ miniCode aktualisiert: {updated}", "green"))
-    UPDATE.start(cfg)
+    if WORKER is None:
+        UPDATE.start(cfg)
+        signal.signal(signal.SIGUSR2, lambda *_: threading.Thread(target=UPDATE.ask, args=(cfg,), daemon=True).start())
     # systemctl stop / kill: wie Ctrl+D beenden, damit das Relay die Instanz abmeldet
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     if a.remote or cfg.get("remote"):
         if remote_start(cfg, session, agent):  # nach make_session: prompt_toolkit schreibt am Tee vorbei
             REMOTE.state(cfg, agent)
+            worker_note(False)
         elif a.remote and not sys.stdin.isatty():
             sys.exit(1)
     try:
@@ -6549,7 +6895,7 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
         print(color(f"↻ Letzte Sitzung: {session_line(saved)}{more} · /resume setzt fort", "dim"))
     while True:
         prune_images()  # laeuft miniCode wochenlang (tmux), trotzdem nach 10 Tagen aufraeumen
-        if UPDATE.ready and not (REMOTE is not None and REMOTE.waiting):  # Neustart verloere Wartendes
+        if UPDATE.due() and not (REMOTE is not None and REMOTE.waiting):  # Neustart verloere Wartendes
             apply_update(cfg, agent)
         if REMOTE is not None:
             if REMOTE.busy:  # nach einem Slash-Befehl: Modell, Einstellungen usw. aufs Handy
@@ -6560,6 +6906,10 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
             line = read_prompt(session, status(cfg, agent))
         except (EOFError, KeyboardInterrupt):
             print()
+            if WORKER is not None:
+                worker_exit(agent)
+            elif workers():
+                print(color("Chats im Hintergrund beenden sich, sobald sie fertig sind.", "dim"))
             return
         if not line:
             continue
@@ -6794,9 +7144,17 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                     if arg:
                         print(color("/update [an | aus]", "red"))
                         continue
+                    if WORKER is not None:
+                        os.kill(WORKER["main"], signal.SIGUSR2)
+                        print(color("Die Haupt-Instanz sucht nach einer neuen Version. Gibt es eine, starten die Chats "
+                                    "neu, sobald keiner mehr arbeitet.", "dim"))
+                        continue
                     print(color(UPDATE.check(cfg, force=True), "dim"))
-                    if UPDATE.ready:
+                    UPDATE.hold = 0.0
+                    if UPDATE.due():
                         apply_update(cfg, agent)
+                    elif UPDATE.ready:
+                        print(color("Installiert wird, sobald die anderen Chats fertig sind.", "dim"))
                     continue
                 elif cmd == "/remote":
                     try:
@@ -6906,6 +7264,9 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                         print(color(f"{session_title(entry)} ist schon aktiv.", "dim"))
                         continue
                     try:
+                        if in_background(cfg):
+                            go_background(cfg, entry)
+                            continue
                         agent = switch_session(cfg, agent, entry)
                     except HarnessError as e:
                         print(color(f"✗ {e}", "red"))
@@ -6922,6 +7283,9 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                     except ValueError:
                         args = rest
                     try:
+                        if in_background(cfg):
+                            go_background(cfg, new_entry(args[0] if args else ".", " ".join(args[1:])))
+                            continue
                         agent = new_session(cfg, agent, args)
                     except HarnessError as e:
                         print(color(f"✗ {e}", "red"))
@@ -6931,6 +7295,9 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                     continue
                 elif cmd == "/temp":
                     try:
+                        if in_background(cfg):
+                            go_background(cfg, new_entry(name=" ".join(rest), temp=True))
+                            continue
                         agent = new_temp_chat(cfg, agent, " ".join(rest))
                     except HarnessError as e:
                         print(color(f"✗ {e}", "red"))
