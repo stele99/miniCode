@@ -759,7 +759,9 @@ function answerLabel(q, d) {
 function updateAgent(agent) {
   const i = state.agents.findIndex((a) => a.id === agent.id);
   if (i >= 0) state.agents[i] = agent;
-  if (!state.info && agent.state) state.info = agent.state;
+  // Instanz-Zustand mit dem ergänzen, was schon per Ereignis kam (ein einzelnes state-Ereignis
+  // kann unvollständig sein, z. B. beim Nachladen des Verlaufs)
+  if (agent.state) state.info = { ...agent.state, ...(state.info || {}) };
   state.online = agent.online;
   renderState();
 }
@@ -880,6 +882,10 @@ function sessionRow(s, info) {
   return li;
 }
 
+let sessionFolders = ['.'];      // Ordner-Vorschläge für /neu (eine Ebene unter dem Startordner)
+let sessionFoldersKey = '';
+let folderActive = -1;           // per Pfeiltasten hervorgehobener Eintrag in der Ordnerliste
+
 function renderSessions() {
   const info = state.info || {};
   const list = Array.isArray(info.sessions) && state.online ? info.sessions : null;
@@ -902,31 +908,138 @@ function renderSessions() {
     listEl.replaceChildren(...(list || []).map((s) => sessionRow(s, info)));
   }
   const cmd = (Array.isArray(info.commands) ? info.commands : []).find((c) => c.name === '/neu');
-  const folders = cmd && cmd.options ? cmd.options[0] : ['.'];
-  const folderEl = $('new-session-folders');
+  const folders = cmd && cmd.options && Array.isArray(cmd.options[0]) ? cmd.options[0] : ['.'];
   const foldersKey = JSON.stringify(folders);
-  if (folderEl.dataset.key !== foldersKey) {
-    folderEl.dataset.key = foldersKey;
-    folderEl.replaceChildren(...folders.map((f) => {
-      const o = document.createElement('option');
-      o.value = f;
-      return o;
-    }));
+  if (foldersKey !== sessionFoldersKey) {
+    sessionFoldersKey = foldersKey;
+    sessionFolders = folders.slice();
+    if (folderListOpen()) renderFolderList();   // offene Liste sofort auf den neuen Stand bringen
   }
 }
 
 const quoteArg = (v) => (/^[^\s"'\\]+$/.test(v) ? v : `"${v.replace(/(["\\])/g, '\\$1')}"`);
 
+// Eigene Ordnerliste statt <datalist>: das native Popup setzte unter iOS/Android und beim
+// ständigen Status-Update aus (sprang an den Anfang oder verschwand ganz).
+function folderListOpen() {
+  return !$('new-session-folders').hidden;
+}
+function folderLabel(f) {
+  return f === '.' ? '. (Startordner)' : f;
+}
+function renderFolderList() {
+  const input = $('new-session-path');
+  const list = $('new-session-folders');
+  const cur = input.value.trim();
+  const raw = cur.toLowerCase();
+  const all = !raw || sessionFolders.includes(cur);   // getippt wird gefiltert, sonst alles zeigen
+  const items = sessionFolders.filter((f) => all
+    || f.toLowerCase().includes(raw) || folderLabel(f).toLowerCase().includes(raw));
+  list.replaceChildren();
+  folderActive = -1;
+  if (!items.length) {
+    const li = document.createElement('li');
+    li.className = 'folder-empty';
+    li.textContent = 'Kein Ordner gefunden';
+    list.append(li);
+    return;
+  }
+  items.forEach((f) => {
+    const li = document.createElement('li');
+    li.className = 'folder-item';
+    li.setAttribute('role', 'option');
+    li.dataset.value = f;
+    li.textContent = folderLabel(f);
+    li.addEventListener('pointerdown', (ev) => ev.preventDefault());   // Fokus bleibt im Feld (Handy)
+    li.addEventListener('click', () => pickFolder(f));
+    list.append(li);
+  });
+}
+function placeFolderList() {
+  const input = $('new-session-path');
+  const list = $('new-session-folders');
+  const r = input.getBoundingClientRect();
+  list.style.left = Math.max(8, r.left) + 'px';
+  list.style.top = (r.bottom + 4) + 'px';
+  list.style.width = Math.max(180, r.width) + 'px';
+  const room = Math.max(120, window.innerHeight - r.bottom - 16);
+  list.style.maxHeight = Math.min(260, room) + 'px';
+}
+function openFolderList() {
+  const list = $('new-session-folders');
+  if ($('new-session').hidden) return;
+  if (list.hidden) {
+    list.hidden = false;
+    $('new-session-path').setAttribute('aria-expanded', 'true');
+  }
+  placeFolderList();
+  renderFolderList();
+}
+function closeFolderList() {
+  const list = $('new-session-folders');
+  if (!list || list.hidden) return;
+  list.hidden = true;
+  $('new-session-path').setAttribute('aria-expanded', 'false');
+  folderActive = -1;
+}
+function pickFolder(f) {
+  $('new-session-path').value = f;
+  closeFolderList();
+}
+
 function showNewSession(show) {
   $('new-session').hidden = !show;
   if (show) $('new-session-path').focus();
-  else { $('new-session-path').value = ''; $('new-session-name').value = ''; }
+  else { closeFolderList(); $('new-session-path').value = ''; $('new-session-name').value = ''; }
 }
+$('new-session-path').addEventListener('focus', openFolderList);
+$('new-session-path').addEventListener('click', openFolderList);
+$('new-session-path').addEventListener('input', () => {
+  if (folderListOpen()) renderFolderList(); else openFolderList();
+});
+$('new-session-path').addEventListener('keydown', (ev) => {
+  const list = $('new-session-folders');
+  if (ev.key === 'Escape') {
+    if (folderListOpen()) { ev.stopPropagation(); closeFolderList(); }
+    return;
+  }
+  if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+    ev.preventDefault();
+    if (!folderListOpen()) { openFolderList(); return; }
+    const items = [...list.querySelectorAll('.folder-item')];
+    if (!items.length) return;
+    folderActive = ev.key === 'ArrowDown'
+      ? (folderActive + 1) % items.length
+      : (folderActive <= 0 ? items.length - 1 : folderActive - 1);
+    items.forEach((el, i) => el.classList.toggle('active', i === folderActive));
+    items[folderActive].scrollIntoView({ block: 'nearest' });
+    return;
+  }
+  if (ev.key === 'Enter' && folderListOpen()) {
+    const items = [...list.querySelectorAll('.folder-item')];
+    if (folderActive >= 0 && items[folderActive]) {   // Auswahl statt Formular absenden
+      ev.preventDefault();
+      pickFolder(items[folderActive].dataset.value);
+    }
+  }
+});
+document.addEventListener('pointerdown', (ev) => {
+  if (!folderListOpen()) return;
+  if (ev.target === $('new-session-path') || $('new-session-folders').contains(ev.target)) return;
+  closeFolderList();
+});
+window.addEventListener('resize', closeFolderList);
+window.addEventListener('scroll', (ev) => {
+  if (folderListOpen() && !(ev.target instanceof Node && $('new-session-folders').contains(ev.target))) {
+    closeFolderList();
+  }
+}, true);
 $('side-new').addEventListener('click', () => showNewSession($('new-session').hidden));
 $('new-session-cancel').addEventListener('click', () => showNewSession(false));
 $('new-session').addEventListener('keydown', (ev) => { if (ev.key === 'Escape') { ev.stopPropagation(); showNewSession(false); } });
 $('new-session').addEventListener('submit', async (ev) => {
   ev.preventDefault();
+  closeFolderList();
   const folder = $('new-session-path').value.trim() || '.';
   const name = $('new-session-name').value.trim();
   if ((state.info || {}).busy && !confirm('miniCode arbeitet gerade. Erst nach diesem Zug ausführen?')) return;

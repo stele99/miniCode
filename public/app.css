@@ -194,6 +194,23 @@ a.button.google { background: var(--text); color: var(--bg); font-weight: 600; }
 .new-session { display: grid; gap: .4rem; margin: 0 .5rem .5rem; padding: .6rem; background: var(--panel); border-radius: .75rem; box-shadow: var(--shadow); }
 .new-session input { min-width: 0; padding: .4rem .6rem; font-size: .9rem; }
 .new-session-buttons { display: flex; justify-content: flex-end; gap: .4rem; }
+.folder-list {
+  position: fixed;
+  z-index: 60;
+  margin: 0;
+  padding: .2rem;
+  list-style: none;
+  overflow-y: auto;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: .75rem;
+  box-shadow: var(--shadow);
+  font-size: .85rem;
+}
+.folder-list[hidden] { display: none; }
+.folder-list li { padding: .45rem .55rem; border-radius: .5rem; cursor: pointer; overflow-wrap: anywhere; color: var(--text); }
+.folder-list li:hover, .folder-list li.active { background: var(--soft); }
+.folder-list li.folder-empty { color: var(--dim); cursor: default; }
 .new-session-buttons button { margin: 0; padding: .3rem .8rem; font-size: .85rem; border-radius: 999px; }
 .scrim { display: none; }
 

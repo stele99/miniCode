@@ -346,14 +346,14 @@ final class Relay
       <button id="side-close" type="button" class="icon side-close" aria-label="Sessions schließen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
     </div>
     <form id="new-session" class="new-session" hidden>
-      <input id="new-session-path" list="new-session-folders" placeholder="Ordner (. = Startordner)" autocomplete="off" autocapitalize="none" spellcheck="false">
+      <input id="new-session-path" placeholder="Ordner (. = Startordner)" autocomplete="off" autocapitalize="none" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="new-session-folders">
+      <ul id="new-session-folders" class="folder-list" role="listbox" aria-label="Ordner" hidden></ul>
       <input id="new-session-name" placeholder="Name (optional)" autocomplete="off">
       <div class="new-session-buttons">
         <button id="new-session-cancel" type="button">Abbrechen</button>
         <button type="submit" class="ok">Anlegen</button>
       </div>
     </form>
-    <datalist id="new-session-folders"></datalist>
     <ul id="sessions" class="sess-list"></ul>
     <p id="sessions-empty" class="side-empty dim"></p>
     <p id="sessions-root" class="side-foot dim"></p>
