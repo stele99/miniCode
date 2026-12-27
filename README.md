@@ -439,9 +439,13 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
 - **Dateien:** Rechts im Bild zeigt ein kleiner Dateibrowser den Ordner der aktiven Session (nur
   unterhalb des Startordners): Ordner antippen zum Hineinwechseln, über die Pfadleiste oder ↑ wieder
   heraus; › im Kopf der Leiste klappt sie ein, der Ordnerknopf in der Kopfzeile wieder aus (am
-  Handy ist sie eine Schublade von rechts), ↻ lädt neu. Ein Tipp auf eine Datei zeigt einen kleinen
-  Spinner, bis die Antwort da ist, dann: Textdateien in Code-Ansicht (höchstens 60 000 Zeichen,
-  größere gekürzt), `.md`-Dateien gerendert, `.html`-Dateien als Seitenvorschau (in einer
+  Handy ist sie eine Schublade von rechts), ↻ lädt neu, ⬆ lädt eine oder mehrere Dateien (je bis
+  64 MB) in den gerade offenen Ordner. Vorhandene Namen werden nicht überschrieben, sondern als
+  `name-1.ext` abgelegt; die Dateien gehen zuerst ans Relay (wie Bilder nach 10 Tagen gelöscht) und
+  werden dann von miniCode in den Ordner geschrieben (Befehl `upload`). Ein Tipp auf eine Datei
+  zeigt einen kleinen Spinner, bis die Antwort da ist, dann: Textdateien in Code-Ansicht (höchstens
+  60 000 Zeichen, größere gekürzt), `.md`-Dateien gerendert, `.html`-Dateien als Seitenvorschau
+  (in einer
   sandbox-iframe: Skripte aus, kein Zugriff auf die Oberfläche), Bilder in der Lightbox,
   Videos (`.mp4`, `.m4v`, `.mov`, `.webm`, bis 64 MB) in einem Player mit Steuerung, Binärdateien
   nur mit Hinweis und Download. Herunterladen: ⤓ in der Liste oder im Vorschaufenster (miniCode
@@ -450,8 +454,8 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
   installierte App) und Android öffnet **Herunterladen** bzw. ⤓ den Teilen-Dialog (In Fotos sichern,
   In Dateien sichern, iMovie …), statt die Oberfläche zu verlassen; Abbrechen führt zurück. Löschen:
   Papierkorb in der Liste, nach Rückfrage – nur Dateien im Ordner der aktiven Session und nicht in
-  `.minicode`. miniCode liest
-  und löscht die Dateien selbst (Befehle `files`/`file`/`download`/`delete` über das Relay).
+  `.minicode`. miniCode liest, schreibt und löscht die Dateien selbst (Befehle
+  `files`/`file`/`download`/`delete`/`upload` über das Relay).
 - **Als App (PWA):** Die Oberfläche lässt sich auf den Startbildschirm legen und läuft dann in einem
   eigenen Fenster ohne Browserleiste. Android/Chrome und PC (Chrome, Edge): Menü → **App** →
   „Als App installieren“ (oder das Installieren-Symbol in der Adressleiste). iPhone/iPad: in Safari
@@ -634,7 +638,7 @@ Wo die Bilder liegen und wann sie gelöscht werden:
 
 | Ort | Inhalt | gelöscht |
 |---|---|---|
-| Relay: `/data/uploads/<uid>/image.<png\|jpg\|webp\|gif>`, Tabelle `uploads` | hochgeladene Bilder (vom Handy und von miniCode fürs Handy); die Tabelle verknüpft Ordner und Nutzer | nach 10 Tagen (Zeile und Ordner) |
+| Relay: `/data/uploads/<uid>/image.<png\|jpg\|webp\|gif>`, Tabelle `uploads` | hochgeladene Bilder (vom Handy und von miniCode fürs Handy), Videos und Dateien aus dem Dateibrowser; die Tabelle verknüpft Ordner und Nutzer | nach 10 Tagen (Zeile und Ordner) |
 | miniCode: `~/.minicode/images/` | verkleinerte Kopien (vom Handy, `/bild`) | nach 10 Tagen, beim Start und danach stündlich |
 
 - Das Relay prüft das Format am Dateianfang (PNG, JPEG, WebP, GIF), höchstens 8 MB und 10000 px je

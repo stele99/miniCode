@@ -272,6 +272,7 @@ a.button.google { background: var(--text); color: var(--bg); font-weight: 600; }
 .files-status { margin: 0; padding: .45rem 1rem calc(.55rem + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); font-size: .75rem; overflow-wrap: anywhere; }
 .files-status:empty { display: none; }
 .files-status.error { color: var(--bad); }
+.files-status.ok { color: var(--ok); }
 
 @media (min-width: 900px) {
   #app.side-hidden .side { display: none; }

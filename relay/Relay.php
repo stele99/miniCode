@@ -235,6 +235,7 @@ final class Relay
             'POST /devices/remove' => Agents::removeDevice(),
             'POST /transcribe' => Transcribe::handle(),
             'POST /upload' => Uploads::upload(),
+            'POST /upload/file' => Uploads::uploadFile(),
             'GET /upload' => Uploads::view(),
             // Admin
             'GET /admin/users' => Auth::users(),
@@ -416,6 +417,8 @@ final class Relay
     <div class="fside-head">
       <h2>Dateien</h2>
       <button id="files-up" type="button" class="icon" aria-label="Übergeordneter Ordner" title="Übergeordneter Ordner"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
+      <button id="files-upload" type="button" class="icon" aria-label="Dateien hochladen" title="Dateien in diesen Ordner hochladen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4m-4.5 4.5L12 4l4.5 4.5M5 19h14"/></svg></button>
+      <input id="files-upload-input" type="file" multiple hidden>
       <button id="files-refresh" type="button" class="icon" aria-label="Neu laden" title="Neu laden"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg></button>
       <button id="files-close" type="button" class="icon" aria-label="Dateien einklappen" title="Dateien einklappen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
     </div>

@@ -15,8 +15,8 @@ use Throwable;
 final class Agents
 {
     public const KEEP_DAYS = 7;            // getrennte Instanzen werden danach gelöscht
-    private const AGENT_KINDS = ['out', 'prompt', 'question', 'answered', 'state', 'notice', 'activity', 'switched', 'image', 'video', 'files', 'file', 'download', 'deleted', 'clear'];
-    private const COMMAND_KINDS = ['prompt', 'answer', 'interrupt', 'image', 'files', 'file', 'download', 'delete'];
+    private const AGENT_KINDS = ['out', 'prompt', 'question', 'answered', 'state', 'notice', 'activity', 'switched', 'image', 'video', 'files', 'file', 'download', 'deleted', 'uploaded', 'clear'];
+    private const COMMAND_KINDS = ['prompt', 'answer', 'interrupt', 'image', 'files', 'file', 'download', 'delete', 'upload'];
     // Wie lange eine Abfrage auf Neues wartet. Jede wartende Abfrage belegt einen PHP-Thread; hat der
     // Container nur wenige (FrankenPHP: 2 je CPU), stehen alle anderen Anfragen sonst Sekunden an.
     // Standard 0: sofort antworten, die Clients fragen nach retryMs() wieder. Mit genug Threads
@@ -510,6 +510,33 @@ final class Agents
                 throw new HttpError('Ungültige Dateianfrage', 400);
             }
             $data['req'] = $req;
+        }
+        if ($kind === 'upload') {
+            // Datei(en) aus dem Web-UI in einen Ordner legen: miniCode lädt sie vom Relay und schreibt sie
+            // dorthin; Antwort ist das Ereignis "uploaded"
+            $data['text'] = Relay::text($b['text'] ?? '', 1000);
+            $req = is_string($b['req'] ?? null) ? $b['req'] : '';
+            if (!preg_match('/^[a-f0-9]{16,32}$/', $req)) {
+                throw new HttpError('Ungültige Dateianfrage', 400);
+            }
+            $list = is_array($b['files'] ?? null) ? array_slice($b['files'], 0, 20) : [];
+            if (!$list) {
+                throw new HttpError('Keine Datei erhalten', 400);
+            }
+            $files = [];
+            foreach ($list as $f) {
+                $fid = is_array($f) && is_string($f['id'] ?? null) ? $f['id'] : '';
+                if (!preg_match('/^[a-f0-9]{32}$/', $fid)) {
+                    throw new HttpError('Ungültige Datei', 400);
+                }
+                $row = Relay::one('SELECT id, name, size FROM uploads WHERE id = ? AND user_id = ?', [$fid, $user['id']]);
+                if ($row === null) {
+                    throw new HttpError('Datei nicht (mehr) vorhanden', 400);
+                }
+                $files[] = ['id' => (string) $row['id'], 'name' => (string) $row['name'], 'size' => (int) $row['size']];
+            }
+            $data['req'] = $req;
+            $data['files'] = $files;
         }
         if ($kind === 'prompt') {
             $images = Uploads::forPrompt($user, $b['images'] ?? null);

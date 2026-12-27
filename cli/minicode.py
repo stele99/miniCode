@@ -4010,6 +4010,8 @@ FILE_PREVIEW_CHARS = 60_000      # Zeichen; das Relay kappt Ereignisse bei 200 0
 FILE_DOWNLOAD_BYTES = 20 * 1024 * 1024  # Downloads aus dem Dateibrowser (das Relay nimmt hoechstens 20 MB je Datei)
 FILE_VIDEO_BYTES = 64 * 1024 * 1024     # Videovorschau im Dateibrowser (das Relay nimmt Videos bis 64 MB)
 VIDEO_FILE_EXT = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/mp4", ".webm": "video/webm"}
+FILE_UPLOAD_BYTES = 64 * 1024 * 1024    # Datei-Uploads aus dem Web-UI (das Relay nimmt hoechstens 64 MB)
+MAX_UPLOAD_FILES = 20                   # Dateien je Upload-Befehl (wie das Relay)
 
 
 def browse_path(rel: str) -> Path:
@@ -4028,6 +4030,47 @@ def browse_rel(p: Path) -> str:
     except ValueError:
         return ""
     return "" if rel == "." else rel
+
+
+def safe_upload_name(name: str) -> str:
+    """Dateiname fuer einen Upload aus dem Web-UI: nur Basisname, ohne Steuerzeichen, hoechstens 120 Zeichen."""
+    base = str(name or "").replace("\\", "/").split("/")[-1]
+    base = re.sub(r"[\x00-\x1f\x7f<>:\"|?*]+", "", base).strip()
+    if base in ("", ".", ".."):
+        return "datei"
+    if len(base) > 120:
+        if "." in base[1:]:
+            stem, _, ext = base.rpartition(".")
+            base = (stem[:120 - len(ext) - 1].rstrip() or "datei") + "." + ext[:16]
+        else:
+            base = base[:120]
+    return base
+
+
+def write_upload_file(folder: Path, name: str, raw: bytes) -> Path:
+    """Datei in folder anlegen; vorhandene Namen nicht ueberschreiben (name-1.ext, name-2.ext ...)."""
+    base = safe_upload_name(name)
+    if "." in base[1:]:
+        stem, _, ext = base.rpartition(".")
+        tail = "." + ext
+    else:
+        stem, tail = base, ""
+    for n in itertools.count(1):
+        target = folder / (base if n == 1 else f"{stem}-{n - 1}{tail}")
+        try:
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            continue
+        except OSError as e:
+            raise HarnessError(f"Datei konnte nicht gespeichert werden: {e}") from e
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+        return target
+    raise AssertionError("unreachable")
 
 
 class Remote:
@@ -4293,13 +4336,45 @@ class Remote:
             msg = str(e) if isinstance(e, HarnessError) else (e.strerror if isinstance(e, OSError) and e.strerror else describe(e))
             self.emit("deleted", req=req, path=rel, error=msg)
 
-    def fetch(self, path: str, timeout: float = 30) -> bytes:
-        """GET mit Binaerantwort (Bilder vom Relay)."""
+    def receive_files(self, folder: str, req: str, files: list[dict]) -> None:
+        """Dateien aus dem Web-UI (im Relay gespeichert) in einen Ordner unter dem Startordner legen."""
+        rel, written = "", []
+        try:
+            p = browse_path(folder)
+            rel = browse_rel(p)
+            if not p.is_dir():
+                raise HarnessError("kein Ordner")
+            for meta in files:
+                fid = str(meta.get("id") or "")
+                try:
+                    raw = self.fetch(f"/api/agent/upload?id={fid}", timeout=120, limit=FILE_UPLOAD_BYTES + 1)
+                except urllib.error.HTTPError as e:
+                    try:
+                        msg = json.loads(e.read() or b"{}").get("error") or describe(e)
+                    except ValueError:
+                        msg = describe(e)
+                    raise HarnessError(f"Datei {meta.get('name') or ''}: {msg}") from e
+                if len(raw) > FILE_UPLOAD_BYTES:
+                    raise HarnessError(f"Datei {meta.get('name') or ''} zu groß "
+                                       f"(höchstens {FILE_UPLOAD_BYTES // 1024 // 1024} MB)")
+                target = write_upload_file(p, meta.get("name") or "datei", raw)
+                written.append({"name": target.name, "size": len(raw)})
+            self.emit("uploaded", req=req, path=rel, files=written)
+            with PRINT_LOCK:
+                STATUS.clear()
+                names = ", ".join(w["name"] for w in written)
+                print(color(f"⬆ {names} → {rel or '.'}", "dim"), file=self.real_stdout, flush=True)
+        except Exception as e:
+            msg = str(e) if isinstance(e, HarnessError) else (e.strerror if isinstance(e, OSError) and e.strerror else describe(e))
+            self.emit("uploaded", req=req, path=rel, files=written, error=msg)
+
+    def fetch(self, path: str, timeout: float = 30, limit: int = IMAGE_READ_BYTES) -> bytes:
+        """GET mit Binaerantwort (Bilder und Dateien vom Relay)."""
         headers = {"Authorization": f"Bearer {self.token}", "User-Agent": "miniCode-remote/1"}
         if self.proxied:
             req = urllib.request.Request(self.url + path, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                return r.read(IMAGE_READ_BYTES + 1)
+                return r.read(limit + 1)
         status, reason, hdrs, raw = self._request("GET", path, None, headers, timeout)
         if status >= 400:
             raise urllib.error.HTTPError(self.url + path, status, reason, hdrs, io.BytesIO(raw))
@@ -4620,6 +4695,13 @@ class Remote:
             path, req = str(data.get("text") or "").strip(), str(data.get("req") or "")
             if path and re.fullmatch(r"[0-9a-f]{16,32}", req):
                 threading.Thread(target=self.send_delete, args=(path, req), daemon=True).start()
+        elif kind == "upload":
+            folder, req = str(data.get("text") or "").strip(), str(data.get("req") or "")
+            files = [f for f in (data.get("files") or [])
+                     if isinstance(f, dict) and re.fullmatch(r"[0-9a-f]{32}", str(f.get("id") or ""))]
+            if re.fullmatch(r"[0-9a-f]{16,32}", req) and files:
+                clean = [{"id": str(f["id"]), "name": str(f.get("name") or "")} for f in files[:MAX_UPLOAD_FILES]]
+                threading.Thread(target=self.receive_files, args=(folder, req, clean), daemon=True).start()
         elif kind == "interrupt" and self.busy:
             with PRINT_LOCK:
                 STATUS.clear()

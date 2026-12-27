@@ -660,7 +660,8 @@ function apply(ev) {
     case 'files':
     case 'file':
     case 'download':
-    case 'deleted': {
+    case 'deleted':
+    case 'uploaded': {
       const fw = state.fileWaits[d.req];
       if (fw) fw(d);
       break;
@@ -952,6 +953,8 @@ const files = {
   viewing: '',       // Datei im Vorschau-Fenster (für Herunterladen)
   viewId: '',        // Upload-id der Vorschau (Video): Herunterladen direkt von dort
   pending: '',       // Datei, deren Anfrage gerade läuft (Spinner in der Zeile)
+  uploading: false,  // Dateien werden gerade in den Ordner hochgeladen
+  noteOk: false,     // files.note ist eine Erfolgsmeldung (grün statt rot)
 };
 
 const FILES_ICON = {
@@ -989,6 +992,12 @@ $('files-refresh').addEventListener('click', () => filesLoad());
 $('files-up').addEventListener('click', () => {
   if (files.parent !== null && files.parent !== undefined) filesLoad(files.parent);
 });
+$('files-upload').addEventListener('click', () => $('files-upload-input').click());
+$('files-upload-input').addEventListener('change', (ev) => {
+  const picked = [...ev.target.files];
+  ev.target.value = '';
+  filesUpload(picked);
+});
 
 /** Ordner der aktiven Session (state.sessions), relativ zum Startordner. */
 function filesSessionPath() {
@@ -999,7 +1008,7 @@ function filesSessionPath() {
 }
 
 /** Anfrage an miniCode (Befehl files/file); die Antwort kommt als Ereignis mit derselben req. */
-function filesRequest(kind, path, timeoutMs = 20000) {
+function filesRequest(kind, path, timeoutMs = 20000, extra = null) {
   const req = randomHex(16);
   return new Promise((resolve) => {
     let done = false;
@@ -1013,7 +1022,7 @@ function filesRequest(kind, path, timeoutMs = 20000) {
     const timer = setTimeout(() => finish({ error: 'miniCode antwortet nicht.' }), timeoutMs);
     state.fileWaits[req] = finish;
     if (!state.agent || !state.online) { finish({ error: 'miniCode ist nicht verbunden.' }); return; }
-    api('POST', '/command', { agent: state.agent, kind, text: path, req }).catch((e) => {
+    api('POST', '/command', { agent: state.agent, kind, text: path, req, ...(extra || {}) }).catch((e) => {
       finish({ error: handleError(e) ? 'Nicht angemeldet.' : (e.message || 'Fehler') });
     });
   });
@@ -1027,11 +1036,13 @@ function filesForget() {
   files.truncated = false;
   files.error = '';
   files.note = '';
+  files.noteOk = false;
   files.loading = false;
   files.sessionId = null;
   files.viewing = '';
   files.viewId = '';
   files.pending = '';
+  files.uploading = false;
   renderFiles();
 }
 
@@ -1051,6 +1062,7 @@ function filesStateSync() {
   files.truncated = false;
   files.error = '';
   files.note = '';
+  files.noteOk = false;
   files.loading = false;
   if (filesVisible()) filesLoad(); else renderFiles();
 }
@@ -1060,6 +1072,7 @@ async function filesLoad(path) {
   if (!filesVisible()) { renderFiles(); return; }
   files.error = '';
   files.note = '';
+  files.noteOk = false;
   if (!state.agent) { files.error = 'Noch keine miniCode-Instanz verbunden.'; renderFiles(); return; }
   if (!state.online) { files.error = 'miniCode ist gerade nicht verbunden.'; renderFiles(); return; }
   if (files.path === null) files.path = filesSessionPath();
@@ -1094,6 +1107,7 @@ async function filesPreview(rel, name) {
   const agent = state.agent;
   const kind = fileKind(name);
   files.note = '';
+  files.noteOk = false;
   files.pending = rel;   // kleiner Spinner an der Zeile, bis die Antwort da ist
   renderFiles();
   // HTML als Vorschau: Datei wie beim Download ans Relay (dort als Dokument mit eigener CSP ausgeliefert);
@@ -1188,6 +1202,7 @@ async function filesDelete(rel, name) {
   if (!confirm(`„${rel}“ endgültig löschen?`)) return;
   const agent = state.agent;
   files.note = '';
+  files.noteOk = false;
   files.pending = rel;
   renderFiles();
   const res = await filesRequest('delete', rel);
@@ -1201,6 +1216,7 @@ async function filesDelete(rel, name) {
 async function filesDownload(rel, name, btn) {
   const agent = state.agent;
   if (btn) btn.disabled = true;
+  files.noteOk = false;
   files.pending = rel;
   renderFiles();   // Spinner an der Zeile, solange miniCode die Datei hochlädt
   const res = await filesRequest('download', rel);
@@ -1213,8 +1229,58 @@ async function filesDownload(rel, name, btn) {
     return;
   }
   files.note = '';
+  files.noteOk = false;
   renderFiles();
   await saveUpload(res.id, res.name || name);
+}
+
+/** Dateien in den gerade angezeigten Ordner hochladen: erst ans Relay, dann miniCode beauftragen. */
+async function filesUpload(picked) {
+  const list = [...picked];
+  if (!list.length || !state.agent || files.uploading) return;
+  const agent = state.agent;
+  const folder = files.path === null ? filesSessionPath() : files.path;
+  files.note = '';
+  files.noteOk = false;
+  files.uploading = true;
+  renderFiles();
+  try {
+    const uploaded = [];
+    for (const f of list) {
+      const form = new FormData();
+      form.append('file', f, f.name || 'datei');
+      const up = await api('POST', '/upload/file', form);
+      if (agent !== state.agent) return;
+      uploaded.push({ id: up.id, name: up.name || f.name || 'datei' });
+    }
+    const res = await filesRequest('upload', folder, 180000, { files: uploaded });
+    if (agent !== state.agent) return;
+    files.uploading = false;
+    if (res.error) {
+      if (Array.isArray(res.files) && res.files.length) await filesLoad();   // Teilerfolg: Liste zeigen
+      files.note = res.error;
+      files.noteOk = false;
+      renderFiles();
+      return;
+    }
+    const names = (Array.isArray(res.files) ? res.files : []).map((x) => x && x.name).filter(Boolean);
+    const msg = names.length === 1 ? `Hochgeladen: ${names[0]}`
+      : `${names.length || uploaded.length} Dateien hochgeladen` + (names.length ? `: ${names.join(', ')}` : '');
+    await filesLoad();
+    files.note = msg;
+    files.noteOk = true;
+    renderFiles();
+  } catch (e) {
+    if (agent !== state.agent) return;
+    if (handleError(e)) return;
+    files.note = 'Hochladen fehlgeschlagen: ' + (e.message || e);
+    files.noteOk = false;
+  } finally {
+    if (agent === state.agent) {
+      files.uploading = false;
+      renderFiles();
+    }
+  }
 }
 
 function renderFiles() {
@@ -1246,6 +1312,8 @@ function renderFiles() {
     pathEl.append(sep, crumb(seg, acc));
   }
   $('files-up').disabled = files.loading || !!files.error || files.parent === null || files.parent === undefined;
+  $('files-upload').disabled = files.uploading || files.loading || !!files.error || files.path === null
+    || !state.agent || !state.online;
   list.replaceChildren();
   if (files.loading) {
     status.className = 'files-status dim';
@@ -1258,8 +1326,8 @@ function renderFiles() {
     return;
   }
   for (const e of files.entries) list.append(fileRow(e));
-  status.className = 'files-status' + (files.note ? ' error' : ' dim');
-  status.textContent = files.note || (files.path === null ? ''
+  status.className = 'files-status' + (files.note ? (files.noteOk ? ' ok' : ' error') : ' dim');
+  status.textContent = files.uploading ? 'Lade hoch …' : files.note || (files.path === null ? ''
     : files.entries.length === 0 ? 'Ordner ist leer.'
     : files.truncated ? `… nur die ersten ${files.entries.length} Einträge`
     : `${files.entries.length} ${files.entries.length === 1 ? 'Eintrag' : 'Einträge'}`);

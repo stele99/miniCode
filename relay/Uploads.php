@@ -16,6 +16,7 @@ final class Uploads
     public const MAX_PER_PROMPT = 10;
     private const MAX_BYTES = 8 * 1024 * 1024;     // je Bild (das Web-UI schickt meist < 1 MB)
     private const MAX_FILE_BYTES = 20 * 1024 * 1024; // je Datei aus dem Dateibrowser (Download im Web-UI)
+    private const MAX_UPLOAD_BYTES = 64 * 1024 * 1024; // je Datei aus dem Web-UI in den Dateibrowser
     private const MAX_VIDEO_BYTES = 64 * 1024 * 1024; // je Video von miniCode (Bild zu Video, OpenUncensored)
     private const MAX_PIXELS = 10000;               // je Seite
     private const QUOTA_FILES = 600;                // je Nutzer innerhalb von KEEP_DAYS
@@ -82,6 +83,29 @@ final class Uploads
         }
         $row = self::store((int) $user['id'], (string) $file['tmp_name'], (int) $file['size'],
             (string) ($file['name'] ?? ''), true);
+        Relay::json($row);
+    }
+
+    /** POST /api/upload/file (Web-UI): beliebige Datei für den Dateibrowser (Feld "file"), bis 64 MB. */
+    public static function uploadFile(): void
+    {
+        $user = Auth::require(true);
+        Relay::limit('upload-file:' . $user['id'], 120, 3600, 'Zu viele Dateien, bitte später erneut.');
+        $file = $_FILES['file'] ?? null;
+        if (!is_array($file) || ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK
+            || !is_uploaded_file((string) $file['tmp_name'])) {
+            $tooBig = is_array($file) && in_array($file['error'] ?? 0, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true);
+            throw new HttpError($tooBig ? 'Datei zu groß' : 'Keine Datei erhalten', 400);
+        }
+        $tmp = (string) $file['tmp_name'];
+        $size = (int) @filesize($tmp);
+        $limit = self::MAX_UPLOAD_BYTES;
+        if ($size <= 0 || $size > $limit) {
+            throw new HttpError('Datei zu groß (höchstens ' . (int) ($limit / 1024 / 1024) . ' MB)', 400);
+        }
+        $name = (string) ($file['name'] ?? '');
+        $row = self::place((int) $user['id'], $tmp, $size, $name, 'file.' . self::safeExt($name),
+            'application/octet-stream', 0, 0, true);
         Relay::json($row);
     }
 
