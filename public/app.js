@@ -1780,6 +1780,12 @@ function imageModelList() {
   return im && Array.isArray(im.models) ? im.models : [];
 }
 
+/** Bild-verstehende Chatmodelle des aktuellen Providers (Top 20, vom CLI gefiltert). */
+function imageChatModels() {
+  const im = imageInfo();
+  return im && Array.isArray(im.chat) ? im.chat : [];
+}
+
 // ------------------------------------------------------------------ Video (Bild zu Video, OpenUncensored)
 
 const ASPECT_SIZE = { '1:1': [720, 720], '16:9': [1280, 720], '9:16': [720, 1280] };
@@ -1952,24 +1958,47 @@ function renderImageChoice() {
   const sel = $('image-model');
   if (!box || !sel) return;
   const models = imageModelList();
+  const chat = imageChatModels();
+  const info = state.info || {};
+  const im = imageInfo() || {};
+  const provider = typeof im.provider === 'string' ? im.provider : (info.provider || '');
+  const chatModel = typeof info.model === 'string' ? info.model : '';
   const ready = state.attachments.some((a) => a.status === 'ready');
-  const show = ready && models.length > 0;
+  const show = ready && (models.length > 0 || chat.length > 0);
   box.hidden = !show;
   if (show) {
     const cur = currentImageModel();
-    const key = JSON.stringify([cur, models.map((m) => [m.id, m.label])]);
+    const key = JSON.stringify([cur, chatModel, provider,
+      models.map((m) => [m.id, m.label]), chat.map((m) => [m.id, m.label])]);
     if (sel.dataset.key !== key) {
       sel.dataset.key = key;
       sel.replaceChildren();
       const none = document.createElement('option');
       none.value = '';
-      none.textContent = 'Chat-Modell (Bild verstehen)';
+      none.textContent = 'Chat-Modell (Bild verstehen)' + (chatModel ? ` · ${chatModel}` : '');
       sel.append(none);
-      for (const m of models) {
-        const o = document.createElement('option');
-        o.value = m.id;
-        o.textContent = m.label || m.id;
-        sel.append(o);
+      if (chat.length) {
+        // Bild-verstehende Chatmodelle des aktuellen Providers (Top 20): Auswahl wechselt das Chat-Modell
+        const group = document.createElement('optgroup');
+        group.label = `${provider || 'Provider'} · Bild verstehen`;
+        for (const m of chat) {
+          const o = document.createElement('option');
+          o.value = 'chat:' + m.id;
+          o.textContent = m.label || m.id;
+          group.append(o);
+        }
+        sel.append(group);
+      }
+      if (models.length) {
+        const group = document.createElement('optgroup');
+        group.label = 'OpenUncensored · Bild bearbeiten';
+        for (const m of models) {
+          const o = document.createElement('option');
+          o.value = m.id;
+          o.textContent = m.label || m.id;
+          group.append(o);
+        }
+        sel.append(group);
       }
       sel.value = models.some((m) => m.id === cur) ? cur : '';
     }
@@ -2118,8 +2147,15 @@ $('attach-file').addEventListener('change', (ev) => {
   ev.target.value = '';
 });
 $('image-model').addEventListener('change', async (ev) => {
-  const id = ev.target.value;
-  const ok = await sendLine(id ? `/bildmodell ${id}` : '/bildmodell aus');
+  const val = ev.target.value;
+  if (val.startsWith('chat:')) {
+    // Bild-verstehendes Chatmodell des Providers wählen: Bildbearbeitung aus, Chat-Modell wechseln
+    const id = val.slice(5);
+    if (await sendLine('/bildmodell aus')) await sendLine(`/model ${quoteArg(id)}`);
+    renderImageChoice();
+    return;
+  }
+  const ok = await sendLine(val ? `/bildmodell ${val}` : '/bildmodell aus');
   if (!ok) renderImageChoice();
 });
 // Einfügen (Strg+V / Screenshot aus der Zwischenablage) und Hineinziehen

@@ -487,7 +487,10 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
 - **Bilder:** Büroklammer 📎 im Eingabefeld, am PC auch Einfügen (Strg+V) oder Hineinziehen
   (siehe unten). Ist ein Bild angehängt, erscheint darunter **Bild bearbeiten mit**: „Chat-Modell“
   schickt es wie bisher an das Chat-Modell, ein OpenUncensored-Bildmodell (z.B.
-  `qwen-image-3-edit`) bearbeitet es mit der eingegebenen Anweisung. Das Ergebnis erscheint als
+  `qwen-image-3-edit`) bearbeitet es mit der eingegebenen Anweisung. Bei anderen Providern stehen
+  dort zusätzlich dessen Bild-verstehende Chatmodelle (bis zu 20, z. B. bei OpenRouter die
+  beliebtesten mit Bildeingabe); die Auswahl eines solchen Modells schaltet die Bildbearbeitung
+  aus und wechselt das Chat-Modell. Das Ergebnis erscheint als
   Bild mit **Herunterladen** im Verlauf und wird zusätzlich im Ordner der Session gespeichert.
   Bei genau einem Bild bietet **Video erzeugen** (OpenUncensored) die Modell-, Längen- und
   Formatwahl; das Ergebnis erscheint als Player mit **Herunterladen**.
@@ -610,7 +613,8 @@ einmal.
   unverändert PNG. Vorschau mit × zum Entfernen; in der Blase der Anweisung erscheinen die Bilder
   klein, Antippen zeigt sie groß. Senden geht auch nur mit Bild, ohne Text (mit gewähltem
   Bildmodell ist eine Anweisung nötig). Unter den Anhängen wählt **Bild bearbeiten mit** das
-  Chat-Modell (Bild verstehen) oder ein OpenUncensored-Bildmodell (Bild bearbeiten); siehe
+  Chat-Modell (Bild verstehen) oder ein OpenUncensored-Bildmodell (Bild bearbeiten); bei anderem
+  Provider stehen zusätzlich dessen Bild-verstehende Chatmodelle (Top 20) zur Auswahl; siehe
   „OpenUncensored“. Bei genau einem Bild kommt **Video erzeugen (Bild zu Video)** dazu: Modell,
   Länge per Slider (was das Modell erlaubt, höchstens 15 s), Format 1:1 / 16:9 / 9:16 und der
   Preis; das Startbild wird dafür im Browser passend zugeschnitten.

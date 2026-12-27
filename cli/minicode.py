@@ -1373,6 +1373,52 @@ def image_model_label(m: dict) -> str:
     return f"{m['id']}  ({' · '.join(meta)})"
 
 
+IMAGE_CHAT_TOP = 20              # so viele Bild-verstehende Chatmodelle des Providers fuers UI
+
+_IMAGE_CHAT_MODELS: dict = {}    # provider -> Top-Bild-Chatmodelle (Bild verstehen)
+_IMAGE_CHAT_LOADING: set = set()
+_IMAGE_CHAT_RETRY: dict = {}     # provider -> fruehester neuer Versuch nach einem Fehlschlag
+
+
+def fetch_image_chat_models(cfg: dict, provider: str) -> list[str]:
+    """Bild-verstehende Chatmodelle des Anbieters (hoechstens IMAGE_CHAT_TOP); [] ohne passende Liste."""
+    if provider in _IMAGE_CHAT_MODELS:
+        return _IMAGE_CHAT_MODELS[provider]
+    backend = make_backend({**cfg, "provider": provider}, cfg["model"], "low")
+    fn = getattr(backend, "list_image_models", None)
+    if fn is None:
+        _IMAGE_CHAT_MODELS[provider] = []
+        return []
+    found = list(dict.fromkeys(str(m) for m in fn() if m))[:IMAGE_CHAT_TOP]
+    _IMAGE_CHAT_MODELS[provider] = found
+    _IMAGE_CHAT_RETRY.pop(provider, None)
+    return found
+
+
+def cached_image_chat_models(cfg: dict, provider: str) -> list[str]:
+    """Wie fetch_image_chat_models, ohne zu warten: laedt im Hintergrund, liefert bis dahin [] ."""
+    if (provider not in _IMAGE_CHAT_MODELS and provider not in _IMAGE_CHAT_LOADING
+            and time.monotonic() >= _IMAGE_CHAT_RETRY.get(provider, 0)):
+        _IMAGE_CHAT_LOADING.add(provider)
+
+        def load():
+            try:
+                try:
+                    fetch_image_chat_models(cfg, provider)
+                except Exception:
+                    _IMAGE_CHAT_RETRY[provider] = time.monotonic() + 30
+            finally:
+                _IMAGE_CHAT_LOADING.discard(provider)
+            remote = REMOTE
+            if remote is not None and provider in _IMAGE_CHAT_MODELS:
+                try:
+                    remote.emit("state", image=image_state(cfg))
+                except Exception:
+                    pass
+        threading.Thread(target=load, daemon=True).start()
+    return _IMAGE_CHAT_MODELS.get(provider, [])
+
+
 def image_state(cfg: dict) -> dict:
     """Aktives Bildmodell und Auswahl fuer das Web-UI (Modellliste erst nach dem Laden)."""
     current = str(cfg.get("image_model") or "")
@@ -1380,7 +1426,10 @@ def image_state(cfg: dict) -> dict:
     out = [{"id": m["id"], "label": image_model_label(m), "max": m["max_input"]} for m in models]
     if current and not any(it["id"] == current for it in out):
         out.append({"id": current, "label": current, "max": MAX_IMAGES})
-    return {"model": current, "models": out}
+    provider = str(cfg.get("provider") or "")
+    chat = [{"id": mid, "label": model_label(mid, provider)}
+            for mid in cached_image_chat_models(cfg, provider)]
+    return {"model": current, "models": out, "chat": chat, "provider": provider}
 
 
 def resolve_image_model(cfg: dict, arg: str) -> str:
@@ -2487,6 +2536,10 @@ class AnthropicBackend:
         """Modelle laut Models-API (auf Foundry nicht verfuegbar -> Fehler)."""
         return [m.id for m in self.client.with_options(timeout=8, max_retries=0).models.list()]
 
+    def list_image_models(self) -> list[str]:
+        """Claude-Modelle verstehen Bilder; die Models-API liefert die aktuellen."""
+        return self.list_models()
+
     def ask(self, system: str, user: str) -> str:
         """Eine einzelne Frage ohne Verlauf und Tools (Sicherheitspruefung)."""
         msg = self.client.messages.create(model=self.model, max_tokens=2000, system=system,
@@ -3012,6 +3065,10 @@ class GeminiBackend(CompatBackend):
                  self.client.with_options(timeout=8, max_retries=0).models.list())
         return [n for n in names if n.startswith("gemini") and not self.NOT_CHAT.search(n)]
 
+    def list_image_models(self) -> list[str]:
+        """Gemini-Chatmodelle nehmen Bilder als Eingabe."""
+        return self.list_models()
+
     def query_window(self) -> int | None:
         """inputTokenLimit aus der nativen API (<...>/v1beta/models/<modell>)."""
         root = re.sub(r"/openai/?$", "", str(self.client.base_url).rstrip("/"))
@@ -3077,6 +3134,18 @@ class OpenRouterBackend(CompatBackend):
                 out.append(m.id)
         return out
 
+    def list_image_models(self) -> list[str]:
+        """Die beliebtesten Bild-verstehenden Chatmodelle (Bild als Eingabe, Textausgabe, Tools), hoechstens TOP."""
+        out = []
+        query = {"sort": "most-popular", "output_modalities": "text", "input_modalities": "image",
+                 "supported_parameters": "tools"}
+        for m in self.client.with_options(timeout=10, max_retries=0).models.list(extra_query=query):
+            if len(out) >= self.TOP:
+                break
+            if self._usable(m) is not None:
+                out.append(m.id)
+        return out
+
     def search_models(self, query: str) -> list[str]:
         """Alle brauchbaren Modelle, deren ID oder Name alle Suchbegriffe enthaelt."""
         if self.name not in _ALL_MODELS:
@@ -3121,6 +3190,15 @@ class OpenUncensoredBackend(CompatBackend):
         """Alle gerade erreichbaren Textmodelle; jedes geht mit /model <id> auch so."""
         models = self.client.with_options(timeout=10, max_retries=0).models.list()
         return [m.id for m in models if self._usable(m) is not None]
+
+    def list_image_models(self) -> list[str]:
+        """Erreichbare Textmodelle mit Bildeingabe (input_modalities enthaelt image)."""
+        out = []
+        for m in self.client.with_options(timeout=10, max_retries=0).models.list():
+            data = self._usable(m)
+            if data is not None and "image" in (data.get("input_modalities") or []):
+                out.append(m.id)
+        return out
 
 
 def estimate_tokens(system: str, messages: list) -> int:
@@ -4549,6 +4627,8 @@ class Remote:
                 pass
         if cfg is not None:
             data["status"] = status(cfg, agent)
+            data["model"] = cfg.get("model", "")
+            data["provider"] = cfg.get("provider", "")
             try:
                 data["image"] = image_state(cfg)
             except Exception:
