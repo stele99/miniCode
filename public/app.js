@@ -889,14 +889,29 @@ function renderSessions() {
     : !list ? 'Diese miniCode-Version kennt noch keine Sessions (/update).' : '';
   $('sessions-root').textContent = list && info.root ? `Startordner ${info.root}` : '';
   $('sessions-root').title = $('sessions-root').textContent;
-  $('sessions').replaceChildren(...(list || []).map((s) => sessionRow(s, info)));
+  // DOM nur bei echter Änderung neu aufbauen: die Statusabfrage kommt im Sekundentakt und ein
+  // replaceChildren würde sonst das offene Ordner-Popup (datalist) bei jedem Tick zurücksetzen.
+  const listEl = $('sessions');
+  const rowsKey = JSON.stringify([!!info.busy, (list || []).map((s) => [
+    s.id, s.name, s.path, s.active, s.updated, s.elsewhere,
+    s.elsewhere ? (state.agents || []).some((a) => a.id === s.id && a.online) : null,
+  ])]);
+  if (listEl.dataset.key !== rowsKey) {
+    listEl.dataset.key = rowsKey;
+    listEl.replaceChildren(...(list || []).map((s) => sessionRow(s, info)));
+  }
   const cmd = (Array.isArray(info.commands) ? info.commands : []).find((c) => c.name === '/neu');
   const folders = cmd && cmd.options ? cmd.options[0] : ['.'];
-  $('new-session-folders').replaceChildren(...folders.map((f) => {
-    const o = document.createElement('option');
-    o.value = f;
-    return o;
-  }));
+  const folderEl = $('new-session-folders');
+  const foldersKey = JSON.stringify(folders);
+  if (folderEl.dataset.key !== foldersKey) {
+    folderEl.dataset.key = foldersKey;
+    folderEl.replaceChildren(...folders.map((f) => {
+      const o = document.createElement('option');
+      o.value = f;
+      return o;
+    }));
+  }
 }
 
 const quoteArg = (v) => (/^[^\s"'\\]+$/.test(v) ? v : `"${v.replace(/(["\\])/g, '\\$1')}"`);
