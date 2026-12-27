@@ -15,8 +15,8 @@ use Throwable;
 final class Agents
 {
     public const KEEP_DAYS = 7;            // getrennte Instanzen werden danach gelöscht
-    private const AGENT_KINDS = ['out', 'prompt', 'question', 'answered', 'state', 'notice', 'activity', 'switched', 'image', 'video', 'files', 'file', 'download', 'deleted', 'uploaded', 'clear'];
-    private const COMMAND_KINDS = ['prompt', 'answer', 'interrupt', 'image', 'files', 'file', 'download', 'delete', 'upload'];
+    private const AGENT_KINDS = ['out', 'prompt', 'question', 'answered', 'state', 'notice', 'activity', 'switched', 'image', 'video', 'files', 'file', 'download', 'deleted', 'uploaded', 'clear', 'done', 'restored', 'step', 'result', 'models'];
+    private const COMMAND_KINDS = ['prompt', 'answer', 'interrupt', 'image', 'files', 'file', 'download', 'delete', 'upload', 'restore', 'unqueue', 'favorite', 'models'];
     // Wie lange eine Abfrage auf Neues wartet. Jede wartende Abfrage belegt einen PHP-Thread; hat der
     // Container nur wenige (FrankenPHP: 2 je CPU), stehen alle anderen Anfragen sonst Sekunden an.
     // Standard 0: sofort antworten, die Clients fragen nach retryMs() wieder. Mit genug Threads
@@ -65,6 +65,7 @@ final class Agents
         return max(0.0, min(25.0, (float) (Relay::env('RELAY_WAIT_SECONDS', '0') ?: 0)));
     }
     private const ONLINE_SECONDS = 60;     // ohne Lebenszeichen gilt eine Instanz als getrennt
+    private const COMMAND_SECONDS = 300;   // so lange wartet ein Befehl auf eine unterbrochene Verbindung
     private const KEEP_EVENTS = 20000;     // Ereignisse je Instanz, ältere fallen weg
     private const OLDER_LIMIT = 300;       // so viele Ereignisse liefert "älter laden" je Seite
     private const MAX_AGENTS_PER_DEVICE = 20;
@@ -103,10 +104,29 @@ final class Agents
     }
 
     /** Instanz des Geräts, sonst 404 (auch bei fremden ids). */
-    private static function ownAgent(array $device, string $id): void
+    private static function ownAgent(array $device, string $id): array
     {
-        if (Relay::one('SELECT 1 FROM agents WHERE id = ? AND device_id = ?', [$id, $device['id']]) === null) {
-            throw new HttpError('Instanz unbekannt', 404);
+        return Relay::one('SELECT * FROM agents WHERE id = ? AND device_id = ?', [$id, $device['id']])
+            ?? throw new HttpError('Instanz unbekannt', 404);
+    }
+
+    /**
+     * Nicht abgeholte Befehle, die älter sind als $before, verfallen: Ein Auftrag soll nicht Stunden nach
+     * einem Absturz loslaufen. Der Verlauf nennt die Anweisungen, damit nichts still verschwindet.
+     */
+    private static function expireCommands(string $id, int $before): void
+    {
+        $rows = Relay::all('SELECT id, kind, data FROM commands WHERE agent_id = ? AND delivered_at IS NULL AND created_at < ? ORDER BY id',
+            [$id, $before]);
+        foreach ($rows as $r) {
+            if (Relay::exec('UPDATE commands SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL', [time(), $r['id']]) !== 1
+                || $r['kind'] !== 'prompt') {
+                continue;
+            }
+            $text = Relay::text(json_decode((string) $r['data'], true)['text'] ?? '', 300);
+            Relay::exec('INSERT INTO events (agent_id, created_at, kind, data) VALUES (?, ?, ?, ?)', [$id, time(), 'notice',
+                json_encode(['text' => 'Nicht zugestellt, miniCode war nicht erreichbar: „' . $text . '“', 'cmd' => (int) $r['id']],
+                    JSON_UNESCAPED_UNICODE)]);
         }
     }
 
@@ -122,7 +142,7 @@ final class Agents
         $device = self::device();
         $b = Relay::body();
         $id = self::agentId($b['id'] ?? null);
-        $existing = Relay::one('SELECT device_id FROM agents WHERE id = ?', [$id]);
+        $existing = Relay::one('SELECT device_id, pid FROM agents WHERE id = ?', [$id]);
         if ($existing !== null && (int) $existing['device_id'] !== (int) $device['id']) {
             throw new HttpError('Instanz gehört zu einem anderen Gerät', 403);
         }
@@ -154,6 +174,11 @@ final class Agents
         if (random_int(1, 10) === 1) {
             Relay::cleanup();
         }
+        // Anderer Prozess als zuletzt (Absturz, neu gestartet): was noch wartet, galt dem alten. Beim
+        // Selbst-Update bleibt die Prozessnummer gleich.
+        if ($existing !== null && is_int($b['pid'] ?? null) && (int) $existing['pid'] !== $b['pid']) {
+            self::expireCommands($id, $now + 1);
+        }
         // Gleiche Instanz nach einem Neustart (Selbst-Update): schon zugestellte Befehle nicht erneut
         $after = Relay::one('SELECT MAX(id) AS id FROM commands WHERE agent_id = ? AND delivered_at IS NOT NULL', [$id]);
         Relay::json(['ok' => true, 'after' => (int) ($after['id'] ?? 0)]);
@@ -164,7 +189,7 @@ final class Agents
         $device = self::device();
         $b = Relay::body();
         $id = self::agentId($b['id'] ?? null);
-        self::ownAgent($device, $id);
+        $agent = self::ownAgent($device, $id);
         $events = is_array($b['events'] ?? null) ? array_slice($b['events'], 0, 500) : [];
         $db = Relay::db();
         $now = time();
@@ -197,6 +222,7 @@ final class Agents
                 if ($kind === 'state') {
                     $state->execute([$json, $id]);
                 }
+                Push::onEvent($agent, $kind, $data);
             }
             $db->prepare('UPDATE agents SET last_seen = ? WHERE id = ? AND online = 1')->execute([$now, $id]);
             $db->exec('COMMIT');
@@ -222,8 +248,10 @@ final class Agents
         $after = max(0, (int) ($_GET['after'] ?? 0));
         self::ownAgent($device, $id);
         self::touch($id);
+        self::expireCommands($id, time() - self::COMMAND_SECONDS);
         $db = Relay::db();
-        $stmt = $db->prepare('SELECT id, kind, data FROM commands WHERE agent_id = ? AND id > ? ORDER BY id LIMIT 50');
+        $stmt = $db->prepare('SELECT id, kind, data FROM commands WHERE agent_id = ? AND id > ?
+                              AND created_at >= ? ORDER BY id LIMIT 50');
         $waitSecs = self::waitSeconds();
         $agentSlot = null;
         $deviceSlot = null;
@@ -241,7 +269,7 @@ final class Agents
             $end = microtime(true) + $waitSecs;
             $touched = time();
             do {
-                $stmt->execute([$id, $after]);
+                $stmt->execute([$id, $after, time() - self::COMMAND_SECONDS]);
                 $rows = $stmt->fetchAll();
                 if ($rows) {
                     $ids = array_column($rows, 'id');
@@ -263,6 +291,7 @@ final class Agents
             } while (microtime(true) < $end && !connection_aborted());
             self::touch($id);
             Relay::json(['commands' => [], 'retry' => $waitSecs > 0.0 ? 0 : self::retryMs()]);
+            Push::dispatch((int) $device['user_id']);
         } finally {
             Relay::releaseSlot($deviceSlot);
             Relay::releaseSlot($agentSlot);
@@ -426,6 +455,9 @@ final class Agents
         $before = max(0, (int) ($_GET['before'] ?? 0));
         $wait = ($_GET['wait'] ?? '') === '1' && $before === 0;
         self::userAgent($user, $id);
+        if ($before === 0) {  // wird gerade angesehen: keine Benachrichtigung nötig
+            Relay::exec('UPDATE agents SET watched_at = ? WHERE id = ? AND watched_at < ?', [time(), $id, time() - 4]);
+        }
         $load = static function () use ($id, $after, $before): array {
             if ($before > 0) {  // ältere Ereignisse vor dieser id: "älter laden"
                 return Relay::all('SELECT * FROM (SELECT id, created_at, kind, data FROM events
@@ -474,6 +506,30 @@ final class Agents
         }
     }
 
+    /** Hochgeladene Dateien des Nutzers zu ihren ids. @return list<array{id: string, name: string, size: int}> */
+    private static function files(array $user, mixed $list, int $max): array
+    {
+        $out = [];
+        foreach (is_array($list) ? array_slice($list, 0, $max) : [] as $f) {
+            $id = is_array($f) && is_string($f['id'] ?? null) ? $f['id'] : '';
+            if (!preg_match('/^[a-f0-9]{32}$/', $id)) {
+                throw new HttpError('Ungültige Datei', 400);
+            }
+            $row = Relay::one('SELECT id, name, size FROM uploads WHERE id = ? AND user_id = ?', [$id, $user['id']])
+                ?? throw new HttpError('Datei nicht (mehr) vorhanden', 400);
+            $out[] = ['id' => (string) $row['id'], 'name' => (string) $row['name'], 'size' => (int) $row['size']];
+        }
+        return $out;
+    }
+
+    /** Oberfläche geht in den Hintergrund: ab jetzt wieder benachrichtigen. */
+    public static function away(): void
+    {
+        $user = Auth::require(true);
+        Relay::exec('UPDATE agents SET watched_at = 0 WHERE user_id = ?', [$user['id']]);
+        Relay::json(['ok' => true]);
+    }
+
     public static function command(): void
     {
         $user = Auth::require(true);
@@ -501,7 +557,7 @@ final class Agents
             }
             $data['req'] = $req;
         }
-        if ($kind === 'files' || $kind === 'file' || $kind === 'download' || $kind === 'delete') {
+        if ($kind === 'files' || $kind === 'file' || $kind === 'download' || $kind === 'delete' || $kind === 'restore' || $kind === 'models') {
             // Dateibrowser im Web-UI: miniCode antwortet mit "files" (Ordnerliste), "file" (Text),
             // "download" (Datei ans Relay) oder "deleted" (Datei gelöscht)
             $data['text'] = Relay::text($b['text'] ?? '', 1000);
@@ -511,6 +567,12 @@ final class Agents
             }
             $data['req'] = $req;
         }
+        if ($kind === 'unqueue' && !preg_match('/^\d{1,18}$/', $data['text'])) {
+            throw new HttpError('Ungültige Anfrage', 400);
+        }
+        if ($kind === 'favorite' && !preg_match('~^[^\s]{1,200}$~u', $data['text'])) {
+            throw new HttpError('Ungültige Anfrage', 400);
+        }
         if ($kind === 'upload') {
             // Datei(en) aus dem Web-UI in einen Ordner legen: miniCode lädt sie vom Relay und schreibt sie
             // dorthin; Antwort ist das Ereignis "uploaded"
@@ -519,21 +581,9 @@ final class Agents
             if (!preg_match('/^[a-f0-9]{16,32}$/', $req)) {
                 throw new HttpError('Ungültige Dateianfrage', 400);
             }
-            $list = is_array($b['files'] ?? null) ? array_slice($b['files'], 0, 20) : [];
-            if (!$list) {
+            $files = self::files($user, $b['files'] ?? null, 20);
+            if (!$files) {
                 throw new HttpError('Keine Datei erhalten', 400);
-            }
-            $files = [];
-            foreach ($list as $f) {
-                $fid = is_array($f) && is_string($f['id'] ?? null) ? $f['id'] : '';
-                if (!preg_match('/^[a-f0-9]{32}$/', $fid)) {
-                    throw new HttpError('Ungültige Datei', 400);
-                }
-                $row = Relay::one('SELECT id, name, size FROM uploads WHERE id = ? AND user_id = ?', [$fid, $user['id']]);
-                if ($row === null) {
-                    throw new HttpError('Datei nicht (mehr) vorhanden', 400);
-                }
-                $files[] = ['id' => (string) $row['id'], 'name' => (string) $row['name'], 'size' => (int) $row['size']];
             }
             $data['req'] = $req;
             $data['files'] = $files;
@@ -543,8 +593,22 @@ final class Agents
             if ($images) {
                 $data['images'] = $images;
             }
-            if (trim($data['text']) === '' && !$images) {
+            $files = self::files($user, $b['files'] ?? null, Uploads::MAX_PER_PROMPT);
+            if ($files) {
+                $data['files'] = $files;
+            }
+            if (trim($data['text']) === '' && !$images && !$files) {
                 throw new HttpError('Leere Anweisung', 400);
+            }
+            $edit = $b['edit'] ?? null;
+            if ($edit !== null && $images) {
+                // Bild bearbeiten: Modell nur für diese Anweisung, leer = Frage ans Chat-Modell
+                $model = is_array($edit) && is_string($edit['model'] ?? null) ? trim($edit['model']) : null;
+                if ($model === null || !preg_match('~^([A-Za-z0-9][A-Za-z0-9._/-]{0,99})?$~', $model)
+                    || ($model !== '' && trim($data['text']) === '')) {
+                    throw new HttpError('Ungültige Bildanfrage', 400);
+                }
+                $data['edit'] = ['model' => $model];
             }
             $video = $b['video'] ?? null;
             if ($video !== null) {

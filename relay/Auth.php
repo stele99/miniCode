@@ -304,6 +304,7 @@ final class Auth
         if ($status === 'blocked') {  // gesperrt: sofort abmelden, Geräte und Instanzen trennen
             Relay::exec('DELETE FROM sessions WHERE user_id = ?', [$user['id']]);
             Relay::exec('DELETE FROM devices WHERE user_id = ?', [$user['id']]);
+            Relay::exec('DELETE FROM push_subs WHERE user_id = ?', [$user['id']]);
         }
         Relay::json(['ok' => true]);
     }

@@ -16,7 +16,8 @@ const state = {
   md: null,            // laufender Markdown-Block des Modells: {node, src}
   activity: [],        // was in miniCode gerade läuft: [{text, start (ms)}]
   attachments: [],     // Bilder für die nächste Anweisung: {file, url, status, id, name, error}
-  videoOn: false,      // "Video erzeugen" im Composer aktiv (Bild zu Video)
+  mode: 'chat',        // was mit angehängten Bildern passiert: chat | edit | video, gilt für eine Anweisung
+  aspectFor: null,     // Bild, zu dem videoAspect passt (neues Bild: Format neu vorschlagen)
   videoSeconds: 0,     // gewählte Länge in Sekunden (muss das Modell erlauben)
   videoAspect: '16:9', // Format fürs Video: 1:1 | 16:9 | 9:16
   imageWaits: {},      // angeforderte Bilder aus dem Verlauf: req -> resolve
@@ -25,11 +26,68 @@ const state = {
   firstId: 0,          // älteste geladene Ereignis-id
   more: false,         // gibt es noch ältere Ereignisse?
   olderBusy: false,
+  sent: [],            // geschickt, aber noch nicht im Verlauf: {id, text, images, at}
+  stash: {},           // Anhänge der anderen Instanzen: id -> attachments
+  steps: {},           // Arbeitsschritte (Tool-Aufrufe): id -> Zeile im Verlauf
+  group: null,         // Block, in den weitere Schritte kommen
+  day: '',             // Tag der letzten Anweisung (für die Trenner)
+  modelWaits: {},      // Modellsuche: req -> resolve
+  devices: null,       // Zahl der verknüpften Geräte (für die Startanleitung)
 };
 const MAX_LOG_NODES = 1500;
 const MAX_EVENTS = 3000;   // Ereignisse im Speicher (der Verlauf im DOM ist zusätzlich begrenzt)
 
 class AuthError extends Error {}
+
+// ------------------------------------------------------------------ Meldungen und Dialoge
+
+/** Kurze Meldung oben; mit action {label, run} auch ein Knopf dazu. */
+function toast(message, { ok = false, action = null, ms = 6000 } = {}) {
+  const el = document.createElement('div');
+  el.className = 'toast' + (ok ? ' ok' : '');
+  const span = document.createElement('span');
+  span.textContent = message;
+  el.append(span);
+  const close = () => el.remove();
+  if (action) el.append(button(action.label, '', () => { close(); action.run(); }));
+  el.append(iconButton(ICON.del, 'Meldung schließen', '', close));
+  $('toasts').append(el);
+  while ($('toasts').children.length > 3) $('toasts').firstChild.remove();
+  setTimeout(close, ms);
+}
+
+let dialogDone = null;
+/** Rückfrage im eigenen Dialog. Liefert true/false, mit value (Eingabefeld) den Text oder null. */
+function dialog({ title, message = '', ok = 'OK', cancel = 'Abbrechen', danger = false, value }) {
+  if (dialogDone) dialogDone(false);
+  const box = $('dialog');
+  const input = $('dialog-input');
+  const asks = value !== undefined;
+  $('dialog-title').textContent = title;
+  $('dialog-text').textContent = message;
+  $('dialog-text').hidden = !message;
+  input.hidden = !asks;
+  input.value = asks ? value : '';
+  $('dialog-ok').textContent = ok;
+  $('dialog-cancel').textContent = cancel;
+  $('dialog-ok').className = danger ? 'danger' : 'ok';
+  return new Promise((resolve) => {
+    dialogDone = (yes) => {
+      dialogDone = null;
+      if (box.open) box.close();
+      resolve(asks ? (yes ? input.value : null) : yes);
+    };
+    box.showModal();
+    if (asks) input.select();
+    else if (danger) $('dialog-cancel').focus();   // Enter löst nichts Gefährliches aus
+    else $('dialog-ok').focus();
+  });
+}
+const dialogOpen = () => $('dialog').open;
+$('dialog-form').addEventListener('submit', (ev) => { ev.preventDefault(); if (dialogDone) dialogDone(true); });
+$('dialog-cancel').addEventListener('click', () => { if (dialogDone) dialogDone(false); });
+$('dialog').addEventListener('cancel', (ev) => { ev.preventDefault(); if (dialogDone) dialogDone(false); });
+$('dialog').addEventListener('click', (ev) => { if (ev.target === $('dialog') && dialogDone) dialogDone(false); });
 
 async function api(method, path, body, signal) {
   const isForm = body instanceof FormData;
@@ -64,6 +122,7 @@ function handleError(e) {
   return false;
 }
 
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ------------------------------------------------------------------ Anmeldung
@@ -75,12 +134,22 @@ if (linkCode) {
   history.replaceState(null, '', location.pathname);
 }
 
+// Antippen einer Benachrichtigung öffnet die Session, um die es geht
+const linkAgent = (location.hash.match(/agent=([a-f0-9]{32})/) || [])[1];
+if (linkAgent) {
+  state.agent = linkAgent;
+  history.replaceState(null, '', location.pathname);
+}
+
 async function logout() {
+  await pushOff().catch(() => { /* Abmelden geht trotzdem */ });
   try { await api('POST', '/logout', {}); } catch (_) { /* egal */ }
   stopPolling();
   boot();
 }
-$('logout').addEventListener('click', () => { if (confirm('Abmelden?')) logout(); });
+$('logout').addEventListener('click', async () => {
+  if (await dialog({ title: 'Abmelden?', message: 'miniCode läuft auf deinem Rechner weiter.', ok: 'Abmelden' })) logout();
+});
 $('pending-logout').addEventListener('click', logout);
 
 let bootRetry = null;
@@ -132,6 +201,7 @@ async function boot() {
   $('menu-dot').hidden = !(u.is_admin && u.pending_users > 0);
   $('admin').hidden = !u.is_admin;
   setupDictation();
+  setupPush();
   start();
   const code = sessionStorage.getItem('mc-pair');
   if (code) {
@@ -147,7 +217,9 @@ async function boot() {
 function agentLabel(a) {
   const dir = a.cwd.split('/').filter(Boolean).pop() || a.cwd || '/';
   const name = (a.state && a.state.name) || dir;
-  return `${name} · ${a.host}${a.online ? '' : ' (getrennt)'}`;
+  // Rechnername nur, wenn es mehrere gibt: am Handy ist der Platz knapp
+  const hosts = new Set(state.agents.map((x) => x.host));
+  return `${name}${hosts.size > 1 ? ` · ${a.host}` : ''}${a.online ? '' : ' (getrennt)'}`;
 }
 
 async function loadAgents() {
@@ -163,14 +235,20 @@ async function loadAgents() {
     selectAgent(first ? first.id : '');
   } else if (!current.online) {
     // Abgemeldete Sitzung nicht festhalten: ist genau eine Instanz online (z.B. nach CLI-Neustart
-    // oder -Resume mit neuer Instanz-ID), automatisch dorthin wechseln
+    // oder -Resume mit neuer Instanz-ID), automatisch dorthin wechseln. Nie, solange hier etwas
+    // Angefangenes steht: es ginge sonst an ein anderes Projekt.
     const online = state.agents.filter((a) => a.online);
-    if (online.length === 1) selectAgent(online[0].id);
+    if (online.length === 1 && !unfinished()) selectAgent(online[0].id);
   }
   const sel = $('agent');
   // Pausierte Sessions (abgemeldet) erscheinen in der Session-Liste im Menü, nicht hier
   const shown = state.agents.filter((a) => a.online || a.id === state.agent);
-  sel.replaceChildren(...(shown.length ? shown : state.agents.slice(0, 1)).map((a) => {
+  const rows = shown.length ? shown : state.agents.slice(0, 1);
+  renderWelcome();
+  const key = JSON.stringify([state.agent, rows.map((a) => [a.id, agentLabel(a)])]);
+  if (sel.dataset.key === key) return;   // eine offene Auswahl nicht alle 10 s neu aufbauen
+  sel.dataset.key = key;
+  sel.replaceChildren(...rows.map((a) => {
     const o = document.createElement('option');
     o.value = a.id;
     o.textContent = agentLabel(a);
@@ -179,26 +257,74 @@ async function loadAgents() {
   }));
   if (!state.agents.length) {
     const o = document.createElement('option');
-    o.textContent = 'keine miniCode-Instanz';
+    o.textContent = 'nicht verbunden';
     sel.append(o);
     setBadge('', '');
-    $('status').textContent = 'Verknüpfe miniCode über das Menü (☰) und starte es mit --remote.';
+    $('status').textContent = '';
   }
 }
 
 $('agent').addEventListener('change', (ev) => selectAgent(ev.target.value));
 
+/** Ohne Instanz: Anleitung statt eines leeren Verlaufs mit Eingabefeld. */
+async function renderWelcome() {
+  const none = !state.agents.length;
+  $('welcome').hidden = !none;
+  $('log').hidden = none;
+  $('empty').classList.toggle('off', none);
+  $('send').hidden = none;
+  if (!none) return;
+  if (state.devices === null) {
+    try { state.devices = (await api('GET', '/devices')).devices.length; } catch (e) { handleError(e); return; }
+  }
+  const linked = state.devices > 0;
+  $('welcome-title').textContent = linked ? 'miniCode starten' : 'miniCode verbinden';
+  $('welcome-install').hidden = $('welcome-setup').hidden = linked;
+  $('welcome-start').hidden = !linked;
+  $('welcome-pair').textContent = linked ? 'Weiteres Gerät verknüpfen' : 'Code eingeben';
+}
+$('welcome-pair').addEventListener('click', () => { openMenu(); $('pair-code').focus(); });
+
+// ------------------------------------------------------------------ Entwürfe
+
+// Angefangener Text gehört zu seiner Session: beim Wechsel bleibt er dort liegen
+const drafts = (() => {
+  try { return JSON.parse(localStorage.getItem('mc-drafts')) || {}; } catch (_) { return {}; }
+})();
+function saveDraft(id, value) {
+  if (!id || (drafts[id] || '') === value) return;
+  delete drafts[id];
+  if (value) drafts[id] = value;
+  const ids = Object.keys(drafts);
+  if (ids.length > 30) delete drafts[ids[0]];
+  try { localStorage.setItem('mc-drafts', JSON.stringify(drafts)); } catch (_) { /* voll: nur im Speicher */ }
+}
+function unfinished() {
+  return !!(text.value.trim() || state.attachments.length || dict.active || state.sent.length);
+}
+
 function selectAgent(id) {
   if (id === state.agent && state.poll) return;
+  if (id !== state.agent) {
+    if (dict.active) dict.active.stop();
+    state.stash[state.agent] = state.attachments;
+    state.attachments = state.stash[id] || [];
+    delete state.stash[id];
+    text.value = drafts[id] || (state.agent ? '' : text.value);
+    state.sent = [];
+    state.mode = 'chat';
+  }
   state.agent = id;
   localStorage.setItem('mc-agent', id);
   stopPolling();
   Object.assign(state, { after: 0, info: null, question: null, outNode: null, md: null, asked: {}, online: true,
-    activity: [], events: [], firstId: 0, more: false, olderBusy: false });
+    activity: [], steps: {}, group: null, day: '', events: [], firstId: 0, more: false, olderBusy: false });
   $('log').replaceChildren();
-  renderQuestion();
+  renderQuestion(true);
   renderActivity();
-  updateSend();
+  renderQueue();
+  renderAttachments();
+  resize();
   renderOlder();
   filesForget();
   if (id) pollEvents();
@@ -235,7 +361,7 @@ async function pollEvents() {
           state.firstId = 0;
           state.more = false;
         }
-        if (ev.kind !== 'file' && ev.kind !== 'files') state.events.push(ev);  // nur kurzlebig für den Dateibrowser
+        if (!['file', 'files', 'models'].includes(ev.kind)) state.events.push(ev);  // nur kurzlebig für den Dateibrowser
         apply(ev);
       }
       if (state.events.length > MAX_EVENTS) {
@@ -246,6 +372,8 @@ async function pollEvents() {
       if (!state.firstId && state.events.length) state.firstId = state.events[0].id;
       if (initial) {
         state.more = !!data.more;
+        // maßgeblich ist der Zustand der Instanz, nicht das letzte Ereignis im geladenen Ausschnitt
+        state.question = (data.agent.state && data.agent.state.question) || null;
       }
       updateAgent(data.agent);
       if (initial && data.events.length) scrollDown(true);
@@ -279,15 +407,17 @@ function renderOlder() {
 
 /** Baut den Verlauf aus state.events neu auf (nachdem ältere Ereignisse dazugekommen sind). */
 function rebuildLog() {
+  const current = state.question;
   $('log').replaceChildren();
-  Object.assign(state, { question: null, asked: {}, activity: [], outNode: null, md: null, outTool: undefined });
+  Object.assign(state, { question: null, asked: {}, activity: [], outNode: null, md: null, outTool: undefined, steps: {}, group: null, day: '' });
   state.replaying = true;
   try {
     for (const ev of state.events) apply(ev);
   } finally {
     state.replaying = false;
   }
-  renderQuestion();
+  if (current) state.question = current;
+  renderQuestion(true);
   renderActivity();
 }
 
@@ -310,13 +440,23 @@ async function loadOlder() {
     state.more = !!data.more;
     renderOlder();
   } catch (e) {
-    if (!handleError(e)) alert(e.message);
+    if (!handleError(e)) toast(e.message);
   } finally {
     state.olderBusy = false;
     $('older').disabled = false;
   }
 }
 $('older').addEventListener('click', loadOlder);
+
+// Bilder und Videos bekommen ihre Höhe erst beim Laden: am Ende bleiben, wenn man dort war
+let atEnd = true;
+$('log').addEventListener('scroll', () => {
+  atEnd = nearBottom();
+  $('to-end').hidden = atEnd;
+  if (atEnd) $('to-end').classList.remove('new');
+}, { passive: true });
+$('to-end').addEventListener('click', () => $('log').scrollTo({ top: $('log').scrollHeight, behavior: calm ? 'auto' : 'smooth' }));
+for (const type of ['load', 'loadedmetadata']) $('log').addEventListener(type, () => { if (atEnd) scrollDown(true); }, true);
 
 function nearBottom() {
   const log = $('log');
@@ -331,7 +471,9 @@ function scrollDown(force) {
 function append(node) {
   const log = $('log');
   const stick = nearBottom();
+  if (!node.classList.contains('steps')) closeSteps();
   log.append(node);
+  if (!stick) $('to-end').classList.add('new');
   while (log.childNodes.length > MAX_LOG_NODES) log.firstChild.remove();
   if (stick) log.scrollTop = log.scrollHeight;
 }
@@ -345,10 +487,165 @@ function line(cls, text) {
   append(div);
 }
 
+const clock = (at) => new Date(at * 1000).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+
+/** Trenner, wenn seit der letzten Anweisung ein neuer Tag begonnen hat. */
+function dayLine(at) {
+  if (!at) return;
+  const d = new Date(at * 1000);
+  const key = d.toDateString();
+  if (key === state.day) return;
+  state.day = key;
+  const days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(d).setHours(0, 0, 0, 0)) / 86400000);
+  line('day', days === 0 ? 'Heute' : days === 1 ? 'Gestern'
+    : d.toLocaleDateString('de-DE', { weekday: 'long', day: 'numeric', month: 'long' }));
+}
+
+/** Knopf, der Text in die Zwischenablage legt und das kurz anzeigt. */
+function copyButton(get, label = 'Kopieren') {
+  const b = iconButton(ICON.copy, label, 'copy', async () => {
+    try {
+      await navigator.clipboard.writeText(get());
+      b.innerHTML = ICON.check;   // festes SVG
+      setTimeout(() => { b.innerHTML = ICON.copy; }, 1500);
+    } catch (_) { toast('Kopieren erlaubt der Browser hier nicht.'); }
+  });
+  return b;
+}
+
+/** Ende eines Zugs: Antwort kopieren, Dauer und Uhrzeit; nach einem Abbruch „Weiter“. */
+function turnFoot(d, at) {
+  for (const s of Object.values(state.steps)) endStep(s, null);
+  closeSteps();
+  const answers = [...$('log').children];
+  const last = answers.reverse().find((n) => n.classList.contains('md') || n.classList.contains('prompt'));
+  const foot = document.createElement('div');
+  foot.className = 'msg-foot';
+  if (last && last._src) foot.append(copyButton(() => last._src.trim(), 'Antwort kopieren'));
+  const info = document.createElement('span');
+  info.textContent = [d.secs ? duration(d.secs) : '', at ? clock(at) : ''].filter(Boolean).join(' · ');
+  foot.append(info);
+  if (d.ok === false) foot.append(button('Weiter', '', async (ev) => { ev.target.disabled = true; await sendLine('weiter'); }));
+  state.outNode = null;
+  state.md = null;
+  append(foot);
+}
+
+const duration = (s) => (s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${Math.floor(s / 3600)} h ${Math.floor(s / 60) % 60} min`);
+
+// ------------------------------------------------------------------ Arbeitsschritte (Tool-Aufrufe)
+
+const TOOLS = { bash: 'Befehl', view_image: 'Bild ansehen', bild: 'Bild bearbeiten', video: 'Video' };
+
+/** Ein Aufruf wird eine Zeile, die Befehl und Ausgabe aufklappt; aufeinanderfolgende bilden einen Block. */
+function startStep(d, at) {
+  if (state.steps[d.id]) return;
+  if (!state.group) {
+    const box = document.createElement('div');
+    box.className = 'steps';
+    const head = button('', 'steps-head', () => box.classList.toggle('folded'));
+    head.hidden = true;
+    const rows = document.createElement('div');
+    rows.className = 'steps-rows';
+    box.append(head, rows);
+    state.group = { box, head, rows, count: 0, bad: 0 };
+    state.outNode = null;
+    state.md = null;
+    append(box);
+  }
+  const g = state.group;
+  const stick = nearBottom();
+  const row = document.createElement('div');
+  row.className = 'step run' + (d.sub ? ' sub' : '');
+  const head = button('', 'step-head', () => {
+    if (getSelection && String(getSelection())) return;
+    const open = row.classList.toggle('open');
+    head.setAttribute('aria-expanded', String(open));
+    if (open) fillStep(s);
+  });
+  head.setAttribute('aria-expanded', 'false');
+  const icon = document.createElement('span');
+  icon.className = 'step-icon';
+  const name = document.createElement('b');
+  const tool = String(d.tool || '');
+  name.textContent = (d.sub ? `${d.sub} · ` : '') + (TOOLS[tool] || tool.replace(/^bash/, 'Befehl').replace(/^subagent/, 'Subagent').replace(/^memory/, 'Gedächtnis'));
+  const cmd = document.createElement('code');
+  cmd.textContent = String(d.text || '').split('\n').find((l) => l.trim()) || '';
+  const time = document.createElement('span');
+  time.className = 'step-time';
+  head.append(icon, name, cmd, time);
+  const body = document.createElement('div');
+  body.className = 'step-body';
+  row.append(head, body);
+  g.rows.append(row);
+  g.count++;
+  const s = { row, body, time, icon, group: g, at, text: String(d.text || ''), out: '', note: '', done: false };
+  state.steps[d.id] = s;
+  if (d.done) endStep(s, {});
+  stepsHead(g);
+  if (stick) scrollDown(true);
+}
+
+/** d: Ergebnis; null = Zug zu Ende, ohne dass eines kam. */
+function endStep(s, d, at) {
+  if (!s || s.done) return;
+  s.done = true;
+  const bad = !!(d && d.bad);
+  s.out = d ? String(d.text || '') : '';
+  s.note = d ? String(d.note || '') : '';
+  s.row.classList.remove('run');
+  s.row.classList.add(bad ? 'bad' : 'ok');
+  s.icon.innerHTML = bad ? ICON.del : ICON.check;   // feste SVGs
+  const secs = d && at && s.at ? at - s.at : 0;
+  s.time.textContent = [s.note, secs >= 2 ? duration(secs) : ''].filter(Boolean).join(' · ');
+  if (bad) s.group.bad++;
+  if (s.row.classList.contains('open')) fillStep(s);
+  stepsHead(s.group);
+}
+
+function fillStep(s) {
+  const part = (label, value) => {
+    const box = document.createElement('div');
+    box.className = 'step-part';
+    const pre = document.createElement('pre');
+    pre.append(...(value.length <= LINKIFY_MAX ? imageFragments(value) : [value]));
+    const bar = document.createElement('div');
+    bar.className = 'step-label';
+    bar.append(label, copyButton(() => value));
+    box.append(bar, pre);
+    return box;
+  };
+  const parts = [part('Eingabe', s.text)];
+  if (s.out) parts.push(part('Ausgabe', s.out));
+  else if (s.done) {
+    const none = document.createElement('div');
+    none.className = 'step-none';
+    none.textContent = s.note === 'abgelehnt' ? 'Nicht ausgeführt.' : 'Keine Ausgabe.';
+    parts.push(none);
+  }
+  s.body.replaceChildren(...parts);
+}
+
+function stepsHead(g) {
+  g.head.hidden = g.count < 3;
+  g.head.textContent = `${g.count} Schritte${g.bad ? ` · ${g.bad} mit Fehler` : ''}`;
+}
+
+/** Danach kommt etwas anderes: lange Blöcke einklappen, die Antwort ist wichtiger. */
+function closeSteps() {
+  const g = state.group;
+  if (!g) return;
+  state.group = null;
+  if (g.count >= 3) g.box.classList.add('folded');
+}
+
 /** Eigene Anweisung als Blase, mit Vorschau der Bilder (vom Handy) oder ihrem Namen (/bild am Terminal). */
-function promptLine(d) {
+function promptLine(d, at) {
+  dayLine(at);
+  if (/^\/[a-z]/.test(d.text || '')) { line('cmd', d.text); return; }   // Befehl an miniCode, keine Nachricht
   const div = document.createElement('div');
   div.className = 'prompt';
+  if (at) div.title = clock(at);
   const images = Array.isArray(d.images) ? d.images : [];
   if (images.length) {
     const thumbs = document.createElement('div');
@@ -376,10 +673,31 @@ function promptLine(d) {
     }
     div.append(thumbs);
   }
+  for (const f of Array.isArray(d.files) ? d.files : []) {
+    const chip = document.createElement('span');
+    chip.className = 'chip file';
+    chip.textContent = `${f.name} · ${fileSize(f.size)}`;
+    div.append(chip);
+  }
   if (d.text) div.append(d.text);
+  const job = d.video ? `Video · ${d.video.seconds} s · ${d.video.aspect}` : d.edit ? `Bearbeiten · ${d.edit}` : '';
+  const usable = images.filter((im) => /^[a-f0-9]{32}$/.test(im.id || ''));
+  if (job) {
+    const tag = document.createElement('div');
+    tag.className = 'prompt-job';
+    tag.textContent = job;
+    div.append(tag);
+  }
   state.outNode = null;
   state.md = null;
   append(div);
+  const foot = document.createElement('div');
+  foot.className = 'msg-foot right';
+  foot.append(iconButton(ICON.again, 'Noch einmal ins Eingabefeld', '', () => {
+    if (usable.length) useImages(usable, d.video ? 'video' : d.edit ? 'edit' : 'chat', d);
+    else { text.value = d.text || ''; resize(); text.focus(); }
+  }), copyButton(() => d.text || ''));
+  append(foot);
 }
 
 /** Auf iPhone/iPad (auch als App) und Android: nativer Teilen-Dialog statt eines Downloads,
@@ -425,7 +743,7 @@ async function saveUpload(id, name) {
     setTimeout(() => URL.revokeObjectURL(href), 60000);
   } catch (e) {
     if (handleError(e)) return;
-    alert('Speichern fehlgeschlagen: ' + (e.message || e));
+    toast('Speichern fehlgeschlagen: ' + (e.message || e));
   }
 }
 
@@ -471,8 +789,13 @@ function appendResultImage(d) {
   dl.download = d.name || 'bild';
   dl.textContent = 'Herunterladen';
   dl.addEventListener('click', (ev) => { ev.preventDefault(); saveUpload(d.id, d.name || 'bild'); });
+  const actions = document.createElement('div');
+  actions.className = 'result-actions';
+  actions.append(button('Weiter bearbeiten', '', () => useImages([d], 'edit')), button('Als Video', '', () => useImages([d], 'video')),
+    button('Dazu fragen', '', () => useImages([d], 'chat')));
+  img.addEventListener('error', () => { actions.remove(); dl.remove(); img.replaceWith('Bild nicht mehr im Relay, die Datei liegt im Projektordner.'); }, { once: true });
   cap.append(' · ', dl);
-  fig.append(cap);
+  fig.append(cap, actions);
   append(fig);
 }
 
@@ -555,11 +878,37 @@ function linkifyImages(root) {
  *  (ein Pfad kann über zwei Ausgabestücke verteilt ankommen). */
 function appendOutText(node, text) {
   node._raw = (node._raw || '') + text;
-  if (node._raw.length > LINKIFY_MAX || !IMAGE_EXT.test(node._raw)) {
-    node.append(text);
-    return;
+  if (node._raw.length > LINKIFY_MAX) { node.append(text); return; }
+  const shown = node._raw.replace(/^\s*\n/, '').trimEnd().replace(/\n{3,}/g, '\n\n');   // Leerzeilen sind für das Terminal
+  node.hidden = !shown;
+  node.replaceChildren(...imageFragments(shown));
+}
+
+const CODE_FILE = /^(?:\.\/)?((?:[\w.@-]+\/)*[\w.@-]+\.(?:php|jsx?|tsx?|mjs|cjs|py|css|scss|html?|md|json|ya?ml|toml|sql|sh|go|rs|java|kt|cs?|cpp|h|rb|swift|vue|svelte|txt|xml|csv|ini|conf|env|lock|twig))(?::(\d+)(?::\d+)?)?$/;
+
+/** Dateinamen in `Code` öffnen die Datei im Vorschaufenster, mit :Zeile an der Stelle. */
+function linkifyFiles(root) {
+  for (const c of root.querySelectorAll('code')) {
+    const m = c.closest('pre, a') || c.firstElementChild ? null : CODE_FILE.exec(c.textContent);
+    if (!m) continue;
+    c.classList.add('filelink');
+    c.title = 'Datei ansehen';
+    c.tabIndex = 0;
+    c.setAttribute('role', 'button');
+    const open = (ev) => { ev.preventDefault(); openProjectFile(m[1], Number(m[2]) || 0); };
+    c.addEventListener('click', open);
+    c.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' || ev.key === ' ') open(ev); });
   }
-  node.replaceChildren(...imageFragments(node._raw));
+}
+
+async function openProjectFile(path, lineNo) {
+  const base = filesSessionPath();
+  const rel = base ? `${base}/${path}` : path;
+  const agent = state.agent;
+  const res = await filesRequest('file', rel);
+  if (agent !== state.agent) return;
+  if (res.error && !res.binary) { toast(`${path}: ${res.error}`); return; }
+  openFileViewer(res.path || rel, res, lineNo);
 }
 
 const randomHex = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => b.toString(16).padStart(2, '0')).join('');
@@ -596,7 +945,11 @@ async function showAgentImage(path) {
   openLightbox('/api/upload?id=' + d.id, d.path || path);
 }
 $('lightbox').addEventListener('click', () => { $('lightbox').hidden = true; });
-document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') $('lightbox').hidden = true; });
+document.addEventListener('keydown', (ev) => {
+  if (ev.key !== 'Escape' || dialogOpen() || $('lightbox').hidden) return;
+  $('lightbox').hidden = true;
+  ev.stopImmediatePropagation();   // nur das Oberste schließen
+});
 
 function apply(ev) {
   const d = ev.data || {};
@@ -622,18 +975,37 @@ function apply(ev) {
       break;
     }
     case 'prompt':
-      promptLine(d);
+      arrived(d.cmd, d.text);
+      promptLine(d, ev.at);
       break;
     case 'notice':
+      if (d.cmd) arrived(d.cmd);
       line('notice', d.text || '');
       break;
     case 'question':
       state.asked[d.qid] = d;
       state.question = d;
-      renderQuestion();
+      renderQuestion(true);
       break;
+    case 'step':
+      startStep(d, ev.at);
+      break;
+    case 'result':
+      endStep(state.steps[d.id], d, ev.at);
+      break;
+    case 'done':
+      turnFoot(d, ev.at);
+      break;
+    case 'models': {
+      const wait = state.modelWaits[d.req];
+      if (wait) wait(d);
+      break;
+    }
     case 'answered':
-      line('answer', answerLabel(state.asked[d.qid], d));
+      // bei Befehlen steht das Ergebnis schon an ihrer Zeile
+      if (!(['confirm', 'critical'].includes((state.asked[d.qid] || {}).type) && Object.values(state.steps).some((s) => !s.done))) {
+        line('answer', answerLabel(state.asked[d.qid], d));
+      }
       if (state.question && state.question.qid === d.qid) {
         state.question = null;
         renderQuestion();
@@ -661,6 +1033,7 @@ function apply(ev) {
     case 'file':
     case 'download':
     case 'deleted':
+    case 'restored':
     case 'uploaded': {
       const fw = state.fileWaits[d.req];
       if (fw) fw(d);
@@ -673,15 +1046,17 @@ function apply(ev) {
     case 'clear':
       // /clear: Gespräch im Web-UI leeren
       $('log').replaceChildren();
-      Object.assign(state, { outNode: null, md: null, outTool: undefined, asked: {}, question: null, activity: [] });
+      Object.assign(state, { outNode: null, md: null, outTool: undefined, asked: {}, question: null, activity: [], steps: {}, group: null, day: '' });
       renderQuestion();
       renderActivity();
       break;
     case 'state':
       state.info = { ...(state.info || {}), ...d };
-      if (!d.busy) state.activity = [];
-      state.question = d.question || null;
+      // Ein Ereignis kann nur einen Teil des Zustands tragen: Fehlendes heißt „unverändert“
+      if ('busy' in d && !d.busy) state.activity = [];
+      if ('question' in d) state.question = d.question || null;
       renderQuestion();
+      renderQueue();
       renderState();
       break;
     default:
@@ -709,11 +1084,12 @@ function appendMarkdown(chunk) {
   if (!state.md) {
     const node = document.createElement('div');
     node.className = 'md';
-    state.md = { node, src: '', queued: false };
+    state.md = { node, src: '', queued: false, fixed: 0 };
     append(node);
   }
   const md = state.md;
   md.src += chunk;
+  md.node._src = md.src;
   if (md.queued) return;
   md.queued = true;
   requestAnimationFrame(() => {
@@ -724,8 +1100,23 @@ function appendMarkdown(chunk) {
       md.node.textContent = md.src;
     } else {
       try {
-        Markdown.render(md.src.replace(/^\n+/, ''), md.node);
-        linkifyImages(md.node);
+        // Fertige Absätze bleiben stehen, nur der wachsende Rest wird neu gezeichnet: schneller bei
+        // langen Antworten, und markierter Text bleibt markiert
+        const cut = md.fixed + Markdown.settled(md.src.slice(md.fixed));
+        const draw = (src, part) => {
+          Markdown.render(src.replace(/^\n+/, ''), part);
+          linkifyImages(part);
+          linkifyFiles(part);
+        };
+        if (!md.tail) { md.tail = document.createElement('div'); md.tail.className = 'md-part'; md.node.append(md.tail); }
+        if (cut > md.fixed) {
+          draw(md.src.slice(md.fixed, cut), md.tail);
+          md.fixed = cut;
+          md.tail = document.createElement('div');
+          md.tail.className = 'md-part';
+          md.node.append(md.tail);
+        }
+        draw(md.src.slice(md.fixed), md.tail);
       } catch (_) {
         md.node.className = 'out';
         md.node.textContent = md.src;
@@ -737,7 +1128,9 @@ function appendMarkdown(chunk) {
 
 /** Kurze Beschreibung einer beantworteten Rückfrage für den Verlauf. */
 function answerLabel(q, d) {
-  const t = (d.text || '').trim();
+  const raw = (d.text || '').trim();
+  const t = raw.replace(/^nein:\s*/i, '');   // Ablehnung mit Grund
+  if (t !== raw) return `→ abgelehnt: ${t}`;
   const who = d.by === 'terminal' ? ' (Terminal)' : '';
   if (d.by === 'abbruch') return '→ abgebrochen';
   const type = q ? q.type : '';
@@ -764,6 +1157,7 @@ function updateAgent(agent) {
   if (agent.state) state.info = { ...agent.state, ...(state.info || {}) };
   state.online = agent.online;
   renderState();
+  renderQuestion();
 }
 
 function setBadge(text, cls) {
@@ -782,12 +1176,61 @@ async function followSession(id) {
   }
 }
 
+// ------------------------------------------------------------------ Wartende Anweisungen
+
+/** Eine geschickte Anweisung ist im Verlauf angekommen (oder verfallen). */
+function arrived(cmd, value) {
+  const i = state.sent.findIndex((s) => (cmd ? s.id === cmd : s.text === value));
+  if (i >= 0) state.sent.splice(i, 1);
+  renderQueue();
+}
+
+function queueRow(label, value, remove) {
+  const li = document.createElement('li');
+  const b = document.createElement('b');
+  b.textContent = label;
+  const span = document.createElement('span');
+  span.textContent = value;
+  span.title = value;
+  li.append(b, span);
+  if (remove) li.append(iconButton(ICON.del, 'Zurücknehmen', '', remove));
+  return li;
+}
+
+/** Was geschickt ist, aber noch nicht läuft: unterwegs oder in der Warteschlange von miniCode. */
+function renderQueue() {
+  const waiting = state.online && state.info && Array.isArray(state.info.queue) ? state.info.queue : [];
+  const now = Date.now();
+  // ältere miniCode-Versionen melden keine Warteschlange: nach einer Minute nicht mehr anzeigen
+  state.sent = state.sent.filter((s) => waiting.some((w) => w.id === s.id) || now - s.at < 60000);
+  const rows = waiting.map((w) => ['Wartet', w.text || (w.images ? 'Anhang' : ''), w.id]);
+  for (const s of state.sent) if (!waiting.some((w) => w.id === s.id)) rows.push(['Gesendet', s.text || 'Anhang', 0]);
+  const el = $('queue');
+  const key = JSON.stringify(rows);
+  if (el.dataset.key === key) return;
+  el.dataset.key = key;
+  el.hidden = !rows.length;
+  el.replaceChildren(...rows.map(([label, value, id]) => queueRow(label, value, id ? () => unqueue(id) : null)));
+}
+
+async function unqueue(id) {
+  const own = state.sent.find((s) => s.id === id);
+  try {
+    await api('POST', '/command', { agent: state.agent, kind: 'unqueue', text: String(id) });
+  } catch (e) {
+    if (!handleError(e)) toast(e.message);
+    return;
+  }
+  state.sent = state.sent.filter((s) => s.id !== id);
+  if (own && own.text && !text.value.trim()) { text.value = own.text; resize(); }   // zum Ändern zurück ins Feld
+}
+
 async function sendLine(value) {
   try {
     await api('POST', '/command', { agent: state.agent, kind: 'prompt', text: value });
     return true;
   } catch (e) {
-    if (!handleError(e)) alert(e.message);
+    if (!handleError(e)) toast(e.message);
     return false;
   }
 }
@@ -796,6 +1239,7 @@ async function sendLine(value) {
 // ------------------------------------------------------------------ Sessions-Leiste (links)
 
 const wideLayout = matchMedia('(min-width: 900px)');
+const wideFiles = matchMedia('(min-width: 1200px)');   // beide Leisten nur, wenn daneben genug Platz bleibt
 function sideShown() {
   return wideLayout.matches ? !$('app').classList.contains('side-hidden') : $('app').classList.contains('side-open');
 }
@@ -814,9 +1258,13 @@ if (localStorage.getItem('mc-side') === '0') $('app').classList.add('side-hidden
 $('side-open').addEventListener('click', () => toggleSide());
 $('side-close').addEventListener('click', () => toggleSide(false));
 $('side-scrim').addEventListener('click', () => toggleSide(false));
-wideLayout.addEventListener('change', () => $('app').classList.remove('side-open', 'files-open'));
+for (const m of [wideLayout, wideFiles]) m.addEventListener('change', () => $('app').classList.remove('side-open', 'files-open'));
 
 const ICON = {
+  copy: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2.5"/><path d="M15.5 8.5V7a2.5 2.5 0 0 0-2.5-2.5H7A2.5 2.5 0 0 0 4.5 7v6A2.5 2.5 0 0 0 7 15.5h1.5"/></svg>',
+  check: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>',
+  again: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.4-5.7M4 4v5h5"/></svg>',
+  star: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 4 2.5 5.1 5.6.8-4 3.9.9 5.6-5-2.6-5 2.6.9-5.6-4-3.9 5.6-.8z"/></svg>',
   edit: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4z"/><path d="m13.5 6.5 4 4"/></svg>',
   del: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>',
 };
@@ -830,6 +1278,12 @@ function iconButton(svg, label, cls, onClick) {
   b.addEventListener('click', (ev) => { ev.stopPropagation(); onClick(); });
   return b;
 }
+/** Zustand einer anderen Instanz aus der Übersicht: wartet sie auf eine Antwort oder arbeitet sie? */
+function agentMark(id) {
+  const a = (state.agents || []).find((x) => x.id === id && x.online && x.id !== state.agent);
+  return !a || !a.state ? '' : a.state.question ? 'asks' : a.state.busy ? 'works' : '';
+}
+
 function sessionRow(s, info) {
   const li = document.createElement('li');
   li.className = 'sess';
@@ -840,6 +1294,8 @@ function sessionRow(s, info) {
   const main = document.createElement('button');
   main.type = 'button';
   main.className = 'sess-main';
+  const mark = s.active ? '' : agentMark(s.id);
+  if (mark) li.classList.add(mark);
   const dot = document.createElement('span');
   dot.className = 'sess-dot';
   const name = document.createElement('span');
@@ -847,7 +1303,7 @@ function sessionRow(s, info) {
   name.textContent = s.name;
   const meta = document.createElement('span');
   meta.className = 'sess-meta';
-  meta.textContent = [s.path, s.elsewhere ? 'andere Instanz' : s.updated].filter(Boolean).join(' · ');
+  meta.textContent = [mark === 'asks' ? 'wartet auf dich' : mark === 'works' ? 'arbeitet' : '', s.path === './' ? '' : s.path, s.elsewhere ? 'andere Instanz' : s.updated].filter(Boolean).join(' · ');
   main.title = `${s.name}\n${s.path}${s.updated ? `\n${s.updated}` : ''}${s.elsewhere ? '\nIn einer anderen miniCode-Instanz geöffnet' : ''}`;
   main.append(dot, name, meta);
   li.append(main);
@@ -860,7 +1316,7 @@ function sessionRow(s, info) {
   }
   main.addEventListener('click', async () => {
     if (s.active) { closeSideOnPhone(); return; }
-    if (info.busy && !confirm('miniCode arbeitet gerade. Erst nach diesem Zug wechseln?')) return;
+    if (info.busy && !await dialog({ title: 'Nach diesem Zug wechseln?', message: 'miniCode arbeitet gerade und wechselt erst danach.', ok: 'Wechseln' })) return;
     main.disabled = true;
     if (await sendLine(`/sessions @${s.id}`)) closeSideOnPhone();
     main.disabled = false;
@@ -868,12 +1324,14 @@ function sessionRow(s, info) {
   const act = document.createElement('div');
   act.className = 'sess-act';
   act.append(iconButton(ICON.edit, `${s.name} umbenennen`, 'edit', async () => {
-    const n = prompt('Name der Session', s.name);
+    const n = await dialog({ title: 'Name der Session', value: s.name, ok: 'Umbenennen' });
     if (n && n.trim() && n.trim() !== s.name) await sendLine(`/name @${s.id} ${n.trim()}`);
   }));
   if (!s.active) {
     act.append(iconButton(ICON.del, `${s.name} schließen`, 'del', async () => {
-      if (confirm(`„${s.name}“ aus der Liste nehmen? Das Gespräch bleibt im Projektordner gespeichert.`)) {
+      if (await dialog(s.temp
+        ? { title: `„${s.name}“ löschen?`, message: 'Der temporäre Chat und seine Dateien werden gelöscht.', ok: 'Löschen', danger: true }
+        : { title: `„${s.name}“ aus der Liste nehmen?`, message: 'Das Gespräch bleibt im Projektordner gespeichert.', ok: 'Aus der Liste nehmen' })) {
         await sendLine(`/schliessen @${s.id}`);
       }
     }));
@@ -899,13 +1357,20 @@ function renderSessions() {
   // DOM nur bei echter Änderung neu aufbauen: die Statusabfrage kommt im Sekundentakt und ein
   // replaceChildren würde sonst das offene Ordner-Popup (datalist) bei jedem Tick zurücksetzen.
   const listEl = $('sessions');
-  const rowsKey = JSON.stringify([!!info.busy, (list || []).map((s) => [
+  $('new-chat').disabled = $('temp-chat').disabled = !list;
+  $('temp-chat').hidden = !(Array.isArray(info.commands) && info.commands.some((c) => c.name === '/temp'));
+  $('session-filter').hidden = (list || []).length < 8;
+  const find = $('session-filter').hidden ? '' : $('session-filter').value.trim().toLowerCase();
+  const rows = (list || []).filter((s) => !find || `${s.name} ${s.path}`.toLowerCase().includes(find));
+  $('side-dot').hidden = !(state.agents || []).some((a) => agentMark(a.id) === 'asks');
+  const rowsKey = JSON.stringify([!!info.busy, rows.map((s) => [
+    agentMark(s.id),
     s.id, s.name, s.path, s.active, s.updated, s.elsewhere,
     s.elsewhere ? (state.agents || []).some((a) => a.id === s.id && a.online) : null,
   ])]);
   if (listEl.dataset.key !== rowsKey) {
     listEl.dataset.key = rowsKey;
-    listEl.replaceChildren(...(list || []).map((s) => sessionRow(s, info)));
+    listEl.replaceChildren(...rows.map((s) => sessionRow(s, info)));
   }
   const cmd = (Array.isArray(info.commands) ? info.commands : []).find((c) => c.name === '/neu');
   const folders = cmd && cmd.options && Array.isArray(cmd.options[0]) ? cmd.options[0] : ['.'];
@@ -1034,6 +1499,13 @@ window.addEventListener('scroll', (ev) => {
     closeFolderList();
   }
 }, true);
+$('session-filter').addEventListener('input', () => renderSessions());
+async function startChat(command) {
+  if ((state.info || {}).busy && !await dialog({ title: 'Nach diesem Zug beginnen?', message: 'miniCode arbeitet gerade und wechselt erst danach.', ok: 'Neuer Chat' })) return;
+  if (await sendLine(command)) closeSideOnPhone();
+}
+$('new-chat').addEventListener('click', () => startChat(`/neu ${quoteArg(filesSessionPath() || '.')}`));
+$('temp-chat').addEventListener('click', () => startChat('/temp'));
 $('side-new').addEventListener('click', () => showNewSession($('new-session').hidden));
 $('new-session-cancel').addEventListener('click', () => showNewSession(false));
 $('new-session').addEventListener('keydown', (ev) => { if (ev.key === 'Escape') { ev.stopPropagation(); showNewSession(false); } });
@@ -1042,7 +1514,7 @@ $('new-session').addEventListener('submit', async (ev) => {
   closeFolderList();
   const folder = $('new-session-path').value.trim() || '.';
   const name = $('new-session-name').value.trim();
-  if ((state.info || {}).busy && !confirm('miniCode arbeitet gerade. Erst nach diesem Zug ausführen?')) return;
+  if ((state.info || {}).busy && !await dialog({ title: 'Nach diesem Zug anlegen?', message: 'miniCode arbeitet gerade und legt die Session erst danach an.', ok: 'Anlegen' })) return;
   if (await sendLine(`/neu ${quoteArg(folder)}${name ? ' ' + name : ''}`)) {
     showNewSession(false);
     closeSideOnPhone();
@@ -1067,6 +1539,7 @@ const files = {
   viewId: '',        // Upload-id der Vorschau (Video): Herunterladen direkt von dort
   pending: '',       // Datei, deren Anfrage gerade läuft (Spinner in der Zeile)
   uploading: false,  // Dateien werden gerade in den Ordner hochgeladen
+  undo: '',          // Eintrag im Papierkorb von miniCode zu files.note (Rückgängig)
   noteOk: false,     // files.note ist eine Erfolgsmeldung (grün statt rot)
 };
 
@@ -1085,10 +1558,10 @@ function fileSize(n) {
 }
 
 function filesVisible() {
-  return wideLayout.matches ? !$('app').classList.contains('files-hidden') : $('app').classList.contains('files-open');
+  return wideFiles.matches ? !$('app').classList.contains('files-hidden') : $('app').classList.contains('files-open');
 }
 function toggleFiles(show = !filesVisible()) {
-  if (wideLayout.matches) {
+  if (wideFiles.matches) {
     $('app').classList.toggle('files-hidden', !show);
     localStorage.setItem('mc-files', show ? '1' : '0');
   } else {
@@ -1116,6 +1589,7 @@ $('files-upload-input').addEventListener('change', (ev) => {
 function filesSessionPath() {
   const list = state.info && Array.isArray(state.info.sessions) ? state.info.sessions : [];
   const active = list.find((s) => s.active);
+  if (active && active.temp) return '';   // eigener Ordner, dort die oberste Ebene
   const p = active && typeof active.path === 'string' ? active.path : '';
   return p === './' ? '' : p;
 }
@@ -1312,8 +1786,11 @@ function filesDeletable() {
 
 /** Datei nach Rückfrage löschen und die Liste neu laden. */
 async function filesDelete(rel, name) {
-  if (!confirm(`„${rel}“ endgültig löschen?`)) return;
   const agent = state.agent;
+  // mit Papierkorb genügt „Rückgängig“; ältere miniCode-Versionen löschen endgültig
+  if (!(state.info || {}).trash
+    && !await dialog({ title: 'Endgültig löschen?', message: rel, ok: 'Löschen', danger: true })) return;
+  if (agent !== state.agent) return;
   files.note = '';
   files.noteOk = false;
   files.pending = rel;
@@ -1322,7 +1799,24 @@ async function filesDelete(rel, name) {
   if (agent !== state.agent) return;
   files.pending = '';
   if (res.error) { files.note = `${name}: ${res.error}`; renderFiles(); return; }
-  filesLoad();   // Datei ist weg: Liste frisch holen
+  await filesLoad();   // Datei ist weg: Liste frisch holen
+  if (agent !== state.agent) return;
+  files.note = `${name} gelöscht.`;
+  files.noteOk = true;
+  files.undo = res.undo || '';
+  renderFiles();
+}
+
+async function filesRestore() {
+  const agent = state.agent;
+  const token = files.undo;
+  files.undo = '';
+  const res = await filesRequest('restore', token);
+  if (agent !== state.agent) return;
+  await filesLoad();
+  files.note = res.error || `${res.name} wiederhergestellt.`;
+  files.noteOk = !res.error;
+  renderFiles();
 }
 
 /** Datei herunterladen: miniCode lädt sie ans Relay, der Browser holt sie von dort (wie ein Upload). */
@@ -1444,9 +1938,11 @@ function renderFiles() {
     : files.entries.length === 0 ? 'Ordner ist leer.'
     : files.truncated ? `… nur die ersten ${files.entries.length} Einträge`
     : `${files.entries.length} ${files.entries.length === 1 ? 'Eintrag' : 'Einträge'}`);
+  if (files.undo && files.note) status.append(' ', button('Rückgängig', 'link', filesRestore));
+  else files.undo = '';
 }
 
-function openFileViewer(rel, res) {
+function openFileViewer(rel, res, lineNo = 0) {
   files.viewing = rel;
   $('fileview-title').textContent = rel;
   const size = fileSize(res.size);
@@ -1477,7 +1973,7 @@ function openFileViewer(rel, res) {
     frame.setAttribute('sandbox', '');
     frame.setAttribute('referrerpolicy', 'no-referrer');
     body.append(frame);
-  } else if (fileKind(rel.split('/').pop()) === 'md' && typeof Markdown !== 'undefined') {
+  } else if (!lineNo && fileKind(rel.split('/').pop()) === 'md' && typeof Markdown !== 'undefined') {
     const md = document.createElement('div');
     md.className = 'md';
     try {
@@ -1491,11 +1987,20 @@ function openFileViewer(rel, res) {
     }
   } else {   // Textdateien: klassische Code-Ansicht
     const pre = document.createElement('pre');
-    pre.className = 'code';
-    pre.textContent = res.text || '';
+    pre.className = 'code lines';
+    pre.append(...String(res.text || '').replace(/\n$/, '').split('\n').map((l) => {
+      const row = document.createElement('span');
+      row.className = 'ln';
+      Markdown.highlight(l + '\n', rel.split('.').pop(), row);
+      return row;
+    }));
     body.append(pre);
   }
   body.scrollTop = 0;
+  setTimeout(() => {   // erst sichtbar, dann hinscrollen
+    const row = lineNo ? body.querySelectorAll('.ln')[lineNo - 1] : null;
+    if (row) { row.classList.add('mark'); row.scrollIntoView({ block: 'center' }); }
+  });
   $('fileview-note').hidden = !res.truncated;
   $('fileview-note').textContent = res.truncated ? `Die Datei ist größer (${size}) – angezeigt wird nur der Anfang.` : '';
   $('fileview').hidden = false;
@@ -1513,16 +2018,35 @@ $('fileview-download').addEventListener('click', () => {
 });
 renderFiles();
 
+/** Kopfzeile: erst was vom Normalfall abweicht, dann Belegung und Kosten, dann das Modell. */
+function statusLine(info) {
+  const parts = (info.status || '').split('│').map((p) => p.trim()).filter(Boolean);
+  const warn = parts.filter((p) => /^(ohne Rückfrage|Sandbox|Prüfung AUS)/.test(p));
+  const context = parts.find((p) => /Tokens/.test(p)) || '';
+  const short = context.split(' · ').slice(1).join(' · ');   // ohne „42k / 200k Tokens“
+  const model = parts.find((p) => info.model && p.startsWith(info.model)) || info.model || '';
+  return [...warn, wideLayout.matches ? context : short, wideLayout.matches ? model : String(info.model || '').split('/').pop()]
+    .filter(Boolean).join(' · ');
+}
+
+function renderTitle() {
+  const wait = state.online && state.question;
+  document.title = `${wait ? '❗ Rückfrage · ' : state.online && (state.info || {}).busy ? '… ' : ''}miniCode`;
+}
+
 function renderState() {
+  renderTitle();
   const info = state.info || {};
   if (!state.online) setBadge('getrennt', 'bad');
   else if (info.busy) setBadge('arbeitet', 'busy');
   else setBadge('bereit', 'ok');
-  $('status').textContent = info.status || '';
+  $('status').textContent = statusLine(info);
+  $('status').title = info.status || '';
   $('stop').hidden = !(info.busy && state.online);
   $('attach').hidden = !info.images;   // ältere miniCode-Versionen können keine Bilder
-  renderImageChoice();
-  renderVideoChoice();
+  renderMedia();
+  renderModel();
+  renderEmpty();
   renderSessions();
   filesStateSync();
   renderActivity();
@@ -1542,9 +2066,9 @@ function button(text, cls, onClick) {
   return b;
 }
 
-async function answer(text) {
-  const q = state.question;
-  if (!q) return;
+/** Antwort auf die Frage q; ist sie inzwischen (z.B. am Terminal) erledigt, passiert nichts. */
+async function answer(q, text) {
+  if (!state.question || state.question.qid !== q.qid) { toast('Diese Rückfrage ist schon beantwortet.'); return; }
   const box = $('question');
   const controls = box.querySelectorAll('button, input');
   controls.forEach((el) => { el.disabled = true; });
@@ -1557,14 +2081,13 @@ async function answer(text) {
     note.textContent = `${answerLabel(q, { text, by: 'handy' })} · gesendet, wartet auf miniCode …`;
   } catch (e) {
     note.remove();
-    if (!handleError(e)) alert(e.message);
+    if (!handleError(e)) toast(e.message);
     controls.forEach((el) => { el.disabled = false; });
   }
 }
 
 // ------------------------------------------------------------------ Was gerade läuft
 
-const SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
 let activityTimer = null;
 
 /** Zeile über der Eingabe, wie die Statuszeile im Terminal: Spinner, Arbeitsschritte, Sekunden. */
@@ -1579,13 +2102,22 @@ function renderActivity() {
   }
   const draw = () => {
     const now = Date.now();
-    const frame = SPINNER[Math.floor(now / 120) % SPINNER.length];
-    const parts = state.activity.map((a) => `${a.text} ${Math.max(0, Math.floor((now - a.start) / 1000))}s`);
-    el.textContent = `${frame} ${parts.length ? parts.join(' · ') : 'arbeitet …'}`;
+    const secs = (from) => Math.max(0, Math.floor((now - from) / 1000));
+    let shown = 0;
+    for (const s of Object.values(state.steps)) {   // laufende Schritte zählen an ihrer Zeile
+      if (s.done) continue;
+      shown++;
+      if (s.at) s.time.textContent = duration(secs(s.at * 1000));
+    }
+    const parts = state.activity.filter((a) => !(shown && /^(.+: )?(bash|Bild|Video)\b/.test(a.text)))
+      .map((a) => `${a.text.charAt(0).toUpperCase()}${a.text.slice(1)} · ${duration(secs(a.start))}`);
+    el.textContent = state.question ? 'Wartet auf deine Antwort' : parts.length ? parts.join('  ·  ') : shown ? '' : 'Arbeitet …';
+    el.classList.toggle('still', !!state.question);
+    el.hidden = !el.textContent;
   };
-  el.hidden = false;
   draw();
-  if (!activityTimer) activityTimer = setInterval(draw, 120);
+  clearInterval(activityTimer);
+  activityTimer = setInterval(draw, 1000);
 }
 
 /** Stern neben einer Option: setzt/entfernt den Favoriten, die Karte bleibt offen. */
@@ -1600,16 +2132,22 @@ async function toggleStar(q, i, star) {
     star.classList.toggle('on', !on);
     star.textContent = on ? '☆' : '★';
     star.classList.remove('pending');
-    if (!handleError(e)) alert(e.message);
+    if (!handleError(e)) toast(e.message);
   }
 }
 
-function renderQuestion() {
+/** force: auch zeichnen, wenn sich nichts geändert hat (die Karte war nach einer Antwort gesperrt). */
+function renderQuestion(force = false) {
+  renderTitle();
   const box = $('question');
-  const q = state.question;
+  const q = state.online ? state.question : null;
+  const key = q ? JSON.stringify(q) : '';
+  if (!force && box.dataset.key === key) return;   // sonst verlöre das Eingabefeld beim Tippen den Fokus
+  box.dataset.key = key;
   // Dieselbe Frage neu gezeigt (z.B. nach einem Stern): Scrollstand und Eingabe behalten
   const same = q && box.dataset.qid === q.qid;
-  const keep = same ? { top: box.scrollTop, text: (box.querySelector('input') || {}).value || '' } : null;
+  const old = box.querySelector('input');
+  const keep = same && old ? { top: box.scrollTop, text: old.value, focus: document.activeElement === old } : null;
   box.dataset.qid = q ? q.qid : '';
   box.replaceChildren();
   box.hidden = !q;
@@ -1635,24 +2173,30 @@ function renderQuestion() {
   row.className = 'q-buttons';
   const input = document.createElement('input');
   input.type = 'text';
+  // „nein:“ davor, damit ein Grund wie „ja“ oder „a“ nie als Zustimmung ankommt
+  const reject = () => answer(q, input.value.trim() ? `nein: ${input.value.trim()}` : 'n');
   if (q.type === 'confirm') {
     row.append(
-      button('Ausführen', 'ok', () => answer('')),
-      button('Immer', '', () => { if (confirm('Für den Rest der Sitzung ohne Rückfrage ausführen?')) answer('a'); }),
-      button('Ablehnen', 'danger', () => answer(input.value.trim() || 'n')),
+      button('Ausführen', 'ok', () => answer(q, '')),
+      button('Immer', '', async () => {
+        if (await dialog({ title: 'Ab jetzt ohne Rückfrage?', message: 'miniCode führt Befehle bis zum Ende der Sitzung ohne Rückfrage aus. Kritische Befehle fragen weiterhin.', ok: 'Immer ausführen' })) answer(q, 'a');
+      }),
+      button('Ablehnen', 'danger', reject),
     );
     input.placeholder = 'Grund für die Ablehnung (optional)';
   } else if (q.type === 'critical') {
     row.append(
-      button('Ja, ausführen', 'danger', () => { if (confirm('Kritischen Befehl wirklich ausführen?')) answer('j'); }),
-      button('Ablehnen', 'ok', () => answer(input.value.trim() || 'n')),
+      button('Ja, ausführen', 'danger', async () => {
+        if (await dialog({ title: 'Kritischen Befehl ausführen?', message: q.command || '', ok: 'Ja, ausführen', danger: true })) answer(q, 'j');
+      }),
+      button('Ablehnen', 'ok', reject),
     );
     input.placeholder = 'Grund für die Ablehnung (optional)';
   } else {
     row.classList.toggle('list', q.layout === 'list');
     const starred = Array.isArray(q.starred) ? q.starred : null;
     (q.options || []).forEach((o, i) => {
-      const pick = button(o, 'option', () => answer(String(i + 1)));
+      const pick = button(o, 'option', () => answer(q, String(i + 1)));
       if (!starred) { row.append(pick); return; }
       const wrap = document.createElement('div');
       wrap.className = 'option-row';
@@ -1663,28 +2207,34 @@ function renderQuestion() {
       row.append(wrap);
     });
     input.placeholder = q.placeholder || (q.options && q.options.length ? 'Eigene Antwort …' : 'Antwort …');
-    row.append(button('Senden', 'ok', () => { if (input.value.trim()) answer(input.value.trim()); }));
+    row.append(button('Senden', 'ok', () => { if (input.value.trim()) answer(q, input.value.trim()); }));
   }
   box.append(row, input);
   if (keep) {
     input.value = keep.text;
     box.scrollTop = keep.top;
+    if (keep.focus) input.focus();
   }
 }
 
 // ------------------------------------------------------------------ Senden
 
 const text = $('text');
+text.value = drafts[state.agent] || '';
 function resize() {
   text.style.height = 'auto';
   text.style.height = text.scrollHeight + 'px';
+  saveDraft(state.agent, text.value);
   if (typeof updateSend === 'function') updateSend();
 }
 function updateSend() {
   const ready = state.attachments.filter((a) => a.status === 'ready').length;
+  const pics = readyImages().length;
   const loading = state.attachments.some((a) => a.status === 'loading');
-  const needText = ready > 0 && !text.value.trim() && !!(videoActive() || currentImageModel());
-  $('submit').disabled = (!text.value.trim() && !ready) || loading || !state.agent || needText;
+  const needText = pics > 0 && !text.value.trim() && mediaMode() !== 'chat';
+  // Arbeitet miniCode und ist nichts getippt, steht dort nur Stopp
+  $('submit').hidden = !$('stop').hidden && !text.value.trim() && !state.attachments.length;
+  $('submit').disabled = (!text.value.trim() && !ready) || loading || !state.agent || needText || !!mediaProblem();
 }
 text.addEventListener('input', () => { resize(); updateSend(); slash.dismissed = false; renderSlash(); });
 text.addEventListener('focus', () => renderSlash());
@@ -1693,9 +2243,14 @@ text.addEventListener('click', () => renderSlash());
 // Am PC (Maus, echte Tastatur): Enter sendet, Shift+Enter oder Strg+Enter macht eine neue Zeile.
 // Am Handy bleibt Enter der Zeilenumbruch, gesendet wird mit dem Knopf (oder Strg+Enter an einer Tastatur).
 const desktop = matchMedia('(hover: hover) and (pointer: fine)').matches;
-if (desktop) $('hint').textContent = 'Enter senden · Shift+Enter neue Zeile';
+$('keys-section').hidden = !desktop;
 text.addEventListener('keydown', (ev) => {
   if (slashKey(ev)) return;
+  if (ev.key === 'ArrowUp' && !text.value && !ev.isComposing) {   // letzte Anweisung zurückholen
+    const last = state.events.filter((e) => e.kind === 'prompt' && e.data && e.data.text).pop();
+    if (last) { ev.preventDefault(); text.value = last.data.text; resize(); }
+    return;
+  }
   if (ev.key !== 'Enter' || ev.isComposing || ev.keyCode === 229) return;
   const mod = ev.ctrlKey || ev.metaKey;
   if (!desktop) {
@@ -1719,12 +2274,16 @@ $('send').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   stopDictation();
   const value = text.value.trim();
-  let images = state.attachments.filter((a) => a.status === 'ready').map((a) => a.id);
-  if ((!value && !images.length) || !state.agent) return;
+  let images = readyImages().map((a) => a.id);
+  const files = state.attachments.filter((a) => a.status === 'ready' && a.kind === 'file').map((a) => ({ id: a.id }));
+  const agent = state.agent;   // gilt auch, wenn während des Zuschneidens gewechselt wird
+  if ((!value && !images.length && !files.length) || !agent) return;
   if (state.attachments.some((a) => a.status === 'loading')) return;
-  if (images.length && currentImageModel() && !value) return;   // Bildmodell braucht eine Anweisung
-  const video = videoActive();
-  if (video && !value) return;                                   // Video braucht eine Anweisung
+  const mode = images.length ? mediaMode() : 'chat';
+  if ((mode !== 'chat' && !value) || mediaProblem()) return;   // Bearbeiten und Video brauchen eine Anweisung
+  const video = mode === 'video';
+  const editModel = mode === 'edit' ? editModelData().id : '';
+  const direct = !!(imageInfo() || {}).direct;
   $('submit').disabled = true;
   try {
     let videoReq = null;
@@ -1733,29 +2292,43 @@ $('send').addEventListener('submit', async (ev) => {
       if (!m) throw new Error('Kein Videomodell');
       const secs = (Array.isArray(m.seconds) ? m.seconds : []).filter((s) => Number.isInteger(s));
       if (!secs.includes(state.videoSeconds)) throw new Error('Diese Länge kann das Modell nicht');
-      const att = state.attachments.find((a) => a.status === 'ready');
+      const att = readyImages()[0];
       images = [await croppedImageId(att, state.videoAspect)];
       videoReq = { model: m.id, seconds: state.videoSeconds, aspect: state.videoAspect };
     }
-    await api('POST', '/command', { agent: state.agent, kind: 'prompt', text: value, images,
-      ...(videoReq ? { video: videoReq } : {}) });
-    text.value = '';
+    const line = (t) => api('POST', '/command', { agent, kind: 'prompt', text: t });
+    if (editModel && !direct) await line(`/bildmodell ${editModel}`);   // ältere miniCode-Versionen
+    const res = await api('POST', '/command', { agent, kind: 'prompt', text: value, images, ...(files.length ? { files } : {}),
+      ...(videoReq ? { video: videoReq } : images.length && direct ? { edit: { model: editModel } } : {}) });
+    if (editModel && !direct) await line('/bildmodell aus');
+    if (agent !== state.agent) {
+      saveDraft(agent, '');
+      delete state.stash[agent];
+      return;
+    }
+    state.sent.push({ id: res.id, text: value, images: images.length + files.length, at: Date.now() });
+    scrollDown(true);
+    renderQueue();
+    if (text.value.trim() === value) text.value = '';
     clearAttachments();
     resize();
     hideSlash();
+    offerPush();
   } catch (e) {
-    if (!handleError(e)) alert(e.message);
+    if (!handleError(e)) toast(e.message);
   } finally {
     updateSend();
   }
 });
 
 $('stop').addEventListener('click', async () => {
-  if (!confirm('Laufenden Zug abbrechen (wie Ctrl+C)?')) return;
+  const agent = state.agent;
+  const paid = state.activity.some((a) => /^(Bild|Video) /.test(a.text));
+  if (!await dialog({ title: 'Laufenden Zug stoppen?', message: paid ? 'Der Auftrag läuft beim Anbieter weiter und kann trotzdem abgerechnet werden.' : 'Was miniCode schon geändert hat, bleibt. Mit „weiter“ setzt du später fort.', ok: 'Stoppen', cancel: 'Weiterlaufen lassen', danger: true })) return;
   try {
-    await api('POST', '/command', { agent: state.agent, kind: 'interrupt', text: '' });
+    await api('POST', '/command', { agent, kind: 'interrupt', text: '' });
   } catch (e) {
-    if (!handleError(e)) alert(e.message);
+    if (!handleError(e)) toast(e.message);
   }
 });
 
@@ -1768,11 +2341,6 @@ const KEEP_BYTES = 1500000;       // kleine PNG/WebP/GIF unverändert hochladen 
 function imageInfo() {
   const im = state.info && state.info.image;
   return im && typeof im === 'object' ? im : null;
-}
-
-function currentImageModel() {
-  const im = imageInfo();
-  return im && typeof im.model === 'string' ? im.model : '';
 }
 
 function imageModelList() {
@@ -1802,15 +2370,8 @@ function videoModels() {
 
 function videoModelData() {
   const models = videoModels();
-  const sel = $('video-model');
-  const id = (sel && sel.value) || (videoInfo() && videoInfo().model) || '';
+  const id = localStorage.getItem('mc-video-model') || (videoInfo() || {}).model;
   return models.find((m) => m.id === id) || models[0] || null;
-}
-
-/** Video-Modus gilt nur bei genau einem angehängten Bild und bekannten Modellen. */
-function videoActive() {
-  return state.videoOn && videoModels().length > 0
-    && state.attachments.filter((a) => a.status === 'ready').length === 1;
 }
 
 function videoUsd(m, seconds) {
@@ -1825,76 +2386,145 @@ function usdText(v) {
   return (Number(v) || 0).toFixed(2).replace('.', ',') + ' $';
 }
 
-/** Video-Auswahl (Modell, Länge, Format, Preis) im Composer zeichnen. */
-function renderVideoChoice() {
-  const box = $('video-choice');
-  if (!box) return;
-  const models = videoModels();
-  const ready = state.attachments.filter((a) => a.status === 'ready').length;
-  const show = ready === 1 && models.length > 0;
-  box.hidden = !show;
-  if (!show) return;
-  const sel = $('video-model');
-  const cur = videoInfo() && typeof videoInfo().model === 'string' ? videoInfo().model : '';
-  const key = JSON.stringify([cur, models.map((m) => [m.id, m.label])]);
-  if (sel.dataset.key !== key) {
-    const keep = sel.value;
-    sel.dataset.key = key;
-    sel.replaceChildren();
-    for (const m of models) {
-      const o = document.createElement('option');
-      o.value = m.id;
-      o.textContent = m.label || m.id;
-      sel.append(o);
-    }
-    sel.value = [keep, cur, models[0].id].find((id) => models.some((m) => m.id === id));
-  }
-  syncVideoOptions();
+// ------------------------------------------------------------------ Was mit den Bildern passiert
+
+const readyImages = () => state.attachments.filter((a) => a.status === 'ready' && a.kind !== 'file');
+
+/** Gewählter Modus, soweit miniCode ihn gerade anbietet. */
+function mediaMode() {
+  if (state.mode === 'edit' && imageModelList().length) return 'edit';
+  if (state.mode === 'video' && videoModels().length) return 'video';
+  return 'chat';
 }
 
-function syncVideoOptions() {
+function editModelData() {
+  const models = imageModelList();
+  const id = localStorage.getItem('mc-edit-model');
+  return models.find((m) => m.id === id) || models[0] || null;
+}
+
+/** Warum sich so nicht senden lässt, sonst ''. */
+function mediaProblem() {
+  const n = readyImages().length;
+  if (!n) return '';
+  const mode = mediaMode();
+  if (mode === 'video' && n !== 1) return 'Ein Video entsteht aus genau einem Bild. Bitte die anderen entfernen.';
+  if (mode === 'edit') {
+    const m = editModelData();
+    const max = Number.isInteger(m.max) && m.max > 0 ? m.max : MAX_IMAGES;
+    if (n > max) return `${m.name || m.id} nimmt ${max === 1 ? 'nur ein Bild' : `höchstens ${max} Bilder`}.`;
+  }
+  return '';
+}
+
+/** Modellliste je Modus; nur neu aufbauen, wenn sie sich geändert hat (offene Auswahl). */
+function fillModels(mode) {
+  const sel = $('image-model');
+  const chat = state.info && typeof state.info.model === 'string' ? state.info.model : '';
+  const lists = {
+    chat: [['', chat ? `${chat} (aktuell)` : 'Chat-Modell'], ...imageChatModels().filter((m) => m.id !== chat).map((m) => [m.id, m.label || m.id])],
+    edit: imageModelList().map((m) => [m.id, m.name || m.id]),
+    video: videoModels().map((m) => [m.id, m.name || m.id]),
+  };
+  const key = JSON.stringify([mode, lists[mode]]);
+  if (sel.dataset.key !== key) {
+    sel.dataset.key = key;
+    sel.replaceChildren(...lists[mode].map(([id, label]) => {
+      const o = document.createElement('option');
+      o.value = id;
+      o.textContent = label;
+      return o;
+    }));
+  }
+  if (mode === 'chat') sel.value = '';
+  else sel.value = ((mode === 'edit' ? editModelData() : videoModelData()) || {}).id || '';
+  sel.hidden = lists[mode].length < 2;
+}
+
+const PLACEHOLDER = { chat: 'Anweisung an miniCode …', edit: 'Was soll am Bild anders werden?', video: 'Was soll im Video passieren?' };
+
+/** Auswahl unter den angehängten Bildern: Fragen (Chat), Bearbeiten oder Video, mit Modell und Preis. */
+function renderMedia() {
+  const ready = readyImages();
+  const mode = ready.length ? mediaMode() : 'chat';
+  const can = { chat: true, edit: imageModelList().length > 0, video: videoModels().length > 0 };
+  text.placeholder = PLACEHOLDER[mode];
+  $('media').hidden = !ready.length || !(can.edit || can.video || imageChatModels().length > 1);
+  if ($('media').hidden) { updateSend(); return; }
+  $('media-mode').hidden = !(can.edit || can.video);
+  for (const b of $('media-mode').children) {
+    b.hidden = !can[b.dataset.mode];
+    b.classList.toggle('active', b.dataset.mode === mode);
+    b.setAttribute('aria-pressed', String(b.dataset.mode === mode));
+  }
+  fillModels(mode);
+  $('video-opts').hidden = mode !== 'video';
+  const bits = [];
+  if (mode === 'edit') {
+    const m = editModelData();
+    const usd = (Number(m.price) || 0) + (Number(m.price_input) || 0) * ready.length;
+    bits.push(usd > 0 ? `etwa ${usdText(usd)}` : 'kostenpflichtig', 'das Ergebnis liegt danach im Projektordner');
+  } else if (mode === 'video') {
+    bits.push(...renderVideoOptions(ready[0]));
+  } else if ((imageInfo() || {}).blind) {
+    bits.push(`${state.info.model} versteht keine Bilder. Ein anderes Modell gilt ab dann für die ganze Session.`);
+  } else if (!$('image-model').hidden) {
+    bits.push('Ein anderes Modell gilt ab dann für die ganze Session');
+  }
+  const problem = mediaProblem();
+  $('media-info').textContent = problem || bits.join(' · ');
+  $('media-info').classList.toggle('error', !!problem);
+  updateSend();
+}
+
+/** Format, Länge und Ausschnitt; liefert Preis und Angaben für die Infozeile. */
+function renderVideoOptions(att) {
   const m = videoModelData();
-  const slider = $('video-seconds');
-  const length = $('video-length');
-  const info = $('video-info');
-  const opts = $('video-opts');
-  const on = state.videoOn;
-  $('video-on').checked = on;
-  opts.hidden = !on;
-  if (!m) {
-    slider.disabled = true;
-    length.textContent = '–';
-    info.textContent = '';
-    return;
+  if (att && state.aspectFor !== att) {   // Format vorschlagen, das am wenigsten abschneidet
+    state.aspectFor = att;
+    const ratio = Math.log((att.w || 16) / (att.h || 9));
+    const off = ([, [w, h]]) => Math.abs(Math.log(w / h) - ratio);
+    state.videoAspect = Object.entries(ASPECT_SIZE).reduce((a, b) => (off(b) < off(a) ? b : a))[0];
+  }
+  const crop = $('video-crop');
+  crop.style.aspectRatio = state.videoAspect.replace(':', ' / ');
+  const img = crop.querySelector('img');
+  if (att && img.getAttribute('src') !== att.url) img.src = att.url;
+  for (const b of $('video-aspect').children) {
+    b.classList.toggle('active', b.dataset.aspect === state.videoAspect);
+    b.setAttribute('aria-pressed', String(b.dataset.aspect === state.videoAspect));
   }
   const secs = (Array.isArray(m.seconds) ? m.seconds : []).filter((s) => Number.isInteger(s));
-  if (!secs.length) {
-    slider.disabled = true;
-    length.textContent = '–';
-    info.textContent = 'Keine Längenangabe vom Anbieter';
-    return;
-  }
-  if (!secs.includes(state.videoSeconds)) {
-    state.videoSeconds = secs.includes(m.default_seconds) ? m.default_seconds : secs[0];
-  }
-  slider.disabled = !on;
-  slider.min = '0';
+  if (!secs.includes(state.videoSeconds)) state.videoSeconds = secs.includes(m.default_seconds) ? m.default_seconds : secs[0];
+  const slider = $('video-seconds');
   slider.max = String(secs.length - 1);
-  slider.step = '1';
-  slider.value = String(Math.max(0, secs.indexOf(state.videoSeconds)));
-  slider.dataset.seconds = secs.join(',');
-  length.textContent = state.videoSeconds + ' s';
-  const bits = [];
-  if (m.default_resolution) bits.push(m.default_resolution);
-  const price = videoUsd(m, state.videoSeconds);
-  if (price > 0) bits.push(usdText(price));
-  if (m.audio) bits.push('mit Ton');
-  if (Array.isArray(m.wait) && m.wait.length === 2) bits.push(`${m.wait[0]}–${m.wait[1]} s Wartezeit`);
-  info.textContent = bits.join(' · ');
-  for (const b of $('video-aspect').querySelectorAll('button')) {
-    b.classList.toggle('active', b.dataset.aspect === state.videoAspect);
-    b.disabled = !on;
+  slider.value = String(secs.indexOf(state.videoSeconds));
+  slider.disabled = secs.length < 2;
+  slider.setAttribute('aria-valuetext', `${state.videoSeconds} Sekunden`);
+  $('video-length').textContent = `${state.videoSeconds} s`;
+  const price = videoUsd(m, state.videoSeconds) || Number(m.price) || 0;
+  return [price > 0 ? usdText(price) : 'kostenpflichtig', m.audio ? 'mit Ton' : 'ohne Ton', m.default_resolution,
+    Array.isArray(m.wait) && m.wait.length === 2 ? `dauert meist ${m.wait[0]}–${m.wait[1]} s` : ''].filter(Boolean);
+}
+
+/** Bilder, die schon im Relay liegen (Ergebnis, frühere Anweisung), wieder anhängen. */
+function useImages(list, mode, prompt) {
+  clearAttachments();
+  state.attachments = list.map((im) => ({ file: null, url: '/api/upload?id=' + im.id, status: 'ready', id: im.id,
+    name: im.name || 'bild', error: '', w: im.width || 0, h: im.height || 0 }));
+  state.mode = mode;
+  if (prompt) {
+    if (prompt.edit) localStorage.setItem('mc-edit-model', prompt.edit);
+    if (prompt.video) {
+      localStorage.setItem('mc-video-model', prompt.video.model);
+      Object.assign(state, { videoSeconds: prompt.video.seconds, videoAspect: prompt.video.aspect, aspectFor: state.attachments[0] });
+    }
+    if (!text.value.trim()) text.value = prompt.text || '';
   }
+  renderAttachments();
+  resize();
+  if (mediaMode() !== mode) toast(mode === 'edit' ? 'Bildmodelle sind gerade nicht verfügbar.' : 'Videomodelle sind gerade nicht verfügbar.');
+  text.focus();
 }
 
 /** Startbild mittig auf das Video-Format zuschneiden und hochladen; liefert die Upload-id. */
@@ -1927,95 +2557,26 @@ async function croppedImageId(att, aspect) {
   return res.id;
 }
 
-$('video-on').addEventListener('change', (ev) => {
-  state.videoOn = ev.target.checked;
-  renderVideoChoice();
-  updateSend();
-});
-$('video-model').addEventListener('change', () => {
-  state.videoSeconds = 0;   // Länge auf die Vorgabe des neuen Modells
-  syncVideoOptions();
-  updateSend();
+$('media-mode').addEventListener('click', (ev) => {
+  const b = ev.target.closest('button[data-mode]');
+  if (!b) return;
+  state.mode = b.dataset.mode;
+  renderMedia();
 });
 $('video-seconds').addEventListener('input', (ev) => {
-  const secs = (ev.target.dataset.seconds || '').split(',').map(Number);
-  const s = secs[Number(ev.target.value)];
-  if (Number.isInteger(s)) {
-    state.videoSeconds = s;
-    syncVideoOptions();
-  }
+  state.videoSeconds = videoModelData().seconds[Number(ev.target.value)];
+  renderMedia();
 });
 $('video-aspect').addEventListener('click', (ev) => {
   const b = ev.target.closest('button[data-aspect]');
   if (!b) return;
   state.videoAspect = b.dataset.aspect;
-  syncVideoOptions();
+  renderMedia();
 });
 
-/** Auswahl "Bild bearbeiten mit": erscheint, sobald ein Bild angehängt ist und Modelle bekannt sind. */
-function renderImageChoice() {
-  const box = $('image-choice');
-  const sel = $('image-model');
-  if (!box || !sel) return;
-  const models = imageModelList();
-  const chat = imageChatModels();
-  const info = state.info || {};
-  const im = imageInfo() || {};
-  const provider = typeof im.provider === 'string' ? im.provider : (info.provider || '');
-  const chatModel = typeof info.model === 'string' ? info.model : '';
-  const ready = state.attachments.some((a) => a.status === 'ready');
-  const show = ready && (models.length > 0 || chat.length > 0);
-  box.hidden = !show;
-  if (show) {
-    const cur = currentImageModel();
-    const key = JSON.stringify([cur, chatModel, provider,
-      models.map((m) => [m.id, m.label]), chat.map((m) => [m.id, m.label])]);
-    if (sel.dataset.key !== key) {
-      sel.dataset.key = key;
-      sel.replaceChildren();
-      const none = document.createElement('option');
-      none.value = '';
-      none.textContent = 'Chat-Modell (Bild verstehen)' + (chatModel ? ` · ${chatModel}` : '');
-      sel.append(none);
-      if (chat.length) {
-        // Bild-verstehende Chatmodelle des aktuellen Providers (Top 20): Auswahl wechselt das Chat-Modell
-        const group = document.createElement('optgroup');
-        group.label = `${provider || 'Provider'} · Bild verstehen`;
-        for (const m of chat) {
-          const o = document.createElement('option');
-          o.value = 'chat:' + m.id;
-          o.textContent = m.label || m.id;
-          group.append(o);
-        }
-        sel.append(group);
-      }
-      if (models.length) {
-        const group = document.createElement('optgroup');
-        group.label = 'OpenUncensored · Bild bearbeiten';
-        for (const m of models) {
-          const o = document.createElement('option');
-          o.value = m.id;
-          o.textContent = m.label || m.id;
-          group.append(o);
-        }
-        sel.append(group);
-      }
-      sel.value = models.some((m) => m.id === cur) ? cur : '';
-    }
-  }
-  updateSend();   // Bildmodell braucht eine Anweisung
-}
-
 function maxImages() {
-  if (state.videoOn) return 1;   // Bilder zu Video: genau ein Startbild
   const n = (state.info || {}).images;
-  let max = typeof n === 'number' && n > 0 ? Math.min(n, MAX_IMAGES) : MAX_IMAGES;
-  const cur = currentImageModel();
-  if (cur) {
-    const m = imageModelList().find((x) => x.id === cur);
-    if (m && Number.isInteger(m.max) && m.max > 0) max = Math.min(max, m.max);
-  }
-  return max;
+  return typeof n === 'number' && n > 0 ? Math.min(n, MAX_IMAGES) : MAX_IMAGES;
 }
 
 async function decodeImage(file) {
@@ -2051,7 +2612,7 @@ async function shrinkImage(file) {
   const scale = Math.min(1, IMAGE_EDGE / Math.max(w, h));
   if (scale === 1 && file.size <= KEEP_BYTES && /^image\/(png|webp|gif)$/.test(file.type)) {
     if (bmp.close) bmp.close();
-    return { blob: file, name: file.name || 'bild.png' };
+    return { blob: file, name: file.name || 'bild.png', w, h };
   }
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.round(w * scale));
@@ -2064,11 +2625,11 @@ async function shrinkImage(file) {
   const base = (file.name || 'bild').replace(/\.[^.]*$/, '') || 'bild';
   if (file.type === 'image/png') {
     const png = await toBlob(canvas, 'image/png');
-    if (png && png.size <= KEEP_BYTES) return { blob: png, name: base + '.png' };
+    if (png && png.size <= KEEP_BYTES) return { blob: png, name: base + '.png', w, h };
   }
   const jpg = await toBlob(canvas, 'image/jpeg', 0.85);
   if (!jpg) throw new Error('Bild nicht umwandelbar');
-  return { blob: jpg, name: base + '.jpg' };
+  return { blob: jpg, name: base + '.jpg', w, h };
 }
 
 function renderAttachments() {
@@ -2079,7 +2640,14 @@ function renderAttachments() {
     const tile = document.createElement('div');
     tile.className = 'att ' + a.status;
     tile.title = a.error || a.name;
-    if (a.status !== 'error') {
+    if (a.kind === 'file' && a.status !== 'error') {
+      tile.classList.add('doc');
+      const name = document.createElement('b');
+      name.textContent = a.name;
+      const size = document.createElement('small');
+      size.textContent = fileSize(a.file ? a.file.size : 0);
+      tile.append(name, size);
+    } else if (a.status !== 'error') {
       const img = document.createElement('img');
       img.src = a.url;
       img.alt = a.name;
@@ -2093,19 +2661,19 @@ function renderAttachments() {
     const x = document.createElement('button');
     x.type = 'button';
     x.className = 'x';
-    x.setAttribute('aria-label', 'Bild entfernen');
+    x.setAttribute('aria-label', `${a.name} entfernen`);
     x.textContent = '×';
     x.addEventListener('click', () => removeAttachment(a));
     tile.append(x);
     box.append(tile);
   }
-  renderImageChoice();
-  renderVideoChoice();
+  renderMedia();
   updateSend();
 }
 
 function removeAttachment(a) {
   state.attachments = state.attachments.filter((x) => x !== a);
+  if (!state.attachments.length) state.mode = 'chat';
   URL.revokeObjectURL(a.url);
   renderAttachments();
 }
@@ -2113,25 +2681,55 @@ function removeAttachment(a) {
 function clearAttachments() {
   for (const a of state.attachments) URL.revokeObjectURL(a.url);
   state.attachments = [];
+  state.mode = 'chat';   // Kostenpflichtiges jedes Mal neu wählen
   renderAttachments();
 }
 
+/** Bilder gehen verkleinert als Bild mit, alles andere legt miniCode als Datei für das Modell bereit. */
+async function addFiles(list) {
+  const all = [...list].filter(Boolean);
+  addImages(all);
+  const docs = all.filter((f) => !/^image\/(png|jpe?g|webp|gif|heic|heif|avif|bmp)$/.test(f.type));
+  if (!docs.length) return;
+  if (!(state.info || {}).files) { toast('Andere Dateien als Bilder nimmt erst eine neuere miniCode-Version an (/update).'); return; }
+  const room = MAX_IMAGES - state.attachments.filter((a) => a.kind === 'file').length;
+  if (docs.length > room) toast(`Höchstens ${MAX_IMAGES} Dateien je Anweisung.`);
+  for (const file of docs.slice(0, Math.max(0, room))) {
+    const a = { kind: 'file', file, url: '', status: 'loading', id: '', name: file.name || 'datei', error: '' };
+    state.attachments.push(a);
+    renderAttachments();
+    (async () => {
+      try {
+        if (file.size > 64 * 1024 * 1024) throw new Error('Höchstens 64 MB');
+        const form = new FormData();
+        form.append('file', file, a.name);
+        const res = await api('POST', '/upload/file', form);
+        Object.assign(a, { status: 'ready', id: res.id, name: res.name });
+      } catch (e) {
+        if (handleError(e)) return;
+        Object.assign(a, { status: 'error', error: e.message || 'Fehler' });
+      }
+      if (state.attachments.includes(a)) renderAttachments();
+    })();
+  }
+}
+
 async function addImages(files) {
-  const images = [...files].filter((f) => f && /^image\//.test(f.type));
+  const images = [...files].filter((f) => f && /^image\/(png|jpe?g|webp|gif|heic|heif|avif|bmp)$/.test(f.type));
   if (!images.length) return;
-  const room = maxImages() - state.attachments.length;
-  if (images.length > room) alert(`Höchstens ${maxImages()} Bilder je Anweisung.`);
+  const room = maxImages() - state.attachments.filter((a) => a.kind !== 'file').length;
+  if (images.length > room) toast(`Höchstens ${maxImages()} Bilder je Anweisung.`);
   for (const file of images.slice(0, Math.max(0, room))) {
     const a = { file, url: URL.createObjectURL(file), status: 'loading', id: '', name: file.name || 'bild', error: '' };
     state.attachments.push(a);
     renderAttachments();
     (async () => {
       try {
-        const { blob, name } = await shrinkImage(file);
+        const { blob, name, w, h } = await shrinkImage(file);
         const form = new FormData();
         form.append('image', blob, name);
         const res = await api('POST', '/upload', form);
-        Object.assign(a, { status: 'ready', id: res.id, name: res.name });
+        Object.assign(a, { status: 'ready', id: res.id, name: res.name, w, h });
       } catch (e) {
         if (handleError(e)) return;
         Object.assign(a, { status: 'error', error: e.message || 'Fehler' });
@@ -2143,29 +2741,27 @@ async function addImages(files) {
 
 $('attach').addEventListener('click', () => $('attach-file').click());
 $('attach-file').addEventListener('change', (ev) => {
-  addImages(ev.target.files);
+  addFiles(ev.target.files);
   ev.target.value = '';
 });
 $('image-model').addEventListener('change', async (ev) => {
-  const val = ev.target.value;
-  if (val.startsWith('chat:')) {
-    // Bild-verstehendes Chatmodell des Providers wählen: Bildbearbeitung aus, Chat-Modell wechseln
-    const id = val.slice(5);
-    if (await sendLine('/bildmodell aus')) await sendLine(`/model ${quoteArg(id)}`);
-    renderImageChoice();
-    return;
+  const id = ev.target.value;
+  const mode = mediaMode();
+  if (mode === 'chat') {
+    if (id) await sendLine(`/model ${quoteArg(id)}`);   // die Liste zeigt es, sobald miniCode gewechselt hat
+  } else {
+    localStorage.setItem(mode === 'edit' ? 'mc-edit-model' : 'mc-video-model', id);
+    renderMedia();
   }
-  const ok = await sendLine(val ? `/bildmodell ${val}` : '/bildmodell aus');
-  if (!ok) renderImageChoice();
 });
 // Einfügen (Strg+V / Screenshot aus der Zwischenablage) und Hineinziehen
 text.addEventListener('paste', (ev) => {
   if ($('attach').hidden) return;
   const files = [...(ev.clipboardData ? ev.clipboardData.items : [])]
-    .filter((it) => it.kind === 'file' && /^image\//.test(it.type)).map((it) => it.getAsFile());
+    .filter((it) => it.kind === 'file').map((it) => it.getAsFile());
   if (!files.length) return;
   ev.preventDefault();
-  addImages(files);
+  addFiles(files);
 });
 const hasFiles = (ev) => ev.dataTransfer && [...ev.dataTransfer.types].includes('Files');
 $('app').addEventListener('dragover', (ev) => {
@@ -2180,7 +2776,7 @@ $('app').addEventListener('drop', (ev) => {
   $('send').classList.remove('dropping');
   if ($('attach').hidden || !hasFiles(ev)) return;
   ev.preventDefault();
-  addImages(ev.dataTransfer.files);
+  addFiles(ev.dataTransfer.files);
 });
 
 // ------------------------------------------------------------------ Slash-Menü
@@ -2373,8 +2969,10 @@ function startBrowserDictation() {
   rec.continuous = true;
   rec.interimResults = true;
   const base = text.value;
+  const agent = state.agent;
   let finalText = '';
   rec.onresult = (ev) => {
+    if (agent !== state.agent) return;   // Session gewechselt: nicht in deren Eingabe schreiben
     let interim = '';
     for (let i = ev.resultIndex; i < ev.results.length; i++) {
       const r = ev.results[i];
@@ -2392,7 +2990,7 @@ function startBrowserDictation() {
       dict.mode = 'server';
       startServerDictation();
     } else if (ev.error !== 'no-speech' && ev.error !== 'aborted') {
-      alert('Spracherkennung nicht möglich: ' + ev.error);
+      toast('Spracherkennung nicht möglich: ' + ev.error);
     }
   };
   rec.onend = () => {
@@ -2408,16 +3006,17 @@ function startBrowserDictation() {
   } catch (e) {
     dict.active = null;
     micState(false);
-    alert('Spracherkennung nicht möglich: ' + e.message);
+    toast('Spracherkennung nicht möglich: ' + e.message);
   }
 }
 
 async function startServerDictation() {
+  const agent = state.agent;
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   } catch (e) {
-    alert('Kein Zugriff aufs Mikrofon: ' + e.message);
+    toast('Kein Zugriff aufs Mikrofon: ' + e.message);
     return;
   }
   const type = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'].find((t) => MediaRecorder.isTypeSupported(t)) || '';
@@ -2441,11 +3040,12 @@ async function startServerDictation() {
       const form = new FormData();
       form.append('audio', blob, 'diktat');
       const res = await api('POST', '/transcribe', form);
+      if (agent !== state.agent) { saveDraft(agent, insertText(drafts[agent] || '', res.text)); return; }
       text.value = insertText(text.value, res.text);
       resize();
       text.focus();
     } catch (e) {
-      if (!handleError(e)) alert('Diktat fehlgeschlagen: ' + e.message);
+      if (!handleError(e)) toast('Diktat fehlgeschlagen: ' + e.message);
     } finally {
       $('mic').disabled = false;
       micState(false);
@@ -2469,34 +3069,245 @@ function closeMenu() { $('menu').hidden = true; }
 $('menu-close').addEventListener('click', closeMenu);
 $('menu').addEventListener('click', (ev) => { if (ev.target === $('menu')) closeMenu(); });
 document.addEventListener('keydown', (ev) => {
-  if (ev.key !== 'Escape') return;
+  if (ev.key !== 'Escape' || dialogOpen()) return;
   if (!$('menu').hidden) closeMenu();
-  else if (!$('fileview').hidden) $('fileview').hidden = true;
+  else if (!$('fileview').hidden) { $('fileview').hidden = true; files.viewId = ''; }
   else if ($('app').classList.contains('side-open')) toggleSide(false);
   else if ($('app').classList.contains('files-open')) toggleFiles(false);
 });
 
+document.addEventListener('keydown', (ev) => {
+  if ($('app').hidden || dialogOpen() || $('model-dialog').open || !$('menu').hidden || !$('fileview').hidden) return;
+  const mod = (ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey;
+  const key = ev.key.toLowerCase();
+  if (mod && key === 'k' && !$('model-open').hidden) { ev.preventDefault(); openModels(); return; }
+  if (mod && key === 'b') { ev.preventDefault(); toggleSide(); return; }
+  // Losschreiben, ohne erst ins Feld zu klicken
+  const typing = ev.target instanceof Element && ev.target.closest('input, textarea, select, button, [role=button], a, video');
+  if (typing || ev.ctrlKey || ev.metaKey || ev.altKey || ev.key.length !== 1 || ev.key === ' ' || $('send').hidden) return;
+  text.focus();
+});
+
+// ------------------------------------------------------------------ Modell, Denkaufwand, Rückfragen
+
+function modelCatalog() {
+  const cmd = (Array.isArray((state.info || {}).commands) ? state.info.commands : []).find((c) => c.name === '/model');
+  const names = cmd && cmd.options && Array.isArray(cmd.options[0]) ? cmd.options[0] : [];
+  const prices = (cmd && cmd.prices) || [];
+  return names.map((id, i) => [id, prices[i] || '']);
+}
+
+function renderModel() {
+  const info = state.info || {};
+  const btn = $('model-open');
+  btn.hidden = !info.model || !state.online;
+  const label = `${String(info.model || '').split('/').pop()}${info.effort ? ` · ${info.effort}` : ''}`;
+  $('model-label').textContent = label;
+  btn.setAttribute('aria-label', `Modell: ${label}. Ändern`);
+  btn.classList.toggle('warn', info.confirm === false);
+  if ($('model-dialog').open) fillModelDialog();
+}
+
+let modelHits = null;   // Treffer der Suche beim Anbieter: {query, items}
+let modelTimer = null;
+
+function fillModelDialog() {
+  const info = state.info || {};
+  const query = $('model-search').value.trim().toLowerCase();
+  const words = query.split(/\s+/).filter(Boolean);
+  const favs = Array.isArray(info.favorites) ? info.favorites : [];
+  const seen = new Map(modelCatalog());
+  if (info.model && !seen.has(info.model)) seen.set(info.model, '');
+  if (modelHits && modelHits.query === query) for (const [id, price] of modelHits.items) if (!seen.has(id)) seen.set(id, price);
+  const items = [...seen].filter(([id]) => words.every((w) => id.toLowerCase().includes(w))
+    || (modelHits && modelHits.query === query && modelHits.items.some((h) => h[0] === id)));
+  const rank = ([id]) => (id === info.model ? 0 : favs.includes(id) ? 1 : 2);
+  items.sort((a, b) => rank(a) - rank(b));
+  const list = $('model-list');
+  const key = JSON.stringify([items, favs, info.model, query, !!modelTimer]);
+  if (list.dataset.key !== key) {
+    list.dataset.key = key;
+    list.replaceChildren(...items.slice(0, 200).map(([id, price]) => {
+      const li = document.createElement('li');
+      li.classList.toggle('current', id === info.model);
+      const pick = button('', 'model-pick', () => pickModel(id));
+      const name = document.createElement('span');
+      name.textContent = id;
+      const cost = document.createElement('small');
+      cost.textContent = id === info.model ? ['aktuell', price].filter(Boolean).join(' · ') : price;
+      pick.append(name, cost);
+      const on = favs.includes(id);
+      const star = iconButton(ICON.star, on ? `${id}: Favorit entfernen` : `${id}: als Favorit oben halten`, `star${on ? ' on' : ''}`, async () => {
+        star.disabled = true;
+        try { await api('POST', '/command', { agent: state.agent, kind: 'favorite', text: id }); } catch (e) { star.disabled = false; if (!handleError(e)) toast(e.message); }
+      });
+      li.append(pick, star);
+      return li;
+    }));
+    if (!items.length) {
+      const li = document.createElement('li');
+      li.className = 'model-none';
+      if (modelTimer) li.textContent = 'Suche …';
+      else if (query) li.append(button(`„${$('model-search').value.trim()}“ verwenden`, '', () => pickModel($('model-search').value.trim())));
+      else li.textContent = 'Der Anbieter liefert keine Liste. Du kannst den Namen eingeben.';
+      list.append(li);
+    }
+  }
+  const eff = $('effort');
+  const levels = Array.isArray(info.efforts) ? info.efforts : ['low', 'medium', 'high', 'xhigh', 'max'];
+  if (eff.children.length !== levels.length) eff.replaceChildren(...levels.map((l) => button(l, '', () => quick(`/effort ${l}`, { effort: l }))));
+  for (const b of eff.children) b.classList.toggle('active', b.textContent === info.effort);
+  $('confirm-on').checked = info.confirm !== false;
+  const prov = $('provider');
+  const cmd = (Array.isArray(info.commands) ? info.commands : []).find((c) => c.name === '/provider');
+  const names = (cmd && cmd.options && cmd.options[0]) || [info.provider || ''];
+  if (prov.dataset.key !== JSON.stringify(names)) {
+    prov.dataset.key = JSON.stringify(names);
+    prov.replaceChildren(...names.map((n) => { const o = document.createElement('option'); o.value = o.textContent = n; return o; }));
+  }
+  prov.value = info.provider || '';
+}
+
+/** Einstellung ändern: sofort anzeigen, miniCode bestätigt sie mit dem nächsten Zustand. */
+async function quick(command, change) {
+  const busy = (state.info || {}).busy;
+  if (!await sendLine(command)) return false;
+  if (busy) toast('miniCode arbeitet noch: Das gilt nach diesem Zug.', { ok: true });
+  else { Object.assign(state.info, change); renderModel(); }
+  return true;
+}
+
+async function pickModel(id) {
+  if (!id) return;
+  $('model-dialog').close();
+  if (id !== (state.info || {}).model) await quick(`/model ${quoteArg(id)}`, { model: id });
+}
+
+function openModels() {
+  $('model-search').value = '';
+  modelHits = null;
+  $('model-dialog').showModal();
+  fillModelDialog();
+  if (desktop) $('model-search').focus(); else $('model-title').focus();
+}
+$('model-open').addEventListener('click', openModels);
+$('model-close').addEventListener('click', () => $('model-dialog').close());
+$('model-dialog').addEventListener('click', (ev) => { if (ev.target === $('model-dialog')) $('model-dialog').close(); });
+$('confirm-on').addEventListener('change', (ev) => quick(`/yolo ${ev.target.checked ? 'aus' : 'an'}`, { confirm: ev.target.checked }));
+$('provider').addEventListener('change', async (ev) => {
+  const to = ev.target.value;
+  $('model-dialog').close();
+  if (await dialog({ title: `Zu ${to} wechseln?`, message: 'Das beginnt ein neues Gespräch, denn der Verlauf passt nicht zu jedem Anbieter.', ok: 'Wechseln' })) await sendLine(`/provider ${to}`);
+});
+$('model-search').addEventListener('input', () => {
+  clearTimeout(modelTimer);
+  modelTimer = null;
+  const query = $('model-search').value.trim().toLowerCase();
+  if ((state.info || {}).search && query.length >= 2) {   // der Anbieter hat mehr, als die Liste zeigt
+    modelTimer = setTimeout(async () => {
+      const req = randomHex(16);
+      const res = await new Promise((resolve) => {
+        state.modelWaits[req] = resolve;
+        setTimeout(() => resolve({ items: [] }), 12000);
+        api('POST', '/command', { agent: state.agent, kind: 'models', text: query, req }).catch(() => resolve({ items: [] }));
+      });
+      delete state.modelWaits[req];
+      if ($('model-search').value.trim().toLowerCase() !== query) return;
+      modelTimer = null;
+      modelHits = { query, items: Array.isArray(res.items) ? res.items : [] };
+      fillModelDialog();
+    }, 350);
+  }
+  fillModelDialog();
+});
+$('model-search').addEventListener('keydown', (ev) => {
+  if (ev.key !== 'Enter' || ev.isComposing) return;
+  ev.preventDefault();
+  const first = $('model-list').querySelector('.model-pick, .model-none button');
+  if (first && $('model-search').value.trim()) first.click();
+});
+
+// ------------------------------------------------------------------ Leerer Verlauf
+
+const IDEAS = [
+  ['Projekt erklären', 'Sieh dir das Projekt an und erkläre mir kurz Aufbau, wichtige Dateien und wie man es startet.'],
+  ['Tests laufen lassen', 'Lass die Tests laufen und behebe, was fehlschlägt.'],
+  ['Letzte Änderungen prüfen', 'Prüfe die letzten Änderungen im Repository auf Fehler und Risiken. Ändere noch nichts.'],
+  ['Aufräumen', 'Suche nach totem Code und doppelten Stellen und schlage vor, was sich zu vereinfachen lohnt. Ändere noch nichts.'],
+];
+const TEMP_IDEAS = [
+  ['Etwas erklären', 'Erkläre mir verständlich: '],
+  ['Text verbessern', 'Verbessere diesen Text, ohne den Sinn zu ändern:\n\n'],
+  ['Datei auswerten', 'Werte die angehängte Datei aus und fasse das Wichtigste zusammen.'],
+  ['Skript schreiben', 'Schreibe ein kleines Skript, das '],
+];
+function renderEmpty() {
+  const info = state.info || {};
+  const active = (Array.isArray(info.sessions) ? info.sessions : []).find((s) => s.active);
+  const temp = !!(active && active.temp);
+  $('empty-title').textContent = temp ? 'Worum geht es?' : info.name ? `Was soll ich in ${info.name} tun?` : 'Was soll miniCode tun?';
+  $('empty-note').hidden = !temp;
+  const box = $('empty-ideas');
+  if (box.dataset.key === String(temp)) return;
+  box.dataset.key = String(temp);
+  box.replaceChildren(...(temp ? TEMP_IDEAS : IDEAS).map(([label, prompt]) => button(label, '', () => {
+    text.value = prompt;
+    resize();
+    text.focus();
+    text.setSelectionRange(prompt.length, prompt.length);
+  })));
+}
+
 // ------------------------------------------------------------------ Info-Popup
 
-/** Details zu Modell, Kontext, Reasoning und Kosten – als Liste, je Status-Block eine Zeile. */
+/** Kontext mit Balken, Kosten und den Einstellungen, die vom Normalfall abweichen. */
 function renderInfo() {
   const el = $('info');
   const info = state.info || {};
-  const parts = (info.status || '').split('│').map((p) => p.trim()).filter(Boolean);
+  const row = (label, value) => {
+    const div = document.createElement('div');
+    div.className = 'info-row';
+    const s = document.createElement('span');
+    s.textContent = label;
+    const b = document.createElement('b');
+    b.textContent = value;
+    div.append(s, b);
+    return div;
+  };
   el.replaceChildren();
-  if (!state.online || !parts.length) {
-    const row = document.createElement('div');
-    row.className = 'info-row dim';
-    row.textContent = 'Keine verbundene miniCode-Instanz oder noch keine Details.';
-    el.append(row);
+  if (!state.online || !info.model) {
+    el.textContent = 'Keine verbundene miniCode-Instanz.';
     return;
   }
-  el.append(...parts.map((p) => {
-    const row = document.createElement('div');
-    row.className = 'info-row';
-    row.textContent = p;
-    return row;
-  }));
+  const n = (v) => (v >= 1e6 ? `${(v / 1e6).toLocaleString('de-DE', { maximumFractionDigits: 1 })} Mio.` : v >= 1000 ? `${Math.round(v / 1000)} Tsd.` : String(v));
+  if (info.ctx && info.ctx.window) {
+    const share = Math.min(1, info.ctx.used / info.ctx.window);
+    el.append(row('Kontext', `${Math.round(share * 100)} %`));
+    const bar = document.createElement('div');
+    bar.className = 'bar' + (share >= .7 ? ' high' : '');
+    const fill = document.createElement('i');
+    fill.style.width = `${Math.max(1, share * 100)}%`;
+    bar.append(fill);
+    const small = document.createElement('small');
+    small.className = 'dim';
+    small.textContent = `${info.ctx.exact ? '' : 'etwa '}${n(info.ctx.used)} von ${n(info.ctx.window)} Tokens. Wird es voll, fasst miniCode den Verlauf von selbst zusammen.`;
+    el.append(bar, small);
+    if (info.ctx.cost > 0) el.append(row('Kosten dieser Sitzung', usdText(info.ctx.cost)));
+  }
+  el.append(row('Modell', info.model), row('Anbieter', info.provider || ''));
+  if (info.effort) el.append(row('Denkaufwand', info.effort));
+  const rest = (info.status || '').split('│').map((p) => p.trim()).filter((p) => p && !p.startsWith(info.model) && p !== info.name && !/Tokens|^📱/.test(p));
+  if (rest.length) el.append(row('Außerdem', rest.join(', ')));
+  const actions = document.createElement('div');
+  actions.className = 'info-actions';
+  const close = () => { el.hidden = true; };
+  actions.append(
+    button('Zusammenfassen', '', () => { close(); sendLine('/compact'); }),
+    button('Verlauf leeren', '', async () => {
+      close();
+      if (await dialog({ title: 'Verlauf leeren?', message: 'Das Gespräch beginnt in dieser Session von vorn. Ein neuer Chat (links) lässt das alte stehen.', ok: 'Leeren', danger: true })) sendLine('/clear');
+    }));
+  el.append(actions);
 }
 
 $('info-open').addEventListener('click', (ev) => {
@@ -2577,12 +3388,13 @@ function item(main, sub, ...buttons) {
 async function loadDevices() {
   try {
     const { devices } = await api('GET', '/devices');
+    state.devices = devices.length;
     $('devices').replaceChildren(...(devices.length ? devices.map((d) => item(
       d.name || 'miniCode',
       `${d.online ? `${d.online} Instanz(en) verbunden` : 'nicht verbunden'} · zuletzt ${fmtDate(d.last_used)}`,
       button('Entfernen', 'danger', async () => {
-        if (!confirm(`Verknüpfung mit „${d.name}“ aufheben? Laufende Instanzen werden getrennt, ihr Verlauf gelöscht.`)) return;
-        try { await api('POST', '/devices/remove', { id: d.id }); } catch (e) { if (!handleError(e)) alert(e.message); }
+        if (!await dialog({ title: `Verknüpfung mit „${d.name}“ aufheben?`, message: 'Laufende Instanzen werden getrennt, ihr Verlauf hier wird gelöscht.', ok: 'Entfernen', danger: true })) return;
+        try { await api('POST', '/devices/remove', { id: d.id }); } catch (e) { if (!handleError(e)) toast(e.message); }
         loadDevices();
         loadAgents();
       }),
@@ -2630,8 +3442,8 @@ async function loadUsers() {
 }
 
 async function setUser(u, status) {
-  if (status === 'blocked' && !confirm(`${u.email} sperren? Sitzungen und Geräte werden getrennt.`)) return;
-  try { await api('POST', '/admin/users', { id: u.id, status }); } catch (e) { if (!handleError(e)) alert(e.message); }
+  if (status === 'blocked' && !await dialog({ title: `${u.email} sperren?`, message: 'Sitzungen und Geräte werden getrennt.', ok: 'Sperren', danger: true })) return;
+  try { await api('POST', '/admin/users', { id: u.id, status }); } catch (e) { if (!handleError(e)) toast(e.message); }
   loadUsers();
 }
 
@@ -2653,8 +3465,13 @@ document.addEventListener('visibilitychange', () => {
     stopPolling();
     clearInterval(agentTimer);
     agentTimer = null;
+    if (!$('app').hidden) {   // ab jetzt wieder benachrichtigen
+      fetch('/api/away', { method: 'POST', keepalive: true, body: '{}',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'minicode-remote' } }).catch(() => { /* egal */ });
+    }
     return;
   }
+  clearNotifications();
   if (!$('app').hidden && state.agent) {
     clearInterval(agentTimer);
     agentTimer = setInterval(loadAgents, 10000);
@@ -2663,6 +3480,99 @@ document.addEventListener('visibilitychange', () => {
     loadAgents();
   }
 });
+
+// ------------------------------------------------------------------ Benachrichtigungen (Web Push)
+
+const pushSupported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window
+  && window.isSecureContext;
+
+async function pushSubscription() {
+  if (!pushSupported) return null;
+  const reg = await navigator.serviceWorker.getRegistration();
+  return reg ? reg.pushManager.getSubscription() : null;
+}
+
+async function pushOff() {
+  const sub = await pushSubscription();
+  if (!sub) return;
+  await api('POST', '/push/unsubscribe', { endpoint: sub.endpoint });
+  await sub.unsubscribe();
+}
+
+async function pushOn() {
+  if (await Notification.requestPermission() !== 'granted') {
+    throw new Error('Der Browser erlaubt keine Benachrichtigungen. Ändern lässt sich das in seinen Einstellungen für diese Seite.');
+  }
+  const { key } = await api('GET', '/push/key');
+  const raw = Uint8Array.from(atob(key.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+  const reg = await navigator.serviceWorker.ready;
+  const old = await reg.pushManager.getSubscription();
+  if (old) await old.unsubscribe();   // könnte zu einem früheren Schlüssel gehören
+  const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: raw });
+  await api('POST', '/push/subscribe', sub.toJSON());
+}
+
+async function renderPush() {
+  const on = !!(await pushSubscription().catch(() => null));
+  $('push-toggle').hidden = !pushSupported;
+  $('push-toggle').textContent = on ? 'Ausschalten' : 'Einschalten';
+  $('push-toggle').className = on ? '' : 'ok';
+  $('push-test').hidden = !on;
+  $('push-text').textContent = pushSupported
+    ? 'Meldet sich, wenn miniCode eine Antwort braucht oder nach einem längeren Zug fertig ist, solange du es nicht gerade ansiehst.'
+    : ios && !standalone ? 'Auf iPhone und iPad gibt es Benachrichtigungen, sobald miniCode auf dem Home-Bildschirm liegt (siehe App).'
+      : 'Dieser Browser kann keine Benachrichtigungen.';
+}
+
+async function togglePush() {
+  const btn = $('push-toggle');
+  btn.disabled = true;
+  try {
+    if (await pushSubscription()) await pushOff();
+    else { await pushOn(); toast('Benachrichtigungen sind an.', { ok: true }); }
+  } catch (e) {
+    if (!handleError(e)) toast(e.message);
+  } finally {
+    btn.disabled = false;
+    renderPush();
+  }
+}
+$('push-toggle').addEventListener('click', togglePush);
+$('push-test').addEventListener('click', async () => {
+  try { await api('POST', '/push/test', {}); } catch (e) { if (!handleError(e)) toast(e.message); }
+});
+
+/** Beim Start: bestehendes Abo dem angemeldeten Nutzer zuordnen. */
+async function setupPush() {
+  renderPush();
+  try {
+    const sub = await pushSubscription();
+    if (sub) await api('POST', '/push/subscribe', sub.toJSON());
+  } catch (_) { /* beim nächsten Start wieder */ }
+  clearNotifications();
+}
+
+/** Einmal nach der ersten Anweisung anbieten, wenn klar ist, wofür. */
+function offerPush() {
+  if (!pushSupported || Notification.permission !== 'default' || localStorage.getItem('mc-push-offer')) return;
+  localStorage.setItem('mc-push-offer', '1');
+  toast('Benachrichtigen, wenn miniCode dich braucht oder fertig ist?', { ok: true, ms: 15000, action: { label: 'Einschalten', run: togglePush } });
+}
+
+async function clearNotifications() {
+  if (!pushSupported) return;
+  const reg = await navigator.serviceWorker.getRegistration().catch(() => null);
+  if (reg && reg.getNotifications) for (const n of await reg.getNotifications()) n.close();
+}
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', async (ev) => {   // Benachrichtigung angetippt
+    const id = (ev.data || {}).agent;
+    if (!/^[a-f0-9]{32}$/.test(id || '') || $('app').hidden) return;
+    await loadAgents();
+    if (state.agents.some((a) => a.id === id)) { selectAgent(id); loadAgents(); }
+  });
+}
 
 boot();
 

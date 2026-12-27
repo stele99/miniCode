@@ -147,7 +147,8 @@ Ordner hält sie aus dem Repository. Es bleiben die letzten 5 Gespräche (`"sess
 - `"session_resume": true` in `settings.json` setzt beim interaktiven Start immer die letzte fort
 - `"session_save": false` schaltet das Speichern ab
 
-Ein abgebrochener Zug wird nicht gespeichert, der Stand davor bleibt. `/clear` beginnt ein neues
+Endet ein Zug vorzeitig (Stopp, Fehler beim Anbieter), bleiben seine fertigen Schritte im Verlauf und
+werden gespeichert, siehe „Nutzung“. `/clear` beginnt ein neues
 Gespräch in einer neuen Datei. Zwei Terminals im selben Verzeichnis schreiben in getrennte Dateien.
 Fortgesetzt wird mit Anbieter, Modell und Denkaufwand der Sitzung; `-p`/`-m`/`-e` legen etwas anderes
 fest, solange das Verlaufsformat passt (Claude-Anbieter untereinander, Azure und OpenAI-kompatible
@@ -169,7 +170,7 @@ Projekt eine Session in `~/projects/<projekt>`.
 - `/sessions` zeigt die Sessions unter dem Startordner (● = aktiv) und fragt, wohin; `/sessions 2`
   oder `/sessions api` wechselt direkt (Nummer oder Name)
 - `/neu [ordner] [name]`: neue Session, Ordner relativ zum Startordner (`.` = der Startordner selbst,
-  ohne Angabe ebenso); ohne Name heißt sie wie der Ordner
+  ohne Angabe ebenso); ohne Name heißt sie nach der ersten Anweisung
 - `/name <text>`: aktuelle Session benennen; der Name steht vorne in der Fußzeile
 - `/schliessen <nr|name>`: Session aus der Liste nehmen, das Gespräch bleibt im Projektordner liegen
 
@@ -180,7 +181,7 @@ in `~/.minicode/sessions.json`, die Gespräche wie bisher unter `<ordner>/.minic
 aktuelle Session.
 
 In der Web-Oberfläche stehen die Sessions in einer Leiste links: am PC (ab 900 px Breite) fest
-eingeblendet und über das Leisten-Symbol oben links ausblendbar, am Handy als Schublade über dasselbe
+eingeblendet (die Dateileiste rechts ab 1200 px) und über das Leisten-Symbol oben links ausblendbar, am Handy als Schublade über dasselbe
 Symbol. Antippen einer Session wechselt, der Stift benennt um, ✕ nimmt sie aus der Liste, **+** legt
 eine neue an (Ordner aus der Vorschlagsliste, Name optional). Nur die aktive Session ist mit dem Relay verbunden; nach einem Wechsel folgt die
 Oberfläche von selbst der neuen.
@@ -197,6 +198,14 @@ Oberfläche von selbst der neuen.
 - `settings.json` und Memory werden unter einer Sperre und atomar geschrieben. `/save` und
   `/connect` übernehmen nur, was diese Instanz geändert hat; Änderungen einer anderen Instanz
   (Favoriten, `/remote setup`, ...) bleiben erhalten.
+
+### Temporäre Chats
+
+`/temp [name]` (Web: **Temporär** in der Sessions-Leiste) beginnt einen Chat ohne Projekt, zum Beispiel für
+eine schnelle Frage oder eine angehängte Datei. Er bekommt einen eigenen Ordner
+`/tmp/minicode-chat-<id>`; dort laufen Befehle, dort liegen seine Dateien und sein Verlauf. Der
+Dateibrowser zeigt nur diesen Ordner. Schließen löscht alles, sonst geschieht das nach 10 Tagen ohne
+Nutzung. Räumt das System `/tmp` früher auf, etwa beim Neustart des Rechners, ist der Chat ebenfalls weg.
 
 ### Plan je Sitzung
 
@@ -378,15 +387,15 @@ Dutzende unzensierte Modelle hinter einem Schlüssel.
   5 oder 8 s ohne Ton, `ovi-image-to-video` 5 s mit Ton; Preise 0,13–0,69 $ je Clip). Die API
   animiert genau ein Bild als ersten Frame, ein Endbild gibt es nicht. `/videomodell [name|aus]`
   wählt das Modell, `/video <sek> [1:1|16:9|9:16]` macht die nächste Eingabe mit genau einem
-  angehängten Bild (`/bild <pfad>`) zu einem Videoauftrag; im Web-UI erscheint bei einem
-  angehängten Bild **Video erzeugen** mit Modellauswahl, Längen-Slider (nur die Längen, die das
-  Modell kann, höchstens 15 s), Formatwahl 1:1 / 16:9 / 9:16 und Preis. Das Format hat die API
+  angehängten Bild (`/bild <pfad>`) zu einem Videoauftrag; im Web-UI geht es unter einem
+  angehängten Bild über **Video**. Das Format hat die API
   nicht als Parameter: das Web-UI schneidet das Startbild vor dem Hochladen mittig auf
   720×720, 1280×720 oder 720×1280 zu, im Terminal erledigt das ffmpeg; liefert das Modell ein
   anderes Seitenverhältnis, schneidet miniCode die Ausgabe mit ffmpeg passend zu. Die Auflösung
   ist die Vorgabe des Modells (720p bzw. 768p). `POST /v1/videos` startet den Auftrag, miniCode
-  fragt alle 5 s den Status ab (35–70 s, bei Ovi 2–4 min; Abbrechen lässt den Auftrag beim
-  Anbieter weiterlaufen), lädt das MP4 als `<name>-video-<zeit>.mp4` in den Session-Ordner und
+  fragt alle 5 s den Status ab (35–70 s, bei Ovi 2–4 min; einzelne Aussetzer
+  werden überbrückt; nach einem Abbruch läuft der Auftrag beim Anbieter weiter, `/video holen <id>`
+  lädt den Clip später), lädt das MP4 als `<name>-video-<zeit>.mp4` in den Session-Ordner und
   zeigt es im Web-UI als Player mit Download-Link (dort höchstens 64 MB). Abgerechnet wird erst
   bei Fertigstellung; Clips bleiben beim Anbieter 7 Tage.
 
@@ -424,18 +433,29 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
   am PC wählen die Pfeiltasten, Tab oder Enter übernimmt, Esc schließt. miniCode schickt die Liste
   mit seinem Zustand mit, sie passt also immer zur laufenden Version und zum aktuellen Anbieter.
 - Über der Eingabe zeigt eine Zeile wie im Terminal, was gerade läuft (z.B. `⠼ bash sleep 30 3s`).
-- Die Oberfläche ist wie eine Chat-App aufgebaut: eigene Anweisungen als Blasen rechts, Ausgabe von
-  miniCode darunter, Rückfragen als Karte über dem Eingabefeld. In den Einstellungen (Zahnrad oben
-  rechts) unter **Darstellung** lassen sich **Schriftgröße** (12–26 px, am PC auch Strg/Cmd + Plus/Minus/0) und
-  **Design** (System, Hell, Dunkel) einstellen; beides merkt sich der Browser.
+- Die Oberfläche ist wie eine Chat-App aufgebaut: eigene Anweisungen als Blasen rechts, Antworten
+  darunter, Rückfragen als Karte über dem Eingabefeld. An jeder Anweisung stehen **Kopieren** und **Noch
+  einmal** (holt sie samt Bildern zurück ins Feld), unter jeder Antwort Kopieren, Dauer und Uhrzeit, nach
+  einem Abbruch auch **Weiter**. In den Einstellungen (Zahnrad oben rechts) unter **Darstellung** lassen
+  sich **Schriftgröße** (12–26 px, am PC auch Strg/Cmd + Plus/Minus/0) und **Design** (System, Hell,
+  Dunkel) einstellen; beides merkt sich der Browser.
+- **Modell** unter dem Eingabefeld öffnet die Auswahl: Modell (Suche, Favoriten mit Stern, Preise),
+  Denkaufwand, „Befehle vorher bestätigen“ und Anbieter. Orange heißt: Befehle laufen ohne Rückfrage.
+  Die Zeile unter dem Session-Namen zeigt Kontext und Kosten; Antippen nennt Details und bietet
+  **Zusammenfassen** und **Verlauf leeren**.
+- **Tastatur am PC:** Strg+K Modell, Strg+B Sessions, ↑ im leeren Feld holt die letzte Anweisung,
+  Losschreiben landet immer im Eingabefeld.
 - **Markdown:** Text des Modells zeigt das Handy formatiert an (Überschriften, fett/kursiv, Listen
   mit Aufgaben-Häkchen, Tabellen, Zitate, Links, Codeblöcke mit „Kopieren“), auch schon beim
   Streamen. Tool-Aufrufe und Befehlsausgaben bleiben Terminaltext. miniCode markiert dazu Text des
   Modells (`md: true`); der Renderer (`public/markdown.js`) baut DOM-Knoten statt HTML, eingebettetes
   HTML erscheint als Text, Links nur mit `http`/`https`.
-- **Befehlsausgaben** zeigt das Handy auf 3 Zeilen gekürzt (lange Zeilen brechen dort sonst in viele
-  um); Antippen klappt die Vorschau auf, die auch das Terminal zeigt. miniCode markiert sie dazu
-  (`tool: true`).
+- **Arbeitsschritte:** Jeder Tool-Aufruf ist eine Zeile mit Zustand und Dauer. Antippen zeigt den ganzen
+  Befehl und die Ausgabe (bis 8 000 Zeichen, mehr als im Terminal). Blöcke ab drei Schritten klappen ein,
+  sobald die Antwort kommt. miniCode meldet dafür die Ereignisse `step` und `result`.
+- **Dateinamen in Antworten** (`src/Cart.php:41`) öffnen die Datei an der genannten Zeile.
+- **Dateien anhängen:** 📎 nimmt neben Bildern jede Datei bis 64 MB (höchstens 10 je Anweisung). miniCode
+  legt sie im Temp-Ordner der Session ab und nennt dem Modell den Pfad.
 - **Dateien:** Rechts im Bild zeigt ein kleiner Dateibrowser den Ordner der aktiven Session (nur
   unterhalb des Startordners): Ordner antippen zum Hineinwechseln, über die Pfadleiste oder ↑ wieder
   heraus; › im Kopf der Leiste klappt sie ein, der Ordnerknopf in der Kopfzeile wieder aus (am
@@ -453,9 +473,10 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
   aus, bis 64 MB; alles dort wie Bilder nach 10 Tagen gelöscht). Auf iPhone/iPad (auch als
   installierte App) und Android öffnet **Herunterladen** bzw. ⤓ den Teilen-Dialog (In Fotos sichern,
   In Dateien sichern, iMovie …), statt die Oberfläche zu verlassen; Abbrechen führt zurück. Löschen:
-  Papierkorb in der Liste, nach Rückfrage – nur Dateien im Ordner der aktiven Session und nicht in
-  `.minicode`. miniCode liest, schreibt und löscht die Dateien selbst (Befehle
-  `files`/`file`/`download`/`delete`/`upload` über das Relay).
+  Papierkorb in der Liste, mit **Rückgängig** – nur Dateien im Ordner der aktiven Session und nicht in
+  `.minicode`. Gelöschte Dateien liegen 10 Tage in `~/.minicode/trash`. Was die Sandbox ausblendet
+  (`~/.minicode`, `sandbox_hide`), zeigt auch der Dateibrowser nicht. miniCode liest, schreibt und löscht die Dateien selbst (Befehle
+  `files`/`file`/`download`/`delete`/`restore`/`upload` über das Relay).
 - **Als App (PWA):** Die Oberfläche lässt sich auf den Startbildschirm legen und läuft dann in einem
   eigenen Fenster ohne Browserleiste. Android/Chrome und PC (Chrome, Edge): Menü → **App** →
   „Als App installieren“ (oder das Installieren-Symbol in der Adressleiste). iPhone/iPad: in Safari
@@ -480,20 +501,32 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
 - miniCode hält dauerhafte Verbindungen zum Relay offen (DNS und TLS nur einmal) und probiert beim
   Verbinden IPv6 und IPv4 mit kurzem Zeitlimit durch. `/remote` zeigt, wie lange eine Anfrage ans
   Relay im Mittel dauert.
-- Prompts, die während eines Zugs kommen, laufen danach der Reihe nach.
+- Prompts, die während eines Zugs kommen, laufen danach der Reihe nach. Sie stehen über dem
+  Eingabefeld als „Wartet“ und lassen sich mit ✕ zurücknehmen; der Text kommt dann zurück ins Feld.
+- **Benachrichtigungen** (Einstellungen → Benachrichtigungen): Web Push, wenn eine Rückfrage länger als
+  ein paar Sekunden offen ist oder ein Zug von mindestens 20 s endet. Wer die Session gerade ansieht,
+  bekommt nichts. In der Nachricht stehen der Name der Session und bei `ask_user` die Frage, nie der
+  Text eines Befehls. Auf iPhone/iPad geht es nur als App auf dem Home-Bildschirm. Der Schlüssel
+  (VAPID) entsteht beim ersten Gebrauch und liegt in der Datenbank; einzurichten ist nichts.
+- **Entwürfe:** Angefangener Text gehört zu seiner Session, bleibt beim Wechsel dort liegen und übersteht
+  das Neuladen. Solange etwas angefangen ist, wechselt die Oberfläche nicht von selbst zu einer anderen
+  Instanz.
+- Befehle verfallen, wenn miniCode sie nicht innerhalb von 5 Minuten abholt oder nach einem Absturz neu
+  gestartet wurde; der Verlauf nennt sie dann als „nicht zugestellt“.
 - **Mehrere Nutzer:** Anmeldung mit Google. Jeder sieht und steuert nur die miniCode-Instanzen der
   Geräte, die er selbst verknüpft hat.
 - **Diktieren:** Mikrofon-Knopf neben dem Eingabefeld (siehe unten).
 - **Bilder:** Büroklammer 📎 im Eingabefeld, am PC auch Einfügen (Strg+V) oder Hineinziehen
-  (siehe unten). Ist ein Bild angehängt, erscheint darunter **Bild bearbeiten mit**: „Chat-Modell“
-  schickt es wie bisher an das Chat-Modell, ein OpenUncensored-Bildmodell (z.B.
-  `qwen-image-3-edit`) bearbeitet es mit der eingegebenen Anweisung. Bei anderen Providern stehen
-  dort zusätzlich dessen Bild-verstehende Chatmodelle (bis zu 20, z. B. bei OpenRouter die
-  beliebtesten mit Bildeingabe); die Auswahl eines solchen Modells schaltet die Bildbearbeitung
-  aus und wechselt das Chat-Modell. Das Ergebnis erscheint als
-  Bild mit **Herunterladen** im Verlauf und wird zusätzlich im Ordner der Session gespeichert.
-  Bei genau einem Bild bietet **Video erzeugen** (OpenUncensored) die Modell-, Längen- und
-  Formatwahl; das Ergebnis erscheint als Player mit **Herunterladen**.
+  (siehe unten). Ist ein Bild angehängt, wählt man darunter, was damit geschieht:
+  - **Fragen** (Vorgabe): geht an das Chat-Modell. Die Liste zeigt die Bild-verstehenden Chatmodelle des
+    Anbieters (bis zu 20); ein anderes gilt ab dann für die ganze Session.
+  - **Bearbeiten** und **Video** (nur mit OpenUncensored-Zugang): Modell, bei Video auch Länge, Format mit
+    Vorschau des Ausschnitts, dazu der Preis. Vorgeschlagen wird das Format, das am wenigsten abschneidet.
+
+  Die Wahl gilt für genau eine Anweisung, danach steht wieder **Fragen**: Ein Bild geht nie unbemerkt an
+  ein kostenpflichtiges Modell. Das zuletzt benutzte Modell merkt sich der Browser. Unter einem
+  bearbeiteten Bild geht es mit **Weiter bearbeiten**, **Als Video** oder **Dazu fragen** direkt weiter;
+  **Noch einmal** an einer Anweisung holt Bilder, Text und Einstellungen zurück ins Eingabefeld.
 
 ### Nutzer und Freigabe
 
@@ -557,6 +590,15 @@ APP_DATA_DIR=$PWD/storage APP_URL=http://localhost:8080 ADMIN_EMAILS=ich@gmail.c
   GOOGLE_CLIENT_ID=… GOOGLE_CLIENT_SECRET=… php -S localhost:8080 -t public public/index.php
 ```
 
+Tests (laufen auch vor jedem Deploy, bis auf den Browsertest):
+
+```bash
+composer install && vendor/bin/phpunit      # Relay über HTTP
+python -m unittest discover tests           # Kommandozeile, braucht die Pakete aus cli/pyproject.toml
+python tests/browser/ablauf.py              # CLI, Relay und Browser zusammen, braucht playwright;
+                                            # ebenso chat.py (Oberfläche) und bilder.py (Bild, Video)
+```
+
 Für automatische Tests lassen sich die Google-Endpunkte mit `GOOGLE_AUTH_ENDPOINT` und
 `GOOGLE_TOKEN_ENDPOINT` auf einen Mock umbiegen.
 
@@ -612,12 +654,9 @@ einmal.
   1568 px an der längsten Seite und speichert sie neu (ohne EXIF/GPS); kleine Screenshots bleiben
   unverändert PNG. Vorschau mit × zum Entfernen; in der Blase der Anweisung erscheinen die Bilder
   klein, Antippen zeigt sie groß. Senden geht auch nur mit Bild, ohne Text (mit gewähltem
-  Bildmodell ist eine Anweisung nötig). Unter den Anhängen wählt **Bild bearbeiten mit** das
-  Chat-Modell (Bild verstehen) oder ein OpenUncensored-Bildmodell (Bild bearbeiten); bei anderem
-  Provider stehen zusätzlich dessen Bild-verstehende Chatmodelle (Top 20) zur Auswahl; siehe
-  „OpenUncensored“. Bei genau einem Bild kommt **Video erzeugen (Bild zu Video)** dazu: Modell,
-  Länge per Slider (was das Modell erlaubt, höchstens 15 s), Format 1:1 / 16:9 / 9:16 und der
-  Preis; das Startbild wird dafür im Browser passend zugeschnitten.
+  Bildmodell ist eine Anweisung nötig). Unter den Anhängen
+  wählt man **Fragen**, **Bearbeiten** oder **Video**, siehe oben; das Startbild eines Videos schneidet
+  der Browser passend zu.
 - **Terminal:** `/bild <pfad> [pfad …]` hängt Bilder an die nächste Eingabe (Pfade mit Leerzeichen in
   Anführungszeichen; eine Datei ins Terminal ziehen fügt ihren Pfad ein), `/bild` zeigt sie,
   `/bild weg` entfernt sie. Die Fußzeile zeigt `📎 2`. Ohne Pillow werden große Bilder nicht
@@ -699,12 +738,13 @@ Befehle:
   Sessions (siehe „Mehrere Sessions")
 - `/bild <pfad …>`, `/bild weg`: Bilder an die nächste Eingabe hängen bzw. wieder entfernen
 - `/bildmodell [name|aus]`: OpenUncensored-Bildmodell wählen, mit dem angehängte Bilder bearbeitet
-  werden (`/bildmodell` ohne Name zeigt die Auswahl); `aus` schickt Bilder wieder ans Chat-Modell
+  werden (`/bildmodell` ohne Name zeigt die Auswahl); `aus` schickt Bilder wieder ans Chat-Modell. Gilt fürs
+  Terminal; am Handy wählt man je Anweisung
 - `/videomodell [name|aus]`: OpenUncensored-Videomodell für Bild zu Video wählen; `/video <sek>
   [1:1|16:9|9:16]` macht die nächste Eingabe mit einem angehängten Bild zum Videoauftrag, `/video
   aus` nimmt ihn zurück
 - `/remote [an|aus|setup]`: Fernsteuerung übers Handy (siehe oben)
-- `/yolo`, `/memory`, `/save` (Einstellungen als Default), `/clear`, `/exit`
+- `/yolo [an|aus]` (an = ohne Rückfrage), `/memory`, `/save` (Einstellungen als Default), `/clear`, `/exit`
 
 Jeder Tool-Aufruf erscheint als eine Zeile (`● bash  befehl`), darunter die ersten Zeilen der
 Ausgabe. Vor einer Rückfrage steht der ganze Befehl. Subagenten zeigen nur ihre Befehle.
@@ -712,7 +752,9 @@ Ausgabe. Vor einer Rückfrage steht der ganze Befehl. Subagenten zeigen nur ihre
 Solange etwas läuft, zeigt die unterste Zeile mit Spinner und Sekundenzähler, was gerade passiert
 (Modell denkt nach, laufender bash-Befehl, je Subagent eine Angabe).
 
-Ctrl+C bricht den laufenden Zug ab (auch laufende Subagenten und deren Prozesse) und verwirft ihn;
-der Verlauf davor bleibt erhalten. Mehrzeilig eingefügter Text wird als eine Eingabe gesendet.
+Ctrl+C bricht den laufenden Zug ab (auch laufende Subagenten und deren Prozesse). Was der Zug schon
+getan hat, bleibt im Verlauf, dazu ein Hinweis auf den Abbruch: Das Modell kennt so seine
+Dateiänderungen, und „weiter“ setzt fort. Dasselbe gilt bei Fehlern des Anbieters. Ganz verworfen wird
+der Zug nur, wenn noch nichts passiert war, das Modell die Anfrage ablehnt oder der Verlauf nicht mehr
+ins Kontextfenster passt. Mehrzeilig eingefügter Text wird als eine Eingabe gesendet.
 Bash-Befehle laufen ohne stdin.
-# miniCode

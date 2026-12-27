@@ -89,6 +89,12 @@ jobs:
         if: hashFiles('phpunit.xml', 'phpunit.xml.dist') != ''
         run: vendor/bin/phpunit
 
+      - name: Tests der Kommandozeile
+        if: hashFiles('tests/test_cli.py') != ''
+        run: |
+          python3 -m pip install --quiet --break-system-packages ./cli
+          python3 -m unittest discover tests
+
       - name: Hinweise für den Server-Betrieb
         run: |
           if find . -name .htaccess -not -path './vendor/*' | grep -q .; then

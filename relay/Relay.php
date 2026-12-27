@@ -221,6 +221,12 @@ final class Relay
             'POST /agent/upload' => Agents::uploadImage(),
             'POST /agent/file' => Agents::uploadFile(),
             'POST /agent/video' => Agents::uploadVideo(),
+            // Benachrichtigungen
+            'GET /push/key' => Push::key(),
+            'POST /push/subscribe' => Push::subscribe(),
+            'POST /push/unsubscribe' => Push::unsubscribe(),
+            'POST /push/test' => Push::test(),
+            'POST /away' => Agents::away(),
             // Verknüpfen: miniCode startet und fragt ab, der Nutzer bestätigt den Code
             'POST /pair/start' => Agents::pairStart(),
             'POST /pair/poll' => Agents::pairPoll(),
@@ -342,8 +348,12 @@ final class Relay
   <aside id="side" class="side" aria-label="Sessions">
     <div class="side-head">
       <h2>Sessions</h2>
-      <button id="side-new" type="button" class="icon" aria-label="Neue Session" title="Neue Session"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+      <button id="side-new" type="button" class="icon" aria-label="Neue Session in einem anderen Ordner" title="Neue Session in einem anderen Ordner"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
       <button id="side-close" type="button" class="icon side-close" aria-label="Sessions schließen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    </div>
+    <div class="new-row">
+    <button id="new-chat" type="button" class="new-chat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4z"/></svg>Neuer Chat</button>
+    <button id="temp-chat" type="button" class="new-chat" title="Temporärer Chat ohne Projektordner. Wird beim Schließen oder nach 10 Tagen gelöscht." hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>Temporär</button>
     </div>
     <form id="new-session" class="new-session" hidden>
       <input id="new-session-path" placeholder="Ordner (. = Startordner)" autocomplete="off" autocapitalize="none" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="new-session-folders">
@@ -354,6 +364,7 @@ final class Relay
         <button type="submit" class="ok">Anlegen</button>
       </div>
     </form>
+    <input id="session-filter" class="session-filter" type="search" placeholder="Sessions suchen" aria-label="Sessions suchen" autocomplete="off" hidden>
     <ul id="sessions" class="sess-list"></ul>
     <p id="sessions-empty" class="side-empty dim"></p>
     <p id="sessions-root" class="side-foot dim"></p>
@@ -361,50 +372,70 @@ final class Relay
   <div id="side-scrim" class="scrim"></div>
   <div class="main-col">
   <header class="top">
-    <button id="side-open" type="button" class="icon" aria-label="Sessions" title="Sessions ein-/ausblenden"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M9.5 4.5v15"/></svg></button>
+    <button id="side-open" type="button" class="icon" aria-label="Sessions" title="Sessions ein-/ausblenden"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M9.5 4.5v15"/></svg><span id="side-dot" class="dot" hidden></span></button>
     <div class="title">
       <label class="agent-pick"><select id="agent" aria-label="miniCode-Instanz"></select><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></label>
-      <div class="sub"><span id="badge" class="badge"></span><span id="status" class="status"></span></div>
+      <button id="info-open" type="button" class="sub" aria-label="Kontext und Details" title="Kontext, Kosten und Details"><span id="badge" class="badge"></span><span id="status" class="status"></span></button>
     </div>
     <button id="files-open" type="button" class="icon" aria-label="Dateien" title="Dateien und Ordner"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg></button>
-    <button id="info-open" type="button" class="icon" aria-label="Details" title="Kontext, Modell und Kosten ansehen"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg></button>
     <button id="menu-open" type="button" class="icon" aria-label="Einstellungen" title="Einstellungen"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span id="menu-dot" class="dot" hidden></span></button>
     <div id="info" class="info" hidden></div>
   </header>
   <button id="older" type="button" class="older" hidden>↑ Älter laden</button>
-  <div id="log" class="log" aria-live="polite"></div>
+  <div id="log" class="log" role="log"></div>
+  <div id="empty" class="empty">
+    <h2 id="empty-title">Was soll miniCode tun?</h2>
+    <p id="empty-note" class="dim" hidden>Temporärer Chat ohne Projektordner. Er verschwindet mit seinen Dateien, wenn du ihn schließt, spätestens nach 10 Tagen ohne Nutzung.</p>
+    <div id="empty-ideas" class="ideas"></div>
+  </div>
+  <section id="welcome" class="welcome" hidden>
+    <h2 id="welcome-title">miniCode verbinden</h2>
+    <ol>
+      <li id="welcome-install">miniCode auf deinem Rechner installieren und im Projektordner starten: <code>minicode</code></li>
+      <li id="welcome-setup">Dort <code>/remote setup</code> eingeben. miniCode zeigt einen Code.</li>
+      <li id="welcome-start" hidden>miniCode im Projektordner starten: <code>minicode --remote</code></li>
+    </ol>
+    <button id="welcome-pair" type="button" class="ok">Code eingeben</button>
+    <p class="dim small">Sobald miniCode verbunden ist, geht es hier von selbst weiter.</p>
+  </section>
   <div class="dock">
+    <button id="to-end" type="button" class="to-end" aria-label="Zum Ende" title="Zum Ende" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14m6-6-6 6-6-6"/></svg></button>
+    <ul id="queue" class="queue" aria-label="Wartende Anweisungen" hidden></ul>
     <div id="activity" class="activity" hidden></div>
     <section id="question" class="question" hidden></section>
     <div id="slash" class="slash" role="listbox" aria-label="Slash-Befehle" hidden></div>
     <form id="send" class="composer">
       <div id="attachments" class="attachments" hidden></div>
-      <div id="image-choice" class="image-choice" hidden>
-        <label for="image-model">Bild bearbeiten mit</label>
-        <select id="image-model"></select>
-      </div>
-      <div id="video-choice" class="image-choice video-choice" hidden>
-        <label class="video-toggle"><input type="checkbox" id="video-on"> Video erzeugen (Bild zu Video)</label>
-        <div id="video-opts" hidden>
-          <select id="video-model" aria-label="Videomodell"></select>
-          <div class="video-row">
-            <label for="video-seconds">Länge</label>
-            <input type="range" id="video-seconds" min="0" max="0" step="1" value="0" disabled>
-            <output id="video-length" for="video-seconds">–</output>
-          </div>
-          <div class="segmented video-aspect" id="video-aspect" role="group" aria-label="Format">
-            <button type="button" data-aspect="1:1">1:1</button>
-            <button type="button" data-aspect="16:9" class="active">16:9</button>
-            <button type="button" data-aspect="9:16">9:16</button>
-          </div>
-          <div id="video-info" class="video-info"></div>
+      <div id="media" class="media" hidden>
+        <div class="segmented" id="media-mode" role="group" aria-label="Was soll mit dem Bild passieren?">
+          <button type="button" data-mode="chat">Fragen</button>
+          <button type="button" data-mode="edit">Bearbeiten</button>
+          <button type="button" data-mode="video">Video</button>
         </div>
+        <select id="image-model" aria-label="Modell"></select>
+        <div id="video-opts" class="video-opts" hidden>
+          <div id="video-crop" class="video-crop"><img alt="Bildausschnitt für das Video"></div>
+          <div class="video-side">
+            <div class="segmented" id="video-aspect" role="group" aria-label="Format">
+              <button type="button" data-aspect="9:16">9:16</button>
+              <button type="button" data-aspect="1:1">1:1</button>
+              <button type="button" data-aspect="16:9">16:9</button>
+            </div>
+            <div class="video-row">
+              <label for="video-seconds">Länge</label>
+              <input type="range" id="video-seconds" min="0" max="0" step="1" value="0">
+              <output id="video-length" for="video-seconds">–</output>
+            </div>
+          </div>
+        </div>
+        <p id="media-info" class="media-info" role="status"></p>
       </div>
       <textarea id="text" rows="1" placeholder="Anweisung an miniCode …" enterkeyhint="enter"></textarea>
       <div class="composer-row">
-        <button id="attach" type="button" class="icon attach" aria-label="Bild anhängen" title="Bild anhängen (auch einfügen oder hierher ziehen)" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 11.5 12 20a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.5 8.6a1.8 1.8 0 0 1-2.6-2.6L15 7"/></svg></button>
-        <input id="attach-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
-        <span class="hint" id="hint"></span>
+        <button id="attach" type="button" class="icon attach" aria-label="Bilder oder Dateien anhängen" title="Bilder oder Dateien anhängen (auch einfügen oder hierher ziehen)" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 11.5 12 20a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.5 8.6a1.8 1.8 0 0 1-2.6-2.6L15 7"/></svg></button>
+        <input id="attach-file" type="file" multiple hidden>
+        <button id="model-open" type="button" class="model-chip" title="Modell, Denkaufwand und Rückfragen" hidden><span id="model-label"></span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></button>
+        <span class="grow"></span>
         <button id="mic" type="button" class="icon mic" aria-label="Diktieren" hidden></button>
         <button id="stop" type="button" class="round stop" aria-label="Stopp" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg></button>
         <button id="submit" type="submit" class="round send" aria-label="Senden" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
@@ -439,6 +470,29 @@ final class Relay
     <p id="fileview-note" class="fileview-note dim" hidden></p>
   </div>
 </div>
+<dialog id="dialog" class="dialog" aria-labelledby="dialog-title">
+  <form id="dialog-form">
+    <h2 id="dialog-title"></h2>
+    <p id="dialog-text"></p>
+    <input id="dialog-input" autocomplete="off" aria-labelledby="dialog-title">
+    <div class="dialog-buttons">
+      <button id="dialog-cancel" type="button">Abbrechen</button>
+      <button id="dialog-ok" type="submit" class="ok"></button>
+    </div>
+  </form>
+</dialog>
+<dialog id="model-dialog" class="dialog sheet" aria-labelledby="model-title">
+  <div class="sheet-head">
+    <h2 id="model-title">Modell</h2>
+    <button id="model-close" type="button" class="icon" aria-label="Schließen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+  </div>
+  <input id="model-search" type="search" placeholder="Modell suchen" aria-label="Modell suchen" autocomplete="off" autocapitalize="none" spellcheck="false">
+  <ul id="model-list" class="model-list"></ul>
+  <div class="effort-row"><span>Denkaufwand</span><div class="segmented" id="effort" role="group" aria-label="Denkaufwand"></div></div>
+  <label class="setting"><span>Befehle vorher bestätigen<br><small class="dim">Kritische Befehle fragen immer.</small></span><input id="confirm-on" type="checkbox" class="switch" role="switch"></label>
+  <label class="setting"><span>Anbieter<br><small class="dim">Ein Wechsel beginnt ein neues Gespräch.</small></span><select id="provider"></select></label>
+</dialog>
+<div id="toasts" class="toasts" role="status"></div>
 <div id="lightbox" class="lightbox" hidden><img alt=""><p class="lightbox-status" hidden></p></div>
 <aside id="menu" class="menu" hidden>
   <div class="drawer">
@@ -464,6 +518,25 @@ final class Relay
         <button type="button" data-theme="light">Hell</button>
         <button type="button" data-theme="dark">Dunkel</button>
       </div>
+    </div>
+  </section>
+  <section id="keys-section">
+    <h2>Tastatur</h2>
+    <dl class="keys">
+      <dt><kbd>Enter</kbd></dt><dd>senden, mit <kbd>Shift</kbd> neue Zeile</dd>
+      <dt><kbd>↑</kbd></dt><dd>letzte Anweisung zurückholen (leeres Feld)</dd>
+      <dt><kbd>/</kbd></dt><dd>Befehle</dd>
+      <dt><kbd>Strg</kbd> <kbd>K</kbd></dt><dd>Modell wählen</dd>
+      <dt><kbd>Strg</kbd> <kbd>B</kbd></dt><dd>Sessions ein- und ausblenden</dd>
+      <dt><kbd>Esc</kbd></dt><dd>Fenster schließen</dd>
+    </dl>
+  </section>
+  <section id="push-section">
+    <h2>Benachrichtigungen</h2>
+    <p id="push-text" class="dim"></p>
+    <div class="row">
+      <button id="push-toggle" type="button" class="ok" hidden>Einschalten</button>
+      <button id="push-test" type="button" hidden>Testen</button>
     </div>
   </section>
   <section id="install-section" hidden>

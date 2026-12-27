@@ -33,6 +33,7 @@ import signal
 import subprocess
 import sys
 import ssl
+import stat
 import tempfile
 import threading
 import time
@@ -246,6 +247,10 @@ class HarnessError(Exception):
     """Erwartbarer Fehler (Konfiguration, Ablehnung) - wird ohne Traceback angezeigt."""
 
 
+class Refused(HarnessError):
+    """Modell oder Inhaltsfilter lehnt ab: der Zug wird ganz verworfen, sonst scheitert der naechste auch."""
+
+
 class Cancelled(Exception):
     """Der Nutzer hat den laufenden Zug abgebrochen."""
 
@@ -356,8 +361,39 @@ def cut(text: str, width: int) -> str:
     return text if len(text) <= width else text[:max(width - 1, 0)] + "…"
 
 
-def show_call(label: str, tool: str, text: str, full: bool = False) -> None:
+STEP_TEXT = 8_000     # Zeichen eines Befehls bzw. seiner Ausgabe, die das Handy zeigen kann
+_STEP_SEQ = itertools.count(1)
+
+
+def new_step() -> str:
+    """Kennung eines Arbeitsschritts; verbindet am Handy Aufruf und Ergebnis."""
+    return f"{os.getpid():x}-{int(time.time()):x}-{next(_STEP_SEQ)}"
+
+
+@contextlib.contextmanager
+def terminal_only():
+    """Ausgaben in diesem Block gehen nur ins Terminal, nicht ans Handy."""
+    before = getattr(TERMINAL_TEXT, "on", False)
+    TERMINAL_TEXT.on = True
+    try:
+        yield
+    finally:
+        TERMINAL_TEXT.on = before
+
+
+def end_step(step: str, text: str = "", note: str = "", bad: bool = False) -> None:
+    """Ergebnis eines Schritts ans Handy: dort laesst sich deutlich mehr aufklappen als im Terminal steht."""
+    if REMOTE is not None:
+        text = text.strip()
+        if len(text) > STEP_TEXT:
+            text = f"{text[:STEP_TEXT * 2 // 3]}\n… [{len(text) - STEP_TEXT} Zeichen ausgelassen] …\n{text[-STEP_TEXT // 3:]}"
+        REMOTE.emit("result", id=step, text=text, note=note, bad=bad)
+
+
+def show_call(label: str, tool: str, text: str, full: bool = False, step: str = "") -> None:
     """Kopfzeile eines Tool-Aufrufs. Aufrufer haelt PRINT_LOCK.
+
+    step: Kennung, wenn spaeter ein Ergebnis folgt (end_step); ohne gilt der Schritt als erledigt.
 
     Hauptagent: "● bash  befehl", Subagenten eingerueckt und gedimmt. full zeigt den ganzen
     Befehl (vor einer Rueckfrage muss der Nutzer sehen, was er bestaetigt).
@@ -375,10 +411,14 @@ def show_call(label: str, tool: str, text: str, full: bool = False) -> None:
         body = "\n".join([shown[0]] + [pad + l for l in shown[1:]] + ([pad + more] if more else []))
     else:
         body = cut(shown[0], width - len(head) - len(more) - 2) + (f" {more}" if more else "")
-    if sub:
-        print(color(head + body, "dim"))
-    else:
-        print("\n" + color("●", "green") + color(head[1:], "bold") + body)
+    if REMOTE is not None:
+        REMOTE.emit("step", id=step or new_step(), tool=tool, text=text.strip()[:STEP_TEXT], done=not step,
+                    **({"sub": label.removeprefix("sub:")} if sub else {}))
+    with terminal_only():
+        if sub:
+            print(color(head + body, "dim"))
+        else:
+            print("\n" + color("●", "green") + color(head[1:], "bold") + body)
 
 
 def show_result(body: str, note: str = "", bad: bool = False, limit: int = 4) -> None:
@@ -391,14 +431,11 @@ def show_result(body: str, note: str = "", bad: bool = False, limit: int = 4) ->
         parts.append(f"… +{len(lines) - limit} Zeilen")
     if not parts and not note:
         parts = ["(keine Ausgabe)"]
-    TOOL_OUTPUT.on = True  # Fernsteuerung: Ausgabe eines Befehls, das Handy kuerzt sie auf 3 Zeilen
-    try:
+    with terminal_only():  # das Handy bekommt die Ausgabe ueber end_step
         for i, part in enumerate(parts):
             print(color(("  ⎿ " if i == 0 else "    ") + part, "dim"))
         if note:
             print(color(("    " if parts else "  ⎿ ") + note, "red" if bad else "dim"))
-    finally:
-        TOOL_OUTPUT.on = False
 
 
 def read_lines(prompt: str) -> str:
@@ -423,12 +460,18 @@ def on_main(turn: Turn, fn):
                 raise Cancelled()
 
 
-def confirm(turn: Turn, label: str, command: str, cfg: dict) -> str | None:
+def reject_reason(ans: str) -> str:
+    """Grund einer Ablehnung. Das Handy schickt "nein: <Grund>", damit ein Grund wie "ja" oder "a"
+    nie als Zustimmung gelesen wird."""
+    return re.sub(r"^nein:\s*", "", ans.strip(), flags=re.I)
+
+
+def confirm(turn: Turn, label: str, command: str, cfg: dict, step: str = "") -> str | None:
     """Bash-Rueckfrage. None = ausfuehren, sonst Ablehnungstext fuers Modell."""
     def prompt():
         with PRINT_LOCK:
             STATUS.clear()
-            show_call(label, "bash", command, full=True)
+            show_call(label, "bash", command, full=True, step=step)
             if not cfg["confirm_bash"]:  # inzwischen "immer" gewaehlt (wartende Rueckfrage)
                 return None
             try:
@@ -446,7 +489,7 @@ def confirm(turn: Turn, label: str, command: str, cfg: dict) -> str | None:
             return None
         if ans.lower() in ("n", "no", "nein"):
             return "Der Nutzer hat den Befehl abgelehnt."
-        return f"Der Nutzer hat den Befehl abgelehnt: {ans}"
+        return f"Der Nutzer hat den Befehl abgelehnt: {reject_reason(ans)}"
     return on_main(turn, prompt)
 
 
@@ -686,12 +729,13 @@ def guard_check(command: str, cfg: dict, label: str, turn: Turn) -> str | None:
     return f"{GUARD_LABELS.get(category, GUARD_LABELS['harmless'])}, {round(p * 100)} %"
 
 
-def confirm_critical(turn: Turn, label: str, tool: str, command: str, reason: str) -> str | None:
+def confirm_critical(turn: Turn, label: str, tool: str, command: str, reason: str, step: str = "") -> str | None:
     """Rueckfrage fuer kritische Befehle: immer, ohne 'immer akzeptieren', Enter = nein."""
     def prompt():
         with PRINT_LOCK:
-            show_call(label, tool, command, full=True)
-            print(color(f"  ⚠ {reason}", "red"))
+            show_call(label, tool, command, full=True, step=step)
+            with terminal_only():
+                print(color(f"  ⚠ {reason}", "red"))
             try:
                 ans = ask_line("  Wirklich ausführen? [j=ja · Enter=nein · Text=ablehnen mit Grund] ",
                                {"type": "critical", "title": tool, "command": command,
@@ -704,7 +748,7 @@ def confirm_critical(turn: Turn, label: str, tool: str, command: str, reason: st
         if ans.lower() in ("", "n", "no", "nein"):
             return ("Der Nutzer hat den bestaetigungspflichtigen Befehl abgelehnt. Fuehre ihn nicht "
                     "in anderer Form aus; frag nach, wenn du nicht weiterkommst.")
-        return f"Der Nutzer hat den bestaetigungspflichtigen Befehl abgelehnt: {ans}"
+        return f"Der Nutzer hat den bestaetigungspflichtigen Befehl abgelehnt: {reject_reason(ans)}"
     return on_main(turn, prompt)
 
 
@@ -846,6 +890,15 @@ SANDBOX_HINT = ("[Sandbox: Schreiben geht nur im Projektverzeichnis und unter /t
 
 
 def run_bash(args: dict, cfg: dict, label: str, turn: Turn) -> str:
+    step = new_step()
+    try:
+        return run_bash_step(args, cfg, label, turn, step)
+    except BaseException as e:
+        end_step(step, note="abgebrochen" if isinstance(e, (Cancelled, KeyboardInterrupt)) else describe(e), bad=True)
+        raise
+
+
+def run_bash_step(args: dict, cfg: dict, label: str, turn: Turn, step: str) -> str:
     command = args["command"]
     sandbox = sandbox_state(cfg) == "an"
     outside = sandbox and args.get("outside") is True
@@ -861,16 +914,18 @@ def run_bash(args: dict, cfg: dict, label: str, turn: Turn) -> str:
         reason = "Läuft ohne Sandbox, kann außerhalb des Projektverzeichnisses schreiben" + (
             f" · {reason}" if reason else "")
     if reason:
-        rejection = confirm_critical(turn, label, tool, command, reason)
+        rejection = confirm_critical(turn, label, tool, command, reason, step)
         if rejection:
+            end_step(step, note="abgelehnt", bad=True)
             return rejection
     elif cfg["confirm_bash"]:
-        rejection = confirm(turn, label, command, cfg)
+        rejection = confirm(turn, label, command, cfg, step)
         if rejection:
+            end_step(step, note="abgelehnt", bad=True)
             return rejection
     else:
         with PRINT_LOCK:
-            show_call(label, tool, command)
+            show_call(label, tool, command, step=step)
     # Eigene Prozessgruppe: bei Timeout/Abbruch stirbt der ganze Prozessbaum, nicht nur die Shell.
     # stdin=/dev/null: ein Befehl, der Eingabe erwartet, haengt nicht und stiehlt keine Tastatureingaben.
     first = command.strip().splitlines()[0] if command.strip() else ""
@@ -914,9 +969,10 @@ def run_bash(args: dict, cfg: dict, label: str, turn: Turn) -> str:
     if sandbox and not outside and proc.returncode != 0 and (
             "Read-only file system" in body or "Permission denied" in body):
         out += "\n" + SANDBOX_HINT
+    failed = bool(note) or proc.returncode != 0
+    end_step(step, body, (note or f"exit {proc.returncode}").strip("[]") if failed else "", failed)
     if label == "main":  # Subagenten zeigen nur ihre Befehle, die Ausgaben fasst ihr Bericht zusammen
         with PRINT_LOCK:
-            failed = note or proc.returncode != 0
             show_result(body.replace("[stderr]\n", ""),
                         (note or f"exit {proc.returncode}").strip("[]") if failed else "", bad=True)
     return clip(out)
@@ -1125,6 +1181,24 @@ def image_from_relay(meta: dict) -> dict:
     return make_image(data, mime, w, h, name, tilde(store_image(data, mime, rid)), relay_id=rid)
 
 
+PENDING_FILES: list = []  # Dateien der naechsten Eingabe vom Handy (Relay-Angaben)
+
+
+def take_files() -> list[Path]:
+    """Dateien vom Handy in den Temp-Ordner der Session legen: das Modell liest sie dort mit bash."""
+    items, PENDING_FILES[:] = PENDING_FILES[:], []
+    out = []
+    for f in items:
+        folder = Path(session_tmp() or tempfile.gettempdir()) / "anhang"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        try:
+            raw = REMOTE.fetch(f"/api/agent/upload?id={f['id']}", timeout=120, limit=FILE_UPLOAD_BYTES + 1)
+        except Exception as e:
+            raise HarnessError(f"{f.get('name') or 'Datei'} nicht geladen: {describe(e)}") from e
+        out.append(write_upload_file(folder, str(f.get("name") or "datei"), raw))
+    return out
+
+
 def image_label(img: dict, n: int) -> str:
     size = f" ({img['w']}×{img['h']})" if img.get("w") else ""
     return f"Bild {n}: {img['name']}{size}"
@@ -1205,6 +1279,7 @@ def prune_images(force: bool = False) -> None:
         return
     _IMAGES_PRUNED[0] = now
     prune_session_tmp(now - IMAGE_KEEP_DAYS * 86400)
+    prune_trash(now - IMAGE_KEEP_DAYS * 86400)
     try:
         files = list(IMAGE_DIR.iterdir())
     except OSError:
@@ -1355,7 +1430,7 @@ def cached_image_models(cfg: dict) -> list[dict]:
             if found and remote is not None:
                 try:
                     remote.refresh_catalog(cfg)
-                    remote.emit("state", image=image_state(cfg))
+                    remote.partial(image=image_state(cfg))
                 except Exception:
                     pass
         threading.Thread(target=load, daemon=True).start()
@@ -1376,6 +1451,7 @@ def image_model_label(m: dict) -> str:
 IMAGE_CHAT_TOP = 20              # so viele Bild-verstehende Chatmodelle des Providers fuers UI
 
 _IMAGE_CHAT_MODELS: dict = {}    # provider -> Top-Bild-Chatmodelle (Bild verstehen)
+_IMAGE_CHAT_ALL: dict = {}       # dieselbe Liste ungekuerzt
 _IMAGE_CHAT_LOADING: set = set()
 _IMAGE_CHAT_RETRY: dict = {}     # provider -> fruehester neuer Versuch nach einem Fehlschlag
 
@@ -1389,7 +1465,9 @@ def fetch_image_chat_models(cfg: dict, provider: str) -> list[str]:
     if fn is None:
         _IMAGE_CHAT_MODELS[provider] = []
         return []
-    found = list(dict.fromkeys(str(m) for m in fn() if m))[:IMAGE_CHAT_TOP]
+    found = list(dict.fromkeys(str(m) for m in fn() if m))
+    _IMAGE_CHAT_ALL[provider] = found
+    found = found[:IMAGE_CHAT_TOP]
     _IMAGE_CHAT_MODELS[provider] = found
     _IMAGE_CHAT_RETRY.pop(provider, None)
     return found
@@ -1412,7 +1490,7 @@ def cached_image_chat_models(cfg: dict, provider: str) -> list[str]:
             remote = REMOTE
             if remote is not None and provider in _IMAGE_CHAT_MODELS:
                 try:
-                    remote.emit("state", image=image_state(cfg))
+                    remote.partial(image=image_state(cfg))
                 except Exception:
                     pass
         threading.Thread(target=load, daemon=True).start()
@@ -1422,14 +1500,19 @@ def cached_image_chat_models(cfg: dict, provider: str) -> list[str]:
 def image_state(cfg: dict) -> dict:
     """Aktives Bildmodell und Auswahl fuer das Web-UI (Modellliste erst nach dem Laden)."""
     current = str(cfg.get("image_model") or "")
-    models = cached_image_models(cfg)
-    out = [{"id": m["id"], "label": image_model_label(m), "max": m["max_input"]} for m in models]
-    if current and not any(it["id"] == current for it in out):
+    # Ohne Zugang nichts anbieten: die Liste ist oeffentlich, das Bearbeiten scheiterte erst danach
+    models = cached_image_models(cfg) if openuncensored_endpoint(cfg)[1] else []
+    out = [{"id": m["id"], "label": image_model_label(m), "name": m["name"], "max": m["max_input"],
+            "price": m["price"], "price_input": m["price_input"]} for m in models]
+    if current and openuncensored_endpoint(cfg)[1] and not any(it["id"] == current for it in out):
         out.append({"id": current, "label": current, "max": MAX_IMAGES})
     provider = str(cfg.get("provider") or "")
     chat = [{"id": mid, "label": model_label(mid, provider)}
             for mid in cached_image_chat_models(cfg, provider)]
-    return {"model": current, "models": out, "chat": chat, "provider": provider}
+    # direct: Prompts nehmen das Bildmodell je Anweisung an (Feld edit), /bildmodell ist nicht noetig
+    return {"model": current, "models": out, "chat": chat, "provider": provider, "direct": True,
+            "blind": bool(chat) and provider == "openuncensored"
+            and str(cfg.get("model")) not in _IMAGE_CHAT_ALL.get(provider, [cfg.get("model")])}
 
 
 def resolve_image_model(cfg: dict, arg: str) -> str:
@@ -1508,6 +1591,12 @@ def edit_image_openuncensored(cfg: dict, model: str, prompt: str, images: list[d
     raw64 = item.get("b64_json") or item.get("url") or ""
     if not isinstance(raw64, str) or not raw64:
         raise HarnessError("Bildbearbeitung: Antwort enthält kein Bild.")
+    if raw64.startswith("https://"):  # Anbieter liefert trotz b64_json nur eine Adresse
+        try:
+            with urllib.request.urlopen(raw64, timeout=120) as r:
+                raw64 = base64.b64encode(r.read(60_000_000)).decode()
+        except OSError as e:
+            raise HarnessError(f"Bildbearbeitung: fertiges Bild nicht ladbar ({e})") from e
     if raw64.startswith("data:") and "," in raw64:
         raw64 = raw64.split(",", 1)[1]
     try:
@@ -1545,8 +1634,7 @@ def save_edited_image(raw: bytes, mime: str, source: str) -> Path:
         return path
 
 
-def run_image_edit(cfg: dict, prompt: str, images: list[dict]) -> None:
-    model = str(cfg.get("image_model") or "")
+def run_image_edit(cfg: dict, prompt: str, images: list[dict], model: str) -> None:
     if not model:
         raise HarnessError("Kein Bildmodell gewählt (/bildmodell).")
     info = next((m for m in cached_image_models(cfg) if m["id"] == model), None)
@@ -1555,7 +1643,8 @@ def run_image_edit(cfg: dict, prompt: str, images: list[dict]) -> None:
         raise HarnessError(f"{model} nimmt höchstens {limit} Bild(er) (angehängt: {len(images)}).")
     prompt = prompt.strip()
     with PRINT_LOCK:
-        show_call("main", "bild", f"{model} · {len(images)} Bild{'er' if len(images) != 1 else ''}: {cut(prompt, 80)}")
+        step = new_step()
+        show_call("main", "bild", step=step, text=f"{model} · {len(images)} Bild{'er' if len(images) != 1 else ''}: {cut(prompt, 80)}")
     t0 = time.monotonic()
     with STATUS.task(f"Bild {model}", Turn()):
         raw, mime, how = edit_image_openuncensored(cfg, model, prompt, images)
@@ -1572,6 +1661,7 @@ def run_image_edit(cfg: dict, prompt: str, images: list[dict]) -> None:
     note = (f"{w}×{h} · " if w and h else "") + model + f" · {secs:.0f}s" + (f" · {how}" if how else "")
     with PRINT_LOCK:
         show_result(f"Bild gespeichert: {path.name}", note=note)
+    end_step(step, f"Gespeichert: {path.name}", note)
     if remote is not None and display is not None:
         try:
             res = remote.post_bytes(f"/api/agent/upload?name={urllib.parse.quote(path.name)}", display)
@@ -1594,6 +1684,8 @@ _VIDEO_MODELS: list = []          # Bild-zu-Video-Modelle von OpenUncensored (zu
 _VIDEO_MODELS_AT = 0.0
 _VIDEO_MODELS_LOADING = False
 _VIDEO_MODELS_RETRY = 0.0
+VIDEO_RETRIES = 8                 # Statusabfragen in Folge, die scheitern duerfen (Netz, Anbieter)
+PENDING_EDIT: str | None = None    # Bildmodell der naechsten Eingabe vom Handy: '' = Chat, None = /bildmodell gilt
 PENDING_VIDEO: dict | None = None  # Videoauftrag fuer die naechste Eingabe (Web-UI oder /video)
 
 
@@ -1683,7 +1775,7 @@ def cached_video_models(cfg: dict) -> list[dict]:
             remote = REMOTE
             if found and remote is not None:
                 try:
-                    remote.emit("state", video=video_state(cfg))
+                    remote.partial(video=video_state(cfg))
                 except Exception:
                     pass
         threading.Thread(target=load, daemon=True).start()
@@ -1705,13 +1797,13 @@ def video_model_label(m: dict) -> str:
 def video_state(cfg: dict) -> dict:
     """Aktives Videomodell und Auswahl fuer das Web-UI (Modellliste erst nach dem Laden)."""
     current = str(cfg.get("video_model") or "")
-    models = cached_video_models(cfg)
+    models = cached_video_models(cfg) if openuncensored_endpoint(cfg)[1] else []
     out = [{"id": m["id"], "label": video_model_label(m), "name": m["name"],
             "seconds": m["seconds"], "default_seconds": m["default_seconds"],
             "resolutions": m["resolutions"], "default_resolution": m["default_resolution"],
             "prices": m["prices"], "price": m["price"], "audio": m["audio"],
             "wait": m["wait"]} for m in models]
-    if current and not any(it["id"] == current for it in out):
+    if current and openuncensored_endpoint(cfg)[1] and not any(it["id"] == current for it in out):
         out.insert(0, {"id": current, "label": current, "name": current, "seconds": [5],
                        "default_seconds": 5, "resolutions": [], "default_resolution": None,
                        "prices": [], "price": 0, "audio": False, "wait": []})
@@ -1757,6 +1849,18 @@ def choose_video_model(cfg: dict, current: str = "") -> str | None:
 def set_video_request(req: dict | None) -> None:
     global PENDING_VIDEO
     PENDING_VIDEO = req
+
+
+def set_edit_request(model: str | None) -> None:
+    global PENDING_EDIT
+    PENDING_EDIT = model
+
+
+def take_edit(cfg: dict) -> str:
+    """Bildmodell fuer diese Eingabe: die Wahl vom Handy gilt genau einmal, sonst /bildmodell."""
+    global PENDING_EDIT
+    model, PENDING_EDIT = PENDING_EDIT, None
+    return str(cfg.get("image_model") or "") if model is None else model
 
 
 def take_video() -> dict | None:
@@ -1889,8 +1993,17 @@ def _video_download(cfg: dict, video_id: str) -> bytes:
 def _video_wait(cfg: dict, video_id: str) -> dict:
     """Status abfragen, bis der Clip fertig oder gescheitert ist."""
     deadline = time.monotonic() + VIDEO_WAIT_LIMIT
+    misses = 0
     while True:
-        info = _ou_json(cfg, f"/videos/{video_id}")
+        try:
+            info = _ou_json(cfg, f"/videos/{video_id}", timeout=30)
+        except HarnessError:  # der Clip ist bestellt und wird bezahlt: nicht beim ersten Aussetzer aufgeben
+            misses += 1
+            if misses > VIDEO_RETRIES:
+                raise
+            time.sleep(VIDEO_POLL_SECONDS)
+            continue
+        misses = 0
         st = str(info.get("status") or "")
         if st == "completed":
             return info
@@ -1898,7 +2011,7 @@ def _video_wait(cfg: dict, video_id: str) -> dict:
             err = info.get("error")
             if isinstance(err, dict):
                 err = err.get("message") or err.get("code")
-            raise HarnessError(f"Video fehlgeschlagen: {err or st}")
+            raise VideoFailed(f"Video fehlgeschlagen: {err or st}")
         if time.monotonic() >= deadline:
             raise HarnessError("Video: Zeitlimit beim Warten überschritten (der Auftrag läuft beim Anbieter weiter).")
         time.sleep(VIDEO_POLL_SECONDS)
@@ -1954,11 +2067,14 @@ def run_video_generation(cfg: dict, prompt: str, img: dict, req: dict) -> None:
     if aspect and aspect not in VIDEO_ASPECTS:
         raise HarnessError("Format: 1:1, 16:9 oder 9:16.")
     img = video_image_for_aspect(img, aspect)
+    usual = (info or {}).get("wait") or []
+    hint = f" (meist {usual[0]}–{usual[1]} s)" if len(usual) == 2 else ""
     with PRINT_LOCK:
-        show_call("main", "video", f"{model} · {seconds}s" + (f" · {aspect}" if aspect else "")
+        step = new_step()
+        show_call("main", "video", step=step, text=f"{model} · {seconds}s" + (f" · {aspect}" if aspect else "")
                   + f": {cut(prompt, 80)}")
     t0 = time.monotonic()
-    with STATUS.task(f"Video {model}", Turn()):
+    with STATUS.task(f"Video {model}{hint}", Turn()):
         payload = {"model": model, "prompt": prompt, "seconds": seconds,
                    "image": f"data:{img['mime']};base64,{img['data']}"}
         if resolution:
@@ -1968,17 +2084,49 @@ def run_video_generation(cfg: dict, prompt: str, img: dict, req: dict) -> None:
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", video_id):
             raise HarnessError("Video: Antwort enthält keine gültige Video-id.")
         try:
-            done = _video_wait(cfg, video_id)
-        except KeyboardInterrupt:
-            with PRINT_LOCK:
-                print(color(f"\n⚠ Videoauftrag {video_id} läuft beim Anbieter weiter und kann bei Fertigstellung abgerechnet werden.", "yellow"))
+            done, raw = collect_video(cfg, video_id)
+        except VideoFailed:
             raise
-        raw = _video_download(cfg, video_id)
+        except (KeyboardInterrupt, HarnessError):
+            with PRINT_LOCK:
+                print(color(f"\n⚠ Der Videoauftrag läuft beim Anbieter weiter und kann abgerechnet werden. "
+                            f"Abholen (bis zu 7 Tage): /video holen {video_id}", "yellow"))
+            raise
+    end_step(step, deliver_video(raw, done, img.get("name") or "bild", model, seconds, aspect, time.monotonic() - t0))
+
+
+class VideoFailed(HarnessError):
+    """Der Anbieter meldet den Auftrag als gescheitert: abzuholen gibt es nichts."""
+
+
+def collect_video(cfg: dict, video_id: str) -> tuple[dict, bytes]:
+    """Auf den Clip warten und ihn laden, mit einem zweiten Versuch beim Laden."""
+    done = _video_wait(cfg, video_id)
+    try:
+        return done, _video_download(cfg, video_id)
+    except HarnessError:
+        time.sleep(VIDEO_POLL_SECONDS)
+        return done, _video_download(cfg, video_id)
+
+
+def fetch_video(cfg: dict, video_id: str) -> None:
+    """/video holen <id>: Clip eines Auftrags, dessen Zug abgebrochen wurde."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", video_id):
+        raise HarnessError("/video holen <id>")
+    t0 = time.monotonic()
+    with STATUS.task(f"Video {video_id}", Turn()):
+        done, raw = collect_video(cfg, video_id)
+    seconds = done.get("seconds")
+    deliver_video(raw, done, video_id, str(done.get("model") or "Video"),
+                  int(seconds) if str(seconds or "").isdigit() else 0, "", time.monotonic() - t0)
+
+
+def deliver_video(raw: bytes, done: dict, name: str, model: str, seconds: int, aspect: str, secs: float) -> str:
+    """Clip zuschneiden, im Session-Ordner ablegen und im Web-UI zeigen. Liefert eine Zeile dazu."""
     raw = normalize_video_aspect(raw, aspect)
-    path = save_video(raw, img.get("name") or "bild")
-    secs = time.monotonic() - t0
+    path = save_video(raw, name)
     ou = done.get("ou") if isinstance(done.get("ou"), dict) else {}
-    note = [model, f"{seconds}s"]
+    note = [model] + ([f"{seconds}s"] if seconds else [])
     if aspect:
         note.append(aspect)
     note.append(f"{len(raw) / 1_000_000:.1f} MB")
@@ -1996,11 +2144,12 @@ def run_video_generation(cfg: dict, prompt: str, img: dict, req: dict) -> None:
         try:
             res = remote.post_bytes(f"/api/agent/video?name={urllib.parse.quote(path.name)}", raw, timeout=300)
             remote.emit("video", id=res.get("id"), name=path.name, path=path.name,
-                        model=model, seconds=seconds, aspect=aspect)
+                        model=model, **({"seconds": seconds} if seconds else {}), aspect=aspect)
         except Exception as e:
             msg = _error_text(e) if isinstance(e, urllib.error.HTTPError) else describe(e)
             with PRINT_LOCK:
                 print(color(f"⚠ Video nicht ans Web-UI übertragen: {msg}", "yellow"))
+    return f"Gespeichert: {path.name} · {' · '.join(note)}"
 
 
 VIEW_IMAGE_TOOL = {
@@ -2482,6 +2631,12 @@ def system_prompt(is_sub: bool, cfg: dict, plan: str = "") -> str:
         environment=environment, bash=bash, memory=memory,
         **({} if is_sub else {"plan": PROMPT_PLAN.format(file=plan) if plan else ""}),
         critical=PROMPT_CRITICAL_GUARD if guard else PROMPT_CRITICAL_NO_GUARD)
+    if temp_chat(os.getcwd()):
+        prompt += ("\n# Temporärer Chat\nDieser Chat gehört zu keinem Projekt; das Arbeitsverzeichnis ist ein "
+                   "eigener, anfangs leerer Ordner, der später gelöscht wird. Beantworte Fragen direkt aus "
+                   "deinem Wissen und nimm Werkzeuge nur, wenn sie wirklich helfen (rechnen, angehängte "
+                   "Dateien lesen, etwas ausprobieren, eine gewünschte Datei erzeugen). Führe kein "
+                   "Projekt-Memory.\n")
     found = project_instructions()
     if found:
         name, text = found
@@ -2610,7 +2765,7 @@ class AnthropicBackend:
         if msg.stop_reason == "refusal":
             # Nichts in den Verlauf uebernehmen: der Aufrufer verwirft den Zug
             cat = getattr(getattr(msg, "stop_details", None), "category", None)
-            raise HarnessError(f"Das Modell hat die Anfrage abgelehnt (Kategorie: {cat or 'unbekannt'}).")
+            raise Refused(f"Das Modell hat die Anfrage abgelehnt (Kategorie: {cat or 'unbekannt'}).")
         if msg.content:
             # Antwort unveraendert anhaengen (Thinking-Bloecke muessen erhalten bleiben)
             self.messages.append({"role": "assistant", "content": msg.content})
@@ -2880,7 +3035,7 @@ class AzureOpenAIBackend:
         if incomplete:
             reason = getattr(final.incomplete_details, "reason", None)
             if reason == "content_filter":
-                raise HarnessError("Der Azure-Content-Filter hat die Antwort blockiert.")
+                raise Refused("Der Azure-Content-Filter hat die Antwort blockiert.")
             on_text("\n[Ausgabelimit erreicht]\n")
         calls = []
         for item in final.output:
@@ -2936,7 +3091,7 @@ class AzureOpenAIBackend:
                         c["args"] += tc.function.arguments or ""
                 finish = ch.finish_reason or finish
         if finish == "content_filter":
-            raise HarnessError(f"Der Content-Filter von {self.name} hat die Antwort blockiert.")
+            raise Refused(f"Der Content-Filter von {self.name} hat die Antwort blockiert.")
         if usage:
             self.cost += usage_cost(usage)
         if usage and getattr(usage, "prompt_tokens", None):
@@ -3336,6 +3491,28 @@ def make_backend(cfg: dict, model: str, effort: str):
 _SESSION_SEQ = itertools.count()
 
 
+ABORT_NOTE = "[Hinweis von miniCode: Der letzte Zug endete vorzeitig"
+ABORTED_CALL = "[abgebrochen, bevor ein Ergebnis vorlag; der Aufruf kann teilweise ausgefuehrt worden sein]"
+
+
+def open_calls(messages: list) -> list[str]:
+    """IDs der Tool-Aufrufe ohne Ergebnis (Claude-Messages oder Responses-Items)."""
+    asked, answered = [], set()
+    get = lambda b, k: b.get(k) if isinstance(b, dict) else getattr(b, k, None)
+    for m in messages:
+        if m.get("type") == "function_call":
+            asked.append(m["call_id"])
+        elif m.get("type") == "function_call_output":
+            answered.add(m["call_id"])
+        elif isinstance(m.get("content"), list):
+            for b in m["content"]:
+                if get(b, "type") == "tool_use":
+                    asked.append(get(b, "id"))
+                elif get(b, "type") == "tool_result":
+                    answered.add(get(b, "tool_use_id"))
+    return [i for i in asked if i not in answered]
+
+
 class Agent:
     def __init__(self, cfg: dict, is_sub: bool = False, label: str = "main"):
         self.cfg, self.is_sub, self.label = cfg, is_sub, label
@@ -3352,8 +3529,10 @@ class Agent:
         self.session_file = session_dir() / f"{stamp}-{os.getpid()}{f'-{n}' if n else ''}.json"
         self.system = self.build_system()
         self.turn_start = 0
+        self.results: dict = {}            # fertige Tool-Aufrufe des laufenden Schritts: id -> Ergebnis
         self.remote_id = uuid.uuid4().hex  # Session-ID = Instanz-ID im Relay, wird mit gespeichert
         self.name = ""                     # Name der Session (/name)
+        self.auto_title = False            # nach der ersten Anweisung benennen (/neu ohne Namen)
 
     def build_system(self) -> str:
         """Der Prompt nennt die Plan-Datei des Gespraechs (Subagenten fuehren keinen Plan)."""
@@ -3497,8 +3676,38 @@ class Agent:
                 STATUS.reset()
                 end_line()
 
+    def settle(self, e: BaseException) -> bool:
+        """Nach Abbruch oder Fehler: behaelt, was der Zug schon getan hat, und macht den Verlauf gueltig.
+
+        Dateiaenderungen lassen sich nicht zuruecknehmen, also muss das Modell sie kennen. Offene
+        Tool-Aufrufe bekommen ein Ergebnis, dazu kommt ein Hinweis. False = Zug verworfen (es war noch
+        nichts passiert, das Modell hat abgelehnt oder der Verlauf passt nicht ins Fenster).
+        """
+        msgs = self.backend.messages
+        new = msgs[self.turn_start:]
+        kind = lambda m: m.get("role") == "assistant" or m.get("type") == "function_call"
+        if isinstance(e, Refused) or is_overflow(e) or is_overflow(e.__cause__ or e) or not any(map(kind, new)):
+            del msgs[self.turn_start:]
+            return False
+        missing = open_calls(new)
+        if missing:
+            self.backend.add_tool_results([(i, self.results.get(i) or ABORTED_CALL) for i in missing])
+            drop_images(msgs)
+        why = "vom Nutzer abgebrochen" if isinstance(e, (KeyboardInterrupt, Cancelled)) else f"Fehler: {cut(describe(e), 200)}"
+        self.backend.add_user(f"{ABORT_NOTE} ({why}). Ausgefuehrte Befehle und Dateiaenderungen bestehen "
+                              "weiter. Mach erst weiter, wenn der Nutzer es sagt, und pruefe dann den Stand.]")
+        self.turn_start = len(msgs)
+        return True
+
     def execute(self, calls, turn: Turn) -> list[tuple[str, str | dict]]:
+        self.results = {}
+
         def one(call):
+            out = run(call)
+            self.results[out[0]] = out[1]  # bleibt erhalten, wenn ein spaeterer Aufruf abbricht
+            return out
+
+        def run(call):
             cid, name, args = call
             if TRUNCATED in args:
                 return cid, ("Fehler: Tool-Aufruf war abgeschnitten oder kein gueltiges JSON und "
@@ -3540,8 +3749,6 @@ class Agent:
             # Bei Ctrl+C nicht auf die Threads warten: turn.cancel stoppt sie beim naechsten Schritt
             pool.shutdown(wait=False, cancel_futures=True)
 
-
-# --------------------------------------------------------------------------- Sitzung
 
 def session_dir() -> Path:
     return Path.cwd() / ".minicode" / "sessions"
@@ -3651,7 +3858,9 @@ def prompt_text(m) -> str | None:
             return None
         texts = [p.get("text") for p in content if isinstance(p, dict) and p.get("type") in ("text", "input_text")]
         content = texts[-1] if texts else None
-    return content if isinstance(content, str) and content != VIEW_NOTE else None
+    if not isinstance(content, str) or content == VIEW_NOTE or content.startswith(ABORT_NOTE):
+        return None
+    return content
 
 
 def session_prompts(data: dict) -> list[str]:
@@ -3772,6 +3981,8 @@ def register_session(agent: "Agent", touch: bool = True) -> None:
         return [entry] + [e for e in entries if e["id"] != entry["id"]]
     try:
         index_change(change)
+        if temp_chat(os.getcwd()):
+            os.utime(os.getcwd())  # benutzt: Aufraeumen erst IMAGE_KEEP_DAYS danach
     except OSError as e:
         print(color(f"⚠ Session-Verzeichnis nicht gespeichert ({describe(e)})", "yellow"))
 
@@ -3790,6 +4001,37 @@ def in_root(path) -> bool:
     except (OSError, RuntimeError):
         return False
     return p == ROOT or ROOT in p.parents
+
+
+# Temporaere Chats (/temp) brauchen keinen Projektordner: jeder bekommt einen eigenen unter /tmp. Dort
+# liegen auch Verlauf und Plan, mit dem Ordner ist also alles weg (Schliessen, 10 Tage ungenutzt, oft
+# auch ein Neustart des Rechners). Erkannt werden sie am Pfad.
+TEMP_CHAT = re.compile(r"/tmp/minicode-chat-([0-9a-f]{32})")
+
+
+def temp_chat(path) -> str:
+    """ID des temporaeren Chats, zu dem der Ordner gehoert, sonst ''. Nur eigene, echte Ordner."""
+    m = TEMP_CHAT.fullmatch(str(path))
+    if not m:
+        return ""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return ""
+    return m.group(1) if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() else ""
+
+
+def drop_temp_chat(path) -> None:
+    """Ordner eines temporaeren Chats samt Verlauf und Projekt-Memory loeschen."""
+    if not temp_chat(path):
+        return
+    shutil.rmtree(path, ignore_errors=True)
+    shutil.rmtree(Path.home() / ".minicode" / "projects" / str(path).replace(os.sep, "-"), ignore_errors=True)
+
+
+def browse_root() -> Path:
+    """Oberster Ordner im Dateibrowser: der Startordner, im temporaeren Chat dessen eigener."""
+    return Path.cwd() if temp_chat(os.getcwd()) else ROOT
 
 
 def subfolders() -> list[str]:
@@ -3878,6 +4120,19 @@ def prune_session_tmp(cutoff: float) -> None:
                 shutil.rmtree(d, ignore_errors=True)
         except OSError:
             pass
+    for d in Path("/tmp").glob("minicode-chat-*"):
+        sid = temp_chat(d)
+        try:
+            if sid and d.stat().st_mtime < cutoff and sid != _SESSION_LOCK[1] and not open_elsewhere(sid):
+                drop_temp_chat(d)
+        except OSError:
+            pass
+    gone = [e["id"] for e in index_read() if TEMP_CHAT.fullmatch(e["cwd"]) and not temp_chat(e["cwd"])]
+    if gone:
+        try:
+            index_change(lambda es: [e for e in es if e["id"] not in gone])
+        except OSError:
+            pass
     known = {e["id"] for e in index_read()}
     try:
         locks = list(LOCK_DIR.glob("*.lock"))
@@ -3895,7 +4150,7 @@ def prune_session_tmp(cutoff: float) -> None:
 
 def root_sessions(agent: "Agent") -> list[dict]:
     """Sessions unter dem Startordner, die geladene zuerst, dann die zuletzt benutzten."""
-    entries = [e for e in index_read() if in_root(e["cwd"])]
+    entries = [e for e in index_read() if in_root(e["cwd"]) or temp_chat(e["cwd"])]
     current = next((e for e in entries if e["id"] == agent.remote_id), None)
     if current is None:  # noch nie gespeichert (leer, ohne Namen): trotzdem anzeigen
         current = {"id": agent.remote_id, "name": agent.name, "cwd": os.getcwd(),
@@ -3908,12 +4163,14 @@ def root_sessions(agent: "Agent") -> list[dict]:
 
 
 def session_folder(e: dict) -> str:
+    if temp_chat(e["cwd"]):
+        return "temporär"
     rel = os.path.relpath(e["cwd"], ROOT)
     return "./" if rel == "." else rel
 
 
 def session_title(e: dict) -> str:
-    return e.get("name") or Path(e["cwd"]).name or e["cwd"]
+    return e.get("name") or ("Temporärer Chat" if temp_chat(e["cwd"]) else Path(e["cwd"]).name) or e["cwd"]
 
 
 def session_when(e: dict) -> str:
@@ -3927,7 +4184,7 @@ def sessions_state(agent: "Agent") -> list[dict]:
     """Liste fuers Handy (state.sessions)."""
     return [{"id": e["id"], "name": session_title(e), "path": session_folder(e),
              "active": e["id"] == agent.remote_id, "updated": session_when(e),
-             "elsewhere": open_elsewhere(e["id"])}
+             "elsewhere": open_elsewhere(e["id"]), "temp": bool(temp_chat(e["cwd"]))}
             for e in root_sessions(agent)[:50]]
 
 
@@ -3982,25 +4239,29 @@ def remote_follow(cfg: dict, agent: "Agent") -> None:
         return
     if r.id != agent.remote_id:
         r.emit("switched", to=agent.remote_id, name=session_title({"name": agent.name, "cwd": os.getcwd()}))
-        session = r.session
+        session, left = r.session, r.queue_state()
         remote_stop()
         if not remote_start(cfg, session, agent, quiet=True):
             return
+        if left:  # galten der alten Session: nicht in der neuen ausfuehren, aber auch nicht verschweigen
+            REMOTE.emit("notice", text="Nach dem Session-Wechsel nicht ausgeführt: "
+                        + " · ".join(f"„{it['text']}“" for it in left))
     REMOTE.state(cfg, agent)
 
 
 def switch_session(cfg: dict, agent: "Agent", entry: dict) -> "Agent":
     """Aktuelle Session sichern, in den Ordner der anderen wechseln und sie laden."""
     target = Path(entry["cwd"])
-    if not in_root(target):
+    if not in_root(target) and not temp_chat(target):
         raise HarnessError(f"{target} liegt nicht unter dem Startordner {tilde(str(ROOT))}.")
     if not target.is_dir():
         raise HarnessError(f"Ordner {tilde(str(target))} gibt es nicht (mehr).")
     if not claim_session(entry["id"]):
         raise HarnessError(f"{session_title(entry)} ist gerade in einer anderen miniCode-Instanz geöffnet.")
+    leaving = os.getcwd() if temp_chat(os.getcwd()) and not agent.backend.messages else ""
     if agent.backend.messages:
         save_session(cfg, agent)
-    else:
+    elif not leaving:
         # auch leer in der Liste behalten (z.B. die Haupt-Session im Startordner); fruehere leere,
         # unbenannte Sessions desselben Ordners ersetzt sie, damit sich keine Leichen sammeln
         here = os.getcwd()
@@ -4019,6 +4280,7 @@ def switch_session(cfg: dict, agent: "Agent", entry: dict) -> "Agent":
         os.chdir(before)
         claim_session(agent.remote_id)
         raise
+    drop_temp_chat(leaving)  # nie benutzt: nichts aufheben
     PENDING_IMAGES[:] = SESSION_IMAGES.pop(new.remote_id, [])
     if not new.backend.messages:
         register_session(new, touch=entry.get("updated") is None)
@@ -4035,8 +4297,27 @@ def new_session(cfg: dict, agent: "Agent", args: list[str]) -> "Agent":
         raise HarnessError(f"Neue Sessions nur im Startordner {tilde(str(ROOT))} oder darunter.")
     if not target.is_dir():
         raise HarnessError(f"Ordner {tilde(str(target))} gibt es nicht.")
-    name = " ".join(args[1:]).strip()[:80] or target.name or str(target)
-    return switch_session(cfg, agent, {"id": uuid.uuid4().hex, "name": name, "cwd": str(target), "file": ""})
+    name = " ".join(args[1:]).strip()[:80]
+    new = switch_session(cfg, agent, {"id": uuid.uuid4().hex, "name": name, "cwd": str(target), "file": ""})
+    new.auto_title = not name
+    return new
+
+
+def new_temp_chat(cfg: dict, agent: "Agent", name: str = "") -> "Agent":
+    """/temp [name]: Chat ohne Projekt in einem eigenen Ordner unter /tmp."""
+    sid = uuid.uuid4().hex
+    target = Path(f"/tmp/minicode-chat-{sid}")
+    try:
+        target.mkdir(mode=0o700)
+    except OSError as e:
+        raise HarnessError(f"Temporärer Ordner nicht anlegbar: {e.strerror or e}") from e
+    try:
+        new = switch_session(cfg, agent, {"id": sid, "name": name[:80], "cwd": str(target), "file": ""})
+    except BaseException:
+        drop_temp_chat(target)
+        raise
+    new.auto_title = not name
+    return new
 
 
 def print_sessions(found: list[dict], agent: "Agent") -> None:
@@ -4061,10 +4342,16 @@ def show_resumed(data: dict, agent: "Agent") -> None:
 def run_subagent(args: dict, cfg: dict, turn: Turn, parent=None) -> str:
     label = f"sub:{args.get('name', 'agent')}"
     with PRINT_LOCK:
-        show_call("main", f"subagent {label[4:]}", " ".join(args["task"].split()))
+        step = new_step()
+        show_call("main", f"subagent {label[4:]}", " ".join(args["task"].split()), step=step)
     t0 = time.monotonic()
     sub = Agent(cfg, is_sub=True, label=label)
-    result = sub.run(args["task"], turn)
+    try:
+        result = sub.run(args["task"], turn)
+    except BaseException as e:
+        end_step(step, note=describe(e), bad=True)
+        raise
+    end_step(step, result)
     if parent is not None:  # Kosten des Subagenten zur Sitzungssumme zaehlen
         parent.cost = getattr(parent, "cost", 0.0) + getattr(sub.backend, "cost", 0.0)
     with PRINT_LOCK:
@@ -4077,8 +4364,8 @@ def run_subagent(args: dict, cfg: dict, turn: Turn, parent=None) -> str:
 # Slash-Befehle: (Name, Argumente, Beschreibung). Quelle fuer /help und das Auswahlmenue.
 # --------------------------------------------------------------------------- Fernsteuerung
 
+TERMINAL_TEXT = threading.local()  # .on: stdout-Schreiben geht nur ins Terminal (terminal_only)
 MODEL_TEXT = threading.local()  # .on: stdout-Schreiben kommt gerade aus dem Text des Modells
-TOOL_OUTPUT = threading.local()  # .on: stdout-Schreiben ist die Vorschau einer Befehlsausgabe (show_result)
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x01\x02]")
 
 # Dateibrowser im Web-UI: Ordnerliste und Textvorschau, nur unter dem Startordner.
@@ -4092,19 +4379,30 @@ FILE_UPLOAD_BYTES = 64 * 1024 * 1024    # Datei-Uploads aus dem Web-UI (das Rela
 MAX_UPLOAD_FILES = 20                   # Dateien je Upload-Befehl (wie das Relay)
 
 
-def browse_path(rel: str) -> Path:
-    """Pfad aus dem Dateibrowser (relativ zum Startordner) aufloesen, nie darueber hinaus."""
+def secret_path(p: Path, cfg: dict) -> bool:
+    """Liegt der Pfad in dem, was auch die Sandbox ausblendet (Zugangsdaten)?"""
+    real = Path(os.path.realpath(p))
+    hidden = [str(CONFIG_PATH.parent), "~/.config/anthropic", *(cfg.get("sandbox_hide") or [])]
+    return any(in_root_of(Path(os.path.realpath(os.path.expanduser(h))), real) for h in hidden)
+
+
+def browse_path(rel: str, cfg: dict) -> Path:
+    """Pfad aus dem Dateibrowser (relativ zum Startordner) aufloesen, nie darueber hinaus und nie zu
+    Zugangsdaten."""
     raw = str(rel or "").strip().replace("\\", "/").lstrip("/")
-    p = (ROOT / raw).resolve()
-    if not in_root(p):
-        raise HarnessError(f"nur Dateien unter {tilde(str(ROOT))}")
+    top = browse_root()
+    p = (top / raw).resolve()
+    if not in_root_of(top, p):
+        raise HarnessError(f"nur Dateien unter {tilde(str(top))}")
+    if secret_path(p, cfg):
+        raise HarnessError("Zugangsdaten zeigt der Dateibrowser nicht")
     return p
 
 
 def browse_rel(p: Path) -> str:
     """Pfad relativ zum Startordner fuer den Dateibrowser ("" = Startordner selbst)."""
     try:
-        rel = p.resolve().relative_to(ROOT).as_posix()
+        rel = p.resolve().relative_to(browse_root()).as_posix()
     except ValueError:
         return ""
     return "" if rel == "." else rel
@@ -4151,6 +4449,52 @@ def write_upload_file(folder: Path, name: str, raw: bytes) -> Path:
     raise AssertionError("unreachable")
 
 
+TRASH_DIR = CONFIG_PATH.parent / "trash"  # im Dateibrowser geloeschte Dateien, IMAGE_KEEP_DAYS Tage
+
+
+def trash_put(p: Path, token: str) -> None:
+    """Datei in den Papierkorb verschieben: <token>/file und <token>/path (woher sie kam)."""
+    folder = TRASH_DIR / token
+    folder.mkdir(parents=True, mode=0o700)
+    try:
+        (folder / "path").write_text(str(p))
+        shutil.move(str(p), str(folder / "file"))
+    except BaseException:
+        if p.exists() or p.is_symlink():  # Verschieben gescheitert: keinen halben Eintrag lassen
+            shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+
+def trash_restore(token: str) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{16,32}", token):
+        raise HarnessError("Unbekannter Eintrag im Papierkorb")
+    folder = TRASH_DIR / token
+    try:
+        target = Path((folder / "path").read_text())
+    except OSError as e:
+        raise HarnessError("Nicht mehr im Papierkorb") from e
+    if not in_root_of(browse_root(), target):
+        raise HarnessError(f"nur Dateien unter {tilde(str(browse_root()))}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    stem, tail = target.stem, target.suffix
+    for n in itertools.count(1):  # inzwischen neu angelegte Dateien nicht ueberschreiben
+        if not (target.exists() or target.is_symlink()):
+            break
+        target = target.with_name(f"{stem}-{n}{tail}")
+    shutil.move(str(folder / "file"), str(target))
+    shutil.rmtree(folder, ignore_errors=True)
+    return target
+
+
+def prune_trash(cutoff: float) -> None:
+    try:
+        for folder in TRASH_DIR.iterdir():
+            if folder.stat().st_mtime < cutoff:
+                shutil.rmtree(folder, ignore_errors=True)
+    except OSError:
+        pass
+
+
 class Remote:
     """Fernsteuerung ueber ein Relay (remote/ im Repo, PHP + SQLite) auf dem eigenen Webserver.
 
@@ -4179,7 +4523,9 @@ class Remote:
         self.cmd_after = 0                       # letzter schon zugestellter Befehl (vom Relay)
         self.sent_catalog = None                 # zuletzt geschickte Befehlsliste (JSON)
         self.events: queue.Queue = queue.Queue()
-        self.inbox: queue.Queue = queue.Queue()  # Prompts vom Handy
+        self.cfg = cfg
+        self.waiting: list = []                  # Prompts vom Handy, aelteste zuerst
+        self.cmd = 0                             # Befehls-id des Prompts, der gerade laeuft
         self.answers: dict = {}                  # Frage-id -> Antworten vom Handy (Liste, aelteste zuerst)
         self.open_question = None
         self.busy = False
@@ -4273,12 +4619,12 @@ class Remote:
         """Ordnerinhalt fuer den Dateibrowser im Web-UI (Klick auf Ordner oder Dateien)."""
         rel = ""
         try:
-            p = browse_path(path)
+            p = browse_path(path, self.cfg)
             rel = browse_rel(p)
             if not p.is_dir():
                 raise HarnessError("kein Ordner")
             try:
-                children = list(p.iterdir())
+                children = [c for c in p.iterdir() if not secret_path(c, self.cfg)]
             except OSError as e:
                 raise HarnessError(e.strerror or str(e)) from e
             children.sort(key=lambda c: (not c.is_dir(), c.name.casefold()))
@@ -4291,7 +4637,8 @@ class Remote:
                     continue
                 entries.append({"name": c.name, "dir": is_dir, "size": size})
             parent = None if rel == "" else (rel.rsplit("/", 1)[0] if "/" in rel else "")
-            self.emit("files", req=req, path=rel, parent=parent, root=ROOT.name or str(ROOT),
+            self.emit("files", req=req, path=rel, parent=parent,
+                      root="Temporär" if temp_chat(os.getcwd()) else ROOT.name or str(ROOT),
                       entries=entries, truncated=len(children) > BROWSE_MAX)
         except Exception as e:
             msg = str(e) if isinstance(e, HarnessError) else (e.strerror if isinstance(e, OSError) and e.strerror else describe(e))
@@ -4302,7 +4649,7 @@ class Remote:
         Videos als Player ueber das Relay (wie ein erzeugtes Video)."""
         rel = ""
         try:
-            p = browse_path(path)
+            p = browse_path(path, self.cfg)
             rel = browse_rel(p)
             if not p.is_file():
                 raise HarnessError("keine Datei")
@@ -4365,7 +4712,7 @@ class Remote:
         """Datei zum Herunterladen ans Relay hochladen; das Web-UI laedt sie von dort (10 Tage Aufbewahrung)."""
         rel = ""
         try:
-            p = browse_path(path)
+            p = browse_path(path, self.cfg)
             rel = browse_rel(p)
             if not p.is_file():
                 raise HarnessError("keine Datei")
@@ -4395,30 +4742,50 @@ class Remote:
         """Datei loeschen, nur im Ordner der aktiven Session und nicht in .minicode (Session-Daten)."""
         rel = ""
         try:
-            p = browse_path(path)
+            p = browse_path(path, self.cfg)
             rel = browse_rel(p)
             if not in_root_of(Path(os.getcwd()), p):  # aktuelle Session - nicht andere Ordner im Startordner
                 raise HarnessError(f"nur Dateien im Ordner dieser Session ({tilde(os.getcwd())})")
-            if ".minicode" in p.relative_to(ROOT).parts:
+            if ".minicode" in p.relative_to(browse_root()).parts:
                 raise HarnessError("Dateien in .minicode werden nicht gelöscht")
             if p.is_dir():
                 raise HarnessError("Ordner werden nicht gelöscht")
             if not p.exists():
                 raise HarnessError("Datei gibt es nicht mehr")
-            p.unlink()
-            self.emit("deleted", req=req, path=rel, name=p.name)
+            trash_put(p, req)
+            self.emit("deleted", req=req, path=rel, name=p.name, undo=req)
             with PRINT_LOCK:
                 STATUS.clear()
-                print(color(f"🗑 {rel or p.name} gelöscht", "dim"), file=self.real_stdout, flush=True)
+                print(color(f"🗑 {rel or p.name} gelöscht (Papierkorb: {tilde(TRASH_DIR)})", "dim"), file=self.real_stdout, flush=True)
         except Exception as e:
             msg = str(e) if isinstance(e, HarnessError) else (e.strerror if isinstance(e, OSError) and e.strerror else describe(e))
             self.emit("deleted", req=req, path=rel, error=msg)
+
+    def send_models(self, query: str, req: str) -> None:
+        """Modellsuche beim Anbieter fuer die Auswahl im Web-UI."""
+        provider = self.cfg["provider"]
+        try:
+            found = search_models(self.cfg, provider, query)[:40]
+            self.emit("models", req=req, items=[[m, price_label(m, provider)] for m in found])
+        except Exception as e:
+            self.emit("models", req=req, error=describe(e))
+
+    def send_restore(self, token: str, req: str) -> None:
+        """Geloeschte Datei aus dem Papierkorb zuruecklegen ("Rueckgaengig" im Web-UI)."""
+        try:
+            p = trash_restore(token)
+            self.emit("restored", req=req, path=browse_rel(p), name=p.name)
+            with PRINT_LOCK:
+                STATUS.clear()
+                print(color(f"↩ {browse_rel(p) or p.name} wiederhergestellt", "dim"), file=self.real_stdout, flush=True)
+        except Exception as e:
+            self.emit("restored", req=req, error=str(e) if isinstance(e, HarnessError) else describe(e))
 
     def receive_files(self, folder: str, req: str, files: list[dict]) -> None:
         """Dateien aus dem Web-UI (im Relay gespeichert) in einen Ordner unter dem Startordner legen."""
         rel, written = "", []
         try:
-            p = browse_path(folder)
+            p = browse_path(folder, self.cfg)
             rel = browse_rel(p)
             if not p.is_dir():
                 raise HarnessError("kein Ordner")
@@ -4594,16 +4961,34 @@ class Remote:
         self.emit("activity", items=items)
 
     def output(self, text: str) -> None:
-        if text.startswith("\r"):  # Statuszeile mit Spinner: nur im Terminal
+        if getattr(TERMINAL_TEXT, "on", False) or text.startswith("\r"):  # Statuszeile mit Spinner: nur im Terminal
             return
         text = ANSI.sub("", text)
         if text:
             if getattr(MODEL_TEXT, "on", False):
                 self.emit("out", text=text, md=True)
-            elif getattr(TOOL_OUTPUT, "on", False):
-                self.emit("out", text=text, tool=True)
             else:
                 self.emit("out", text=text)
+
+    # -- Warteschlange der Prompts vom Handy
+    def take(self) -> dict | None:
+        with self.lock:
+            return self.waiting.pop(0) if self.waiting else None
+
+    def queue_state(self) -> list[dict]:
+        with self.lock:
+            return [{"id": it["cmd"], "text": cut(" ".join(it["text"].split()), 300),
+                     "images": len(it["images"]) + len(it["files"])} for it in self.waiting[:50]]
+
+    def partial(self, **data) -> None:
+        """Einzelne Angaben melden; busy und question immer mit, aeltere Oberflaechen brauchen sie."""
+        self.emit("state", busy=self.busy, question=self.open_question, **data)
+
+    def prompt_event(self, text: str, **extra) -> None:
+        """Eingabe im Verlauf zeigen; cmd verbindet sie mit dem, was die Oberflaeche geschickt hat."""
+        if self.from_phone and self.cmd:
+            extra["cmd"] = self.cmd
+        self.emit("prompt", text=text, **extra)
 
     def refresh_catalog(self, cfg: dict) -> None:
         """Befehlsliste nach dem Modell-Laden erneut schicken, falls sie sich geaendert hat."""
@@ -4612,15 +4997,16 @@ class Remote:
             key = json.dumps(catalog, sort_keys=True)
             if key != self.sent_catalog:  # nur bei Aenderung (Relay fuehrt den Zustand zusammen)
                 self.sent_catalog = key
-                self.emit("state", commands=catalog)
+                self.partial(commands=catalog)
         except Exception:
             pass
 
     def state(self, cfg: dict | None = None, agent=None, **extra) -> None:
-        data = {"busy": self.busy, "question": self.open_question, "images": MAX_IMAGES, **extra}
+        data = {"busy": self.busy, "question": self.open_question, "images": MAX_IMAGES,
+                "queue": self.queue_state(), "trash": True, **extra}
         if agent is not None and not getattr(agent, "is_sub", False):
             try:
-                data["name"] = agent.name or Path.cwd().name
+                data["name"] = session_title({"name": agent.name, "cwd": os.getcwd()})
                 data["sessions"] = sessions_state(agent)
                 data["root"] = ROOT.name or str(ROOT)
             except Exception:
@@ -4629,6 +5015,18 @@ class Remote:
             data["status"] = status(cfg, agent)
             data["model"] = cfg.get("model", "")
             data["provider"] = cfg.get("provider", "")
+            data["effort"], data["efforts"] = cfg.get("effort", ""), EFFORTS
+            data["confirm"] = bool(cfg.get("confirm_bash", True))
+            data["favorites"] = favorite_models(cfg, data["provider"])
+            data["search"] = data["provider"] == "openrouter"  # Liste ist gekuerzt: ueber "models" suchen
+            data["files"] = True                               # Prompts nehmen beliebige Dateien an
+            if agent is not None:
+                try:
+                    b = agent.backend
+                    data["ctx"] = {"used": b.used, "window": agent.window()[0], "exact": bool(b.exact),
+                                   "cost": round(float(getattr(b, "cost", 0) or 0), 4)}
+                except Exception:
+                    pass
             try:
                 data["image"] = image_state(cfg)
             except Exception:
@@ -4725,19 +5123,24 @@ class Remote:
                 continue
             for cmd in res.get("commands", []):
                 after = max(after, int(cmd["id"]))
-                self.handle(cmd.get("kind"), cmd.get("data") or {})
+                self.handle(cmd.get("kind"), cmd.get("data") or {}, int(cmd["id"]))
             if not res.get("commands") and res.get("retry"):
                 # Relay antwortet sofort statt zu warten (schont seine PHP-Threads): kurz Pause
                 self.stopped.wait(min(float(res["retry"]), 5000) / 1000)
 
-    def handle(self, kind: str, data: dict) -> None:
+    def handle(self, kind: str, data: dict, cid: int = 0) -> None:
         if kind == "prompt":
             text = str(data.get("text") or "").strip()
             images = [m for m in data.get("images") or []
                       if isinstance(m, dict) and re.fullmatch(r"[0-9a-f]{32}", str(m.get("id") or ""))]
-            if not text and not images:
+            files = [f for f in data.get("files") or []
+                     if isinstance(f, dict) and re.fullmatch(r"[0-9a-f]{32}", str(f.get("id") or ""))][:MAX_IMAGES]
+            if not text and not images and not files:
                 return
-            item = {"text": text, "images": images[:MAX_IMAGES]}
+            item = {"text": text, "images": images[:MAX_IMAGES], "files": files, "cmd": cid}
+            edit = data.get("edit")
+            if images and isinstance(edit, dict) and re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._/-]{0,99})?", str(edit.get("model") or "")):
+                item["edit"] = str(edit.get("model") or "")
             video = data.get("video")
             if isinstance(video, dict):
                 model = str(video.get("model") or "")
@@ -4749,10 +5152,16 @@ class Remote:
                 if (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", model) and 1 <= seconds <= 20
                         and aspect in VIDEO_ASPECTS):
                     item["video"] = {"model": model, "seconds": seconds, "aspect": aspect}
-            self.inbox.put(item)
+            with self.lock:
+                self.waiting.append(item)
             if self.busy:
-                self.emit("notice", text="Kommt nach dem laufenden Zug dran.")
+                self.partial(queue=self.queue_state())
             self.wake()
+        elif kind == "unqueue":
+            wanted = str(data.get("text") or "")
+            with self.lock:
+                self.waiting[:] = [it for it in self.waiting if str(it["cmd"]) != wanted]
+            self.partial(queue=self.queue_state())
         elif kind == "answer":
             with self.lock:
                 q = self.open_question
@@ -4775,6 +5184,21 @@ class Remote:
             path, req = str(data.get("text") or "").strip(), str(data.get("req") or "")
             if path and re.fullmatch(r"[0-9a-f]{16,32}", req):
                 threading.Thread(target=self.send_delete, args=(path, req), daemon=True).start()
+        elif kind == "favorite":
+            model = str(data.get("text") or "").strip()
+            if model:
+                def star():
+                    toggle_favorite(self.cfg, self.cfg["provider"], model)
+                    self.partial(favorites=favorite_models(self.cfg, self.cfg["provider"]))
+                threading.Thread(target=star, daemon=True).start()
+        elif kind == "models":
+            query, req = str(data.get("text") or "").strip(), str(data.get("req") or "")
+            if query and re.fullmatch(r"[0-9a-f]{16,32}", req):
+                threading.Thread(target=self.send_models, args=(query, req), daemon=True).start()
+        elif kind == "restore":
+            token, req = str(data.get("text") or ""), str(data.get("req") or "")
+            if re.fullmatch(r"[0-9a-f]{16,32}", req):
+                threading.Thread(target=self.send_restore, args=(token, req), daemon=True).start()
         elif kind == "upload":
             folder, req = str(data.get("text") or "").strip(), str(data.get("req") or "")
             files = [f for f in (data.get("files") or [])
@@ -4895,11 +5319,11 @@ def answer_label(question: dict, ans: str) -> str:
             return "Ausführen"
         if t.lower() in {"a", "immer", "always"}:
             return "Immer ausführen"
-        return "Ablehnen" if t.lower() in no else f"Ablehnen: {t}"
+        return "Ablehnen" if t.lower() in no else f"Ablehnen: {reject_reason(t)}"
     if kind == "critical":
         if t.lower() in yes:
             return "Ja, ausführen"
-        return "Ablehnen" if t == "" or t.lower() in no else f"Ablehnen: {t}"
+        return "Ablehnen" if t == "" or t.lower() in no else f"Ablehnen: {reject_reason(t)}"
     options = question.get("options") or []
     if t.isdigit() and 1 <= int(t) <= len(options):
         return f"{t}) {options[int(t) - 1]}"
@@ -4971,7 +5395,8 @@ def remote_start(cfg: dict, session=None, agent=None, quiet: bool = False) -> bo
     if agent is not None:
         agent.remote_id = REMOTE.id  # in der Sitzung mit speichern, damit /resume weiter verbindet
     if not quiet:
-        print(color(f"📱 Fernsteuerung an · {cfg['remote_url']}", "dim"))
+        with terminal_only():
+            print(color(f"📱 Fernsteuerung an · {cfg['remote_url']}", "dim"))
     return True
 
 
@@ -5229,15 +5654,16 @@ COMMANDS = [
     ("/resume", "[nr]", "gespeicherte Sitzung dieses Verzeichnisses fortsetzen"),
     ("/sessions", "[nr|name]", "Sessions unter dem Startordner zeigen und wechseln"),
     ("/neu", "[ordner] [name]", "neue Session im Startordner oder einem Unterordner davon"),
+    ("/temp", "[name]", "temporärer Chat ohne Projektordner; beim Schließen oder nach 10 Tagen gelöscht"),
     ("/name", "<text>", "aktuelle Session benennen"),
     ("/schliessen", "<nr>", "Session aus der Liste nehmen (Gespräch bleibt gespeichert)"),
     ("/timeout", "<sek>", "Zeitlimit je bash-Befehl"),
-    ("/yolo", "", "Rückfrage vor bash-Befehlen an/aus"),
+    ("/yolo", "[an|aus]", "bash-Befehle ohne Rückfrage ausführen (an) oder vorher fragen (aus)"),
     ("/guard", "[an|aus|decision|anbieter] [modell]", "Sicherheitsprüfung: wer kritische Befehle erkennt"),
     ("/bild", "<pfad …|weg>", f"Bild an die nächste Eingabe hängen (bis zu {MAX_IMAGES}); weg: wieder entfernen"),
     ("/bildmodell", "[name|aus]", "Bildmodell (OpenUncensored) zum Bearbeiten angehängter Bilder wählen; aus: wieder Chat"),
     ("/videomodell", "[name|aus]", "Videomodell (OpenUncensored) für Bild zu Video wählen; aus: keine Videoerzeugung"),
-    ("/video", "<sek> [1:1|16:9|9:16]", "nächste Eingabe mit einem angehängten Bild als Video erzeugen; aus: entfernen"),
+    ("/video", "<sek> [1:1|16:9|9:16]", "nächste Eingabe mit einem angehängten Bild als Video erzeugen; aus: entfernen; holen <id>: fertigen Clip laden"),
     ("/remote", "[an|aus|setup]", "Fernsteuerung übers Handy (Relay auf dem eigenen Server)"),
     ("/update", "[an|aus]", "nach neuer Version suchen und aktualisieren; an/aus: automatisch"),
     ("/browser", "[install]", "Headless-Browser zeigen; install: Chromium installieren/aktualisieren"),
@@ -5796,6 +6222,8 @@ def arg_options(cfg: dict, cmd: str, index: int, words: list[str] = ()) -> list[
         return (["-"] if cmd == "/sub" else []) + known_models(cfg)
     if cmd == "/guard" and index == 0:
         return ["an", "aus", "decision", *provider_names(cfg)]
+    if cmd == "/yolo" and index == 0:
+        return ["an", "aus"]
     if cmd == "/remote" and index == 0:
         return ["an", "aus", "setup"]
     if cmd == "/bild" and index == 0:
@@ -5823,6 +6251,8 @@ def command_catalog(cfg: dict) -> list[dict]:
             opts = ["an", "aus"]
         if opts:
             item["options"] = [opts]
+            if name == "/model":
+                item["prices"] = [price_label(m, cfg["provider"]) for m in opts]
             if name == "/sub":
                 item["options"].append(EFFORTS)
         out.append(item)
@@ -5926,16 +6356,21 @@ def remote_prompt() -> str | None:
     """Naechster Prompt vom Handy, falls einer wartet (wird wie getippt angezeigt)."""
     if REMOTE is None:
         return None
-    try:
-        item = REMOTE.inbox.get_nowait()
-    except queue.Empty:
+    item = REMOTE.take()
+    if item is None:
         return None
-    text, images = (item["text"], item["images"]) if isinstance(item, dict) else (item, [])
-    if isinstance(item, dict) and isinstance(item.get("video"), dict):
+    text, images = item["text"], item["images"]
+    REMOTE.cmd = item["cmd"]
+    if isinstance(item.get("video"), dict):
         set_video_request(dict(item["video"]))
+    if images:
+        set_edit_request(item.get("edit"))
     PENDING_IMAGES.extend({"relay": meta} for meta in images)
+    PENDING_FILES[:] = item["files"]
     if not text and images:
         text = "Siehe Bild." if len(images) == 1 else "Siehe Bilder."
+    elif not text:
+        text = "Siehe Datei." if len(item["files"]) == 1 else "Siehe Dateien."
     clip = color(f"  📎 {len(images)}", "cyan") if images else ""
     # nur im Terminal: aufs Handy geht der Prompt als eigenes Ereignis (wie bei getippten)
     print("\n" + color("❯ ", "cyan") + text + clip + color("   ← Handy", "cyan"), file=REMOTE.real_stdout)
@@ -6014,7 +6449,7 @@ def main():
 
     global ROOT
     root = os.environ.pop("MINICODE_ROOT", "")  # Neustart nach Selbst-Update: Startordner behalten
-    if root and Path(root).is_dir() and in_root_of(Path(root), Path.cwd()):
+    if root and Path(root).is_dir() and (in_root_of(Path(root), Path.cwd()) or temp_chat(os.getcwd())):
         ROOT = Path(root).resolve()
     session_id = os.environ.pop("MINICODE_SESSION", "")
     migrate_memory()
@@ -6114,7 +6549,7 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
         print(color(f"↻ Letzte Sitzung: {session_line(saved)}{more} · /resume setzt fort", "dim"))
     while True:
         prune_images()  # laeuft miniCode wochenlang (tmux), trotzdem nach 10 Tagen aufraeumen
-        if UPDATE.ready:
+        if UPDATE.ready and not (REMOTE is not None and REMOTE.waiting):  # Neustart verloere Wartendes
             apply_update(cfg, agent)
         if REMOTE is not None:
             if REMOTE.busy:  # nach einem Slash-Befehl: Modell, Einstellungen usw. aufs Handy
@@ -6137,10 +6572,10 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                     cmd = hits[0] if len(hits) == 1 else cmd
                 arg = rest[0] if rest else None
                 if REMOTE is not None:
+                    REMOTE.prompt_event(line)
                     if REMOTE.from_phone and cmd in TERMINAL_ONLY:
                         print(color(f"{cmd} geht nur am Terminal.", "yellow"))
                         continue
-                    REMOTE.emit("prompt", text=line)
                     REMOTE.busy = True
                     REMOTE.state(cfg, agent)
                 if cmd in ("/exit", "/quit"):
@@ -6224,12 +6659,15 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                                 else "Videomodell aus (keine Videoerzeugung).", "dim"))
                 elif cmd == "/video":
                     args = line.split()[1:]
+                    if args and args[0] == "holen":
+                        fetch_video(cfg, args[1] if len(args) > 1 else "")
+                        continue
                     if args and args[0] in ("aus", "-"):
                         set_video_request(None)
                         print(color("Videoauftrag entfernt.", "dim"))
                         continue
                     if not args:
-                        print(color("Video: /video <sekunden> [1:1|16:9|9:16] · aus: entfernen · "
+                        print(color("Video: /video <sekunden> [1:1|16:9|9:16] · aus: entfernen · holen <id>: Auftrag abholen · "
                                     "Modell mit /videomodell", "dim"))
                         continue
                     try:
@@ -6300,7 +6738,8 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                     if len(rest) > 1:
                         cfg["subagent_effort"] = rest[1]
                 elif cmd == "/yolo":
-                    cfg["confirm_bash"] = not cfg["confirm_bash"]
+                    # ohne Angabe umschalten; an = ohne Rueckfrage
+                    cfg["confirm_bash"] = arg == "aus" if arg in ("an", "aus") else not cfg["confirm_bash"]
                 elif cmd == "/status":
                     pass
                 elif cmd == "/guard":
@@ -6487,7 +6926,17 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                     except HarnessError as e:
                         print(color(f"✗ {e}", "red"))
                         continue
-                    print(color(f"✚ Neue Session {agent.name} · {tilde(os.getcwd())}", "cyan"))
+                    with terminal_only():
+                        print(color(f"✚ Neue Session {session_title({'name': agent.name, 'cwd': os.getcwd()})} · {tilde(os.getcwd())}", "cyan"))
+                    continue
+                elif cmd == "/temp":
+                    try:
+                        agent = new_temp_chat(cfg, agent, " ".join(rest))
+                    except HarnessError as e:
+                        print(color(f"✗ {e}", "red"))
+                        continue
+                    with terminal_only():
+                        print(color(f"✚ Temporärer Chat · {os.getcwd()}", "cyan"))
                     continue
                 elif cmd == "/name":
                     text = line.split(None, 1)[1].strip() if arg else ""
@@ -6535,47 +6984,70 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                     except OSError as e:
                         print(color(f"✗ {describe(e)}", "red"))
                         continue
+                    if temp_chat(entry["cwd"]):
+                        title = session_title(entry)
+                        drop_temp_chat(entry["cwd"])
+                        print(color(f"{title} gelöscht.", "dim"))
+                        continue
                     print(color(f"Session {session_title(entry)} aus der Liste genommen"
                                 f" (Gespräch bleibt unter {tilde(entry['cwd'])}/.minicode).", "dim"))
                 else:
                     print(HELP)
                     continue
-                if session is None or cmd == "/status":  # sonst zeigt es die Fusszeile der Eingabe
-                    print(color(status(cfg, agent, full=cmd == "/status"), "dim"))
+                if cmd == "/status":
+                    print(color(status(cfg, agent, full=True), "dim"))
+                elif session is None:  # sonst zeigt es die Fusszeile der Eingabe
+                    with terminal_only():
+                        print(color(status(cfg, agent), "dim"))
                 continue
             except (KeyboardInterrupt, Exception) as e:
                 STATUS.reset()
                 print(color(f"\n✗ {describe(e)}", "red"))
                 continue
+        wanted = len(PENDING_IMAGES)
         images = take_images()
         video = take_video()
+        edit_model = take_edit(cfg) if images or wanted else ""
         if images and not (REMOTE is not None and REMOTE.from_phone):
             print(color("  📎 " + ", ".join(img["name"] for img in images), "dim"))
         if REMOTE is not None:
-            REMOTE.emit("prompt", text=line, **({"images": image_meta(images)} if images else {}))
+            job = {"video": video} if video else {"edit": edit_model} if edit_model else {}
+            if PENDING_FILES:
+                job["files"] = [{"name": str(f.get("name") or "Datei"), "size": f.get("size") or 0} for f in PENDING_FILES]
+            REMOTE.prompt_event(line, **({"images": image_meta(images)} if images else {}), **job)
             REMOTE.busy = True
             REMOTE.state(cfg, agent)
-        edit = bool(images and cfg.get("image_model"))
+        edit = bool(edit_model) and not video
+        ok, began = True, time.monotonic()
         try:
+            if (edit or video) and len(images) < wanted:
+                raise HarnessError("Nicht alle Bilder ließen sich laden. Es wurde nichts bestellt.")
             if video:
                 if len(images) != 1:
                     raise HarnessError("Bild zu Video braucht genau ein angehängtes Startbild (/bild <pfad>).")
                 run_video_generation(cfg, line, images[0], video)
             elif edit:
                 agent.turn_start = len(agent.backend.messages)
-                run_image_edit(cfg, line, images)
+                run_image_edit(cfg, line, images, edit_model)
             else:
-                agent.run(line, images=images)
+                files = take_files()
+                agent.run(line + (f"\n\n[Angehängte Dateien, hier abgelegt: {', '.join(map(str, files))}]" if files else ""),
+                          images=images)
+                if agent.auto_title and not agent.name:  # neuer Chat: heisst wie seine erste Anweisung
+                    agent.name = cut(" ".join(line.split()), 48)
                 save_session(cfg, agent)  # nur nach einem abgeschlossenen Zug: der Verlauf ist dann gueltig
                 if agent.backend.used and session is None:
-                    print(color(context_line(agent), "dim"))
+                    with terminal_only():
+                        print(color(context_line(agent), "dim"))
         except (KeyboardInterrupt, Exception) as e:
-            # Zug komplett zuruecknehmen: keine halben Tool-Calls im Verlauf lassen. Nach einer
-            # Zusammenfassung mitten im Zug bleibt diese stehen (sie enthaelt die Aufgabe).
+            ok = False
             if edit or video:
                 print(color(f"\n✗ {describe(e)}", "red"))
+            elif agent.settle(e):
+                save_session(cfg, agent)
+                print(color(f"\n✗ {describe(e)} · bisherige Schritte bleiben im Verlauf, "
+                            "„weiter“ setzt fort", "red"))
             else:
-                del agent.backend.messages[agent.turn_start:]
                 print(color(f"\n✗ {describe(e)} · Zug verworfen, Verlauf davor bleibt erhalten", "red"))
         finally:
             if REMOTE is not None:
@@ -6583,6 +7055,7 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                 with REMOTE.lock:
                     REMOTE.tasks.clear()  # auch abgebrochene Subagenten
                 REMOTE.activity()
+                REMOTE.emit("done", secs=int(time.monotonic() - began), ok=ok)  # Relay: Benachrichtigung
                 REMOTE.state(cfg, agent)
 
 

@@ -79,6 +79,65 @@ const Markdown = (() => {
     return s.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'));
   }
 
+  // ---------------------------------------------------------------- Farben im Code
+
+  // Absichtlich einfach: Kommentare, Zeichenketten, Zahlen und Schlüsselwörter, für alle Sprachen gleich
+  const WORDS = new Set(('abstract and as assert async await break case catch class const continue def default defer del do echo elif else '
+    + 'elseif end enum except export extends extern false final finally fn for foreach from func function global go goto if impl implements '
+    + 'import in include instanceof int interface is lambda let local loop match mod module mut namespace new nil None not null of or package '
+    + 'pass private protected pub public raise readonly require return select self static string struct super switch then this throw trait '
+    + 'true True False try type typeof undefined unless until use using var void when where while with yield bool float array '
+    + 'SELECT FROM WHERE INSERT INTO UPDATE DELETE SET VALUES JOIN LEFT ON GROUP ORDER BY LIMIT CREATE TABLE ALTER INDEX AND OR NOT NULL').split(' '));
+  const HASH = /^(py|python|sh|bash|zsh|shell|console|rb|ruby|ya?ml|toml|ini|conf|env|dockerfile|makefile|php|r|pl)$/i;
+  const PLAIN = /^(|text|txt|log|md|markdown|csv|output|ausgabe)$/i;
+
+  function highlight(code, lang, target) {
+    lang = lang || '';
+    if (/^(diff|patch)$/i.test(lang)) {
+      code.split(/(?<=\n)/).forEach((l) => target.append(/^\+(?!\+\+)/.test(l) ? el('span', 'c-add', l) : /^-(?!--)/.test(l) ? el('span', 'c-del', l)
+        : /^@@/.test(l) ? el('span', 'c-com', l) : l));
+      return;
+    }
+    if (PLAIN.test(lang) || code.length > 60000) { target.append(code); return; }
+    const parts = ['(\\/\\*[\\s\\S]*?(?:\\*\\/|$)|<!--[\\s\\S]*?(?:-->|$)|(?<![:\\w])\\/\\/[^\\n]*' + (HASH.test(lang) ? '|(?<![\\w$&{])#(?!\\[)[^\\n]*' : '')
+      + (/sql/i.test(lang) ? '|--[^\\n]*' : '') + ')',
+    '("(?:\\\\.|[^"\\\\\\n])*"|\'(?:\\\\.|[^\'\\\\\\n])*\'|`(?:\\\\.|[^`\\\\])*`)', '(\\b\\d[\\d_]*(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b|\\b0x[\\da-fA-F]+\\b)', '([A-Za-z_$][\\w$]*)'];
+    const re = new RegExp(parts.join('|'), 'g');
+    let last = 0;
+    const push = (from, to, cls) => {
+      if (from > last) target.append(code.slice(last, from));
+      target.append(el('span', cls, code.slice(from, to)));
+      last = to;
+    };
+    for (const m of code.matchAll(re)) {
+      const end = m.index + m[0].length;
+      if (m[1]) push(m.index, end, 'c-com');
+      else if (m[2]) push(m.index, end, 'c-str');
+      else if (m[3]) push(m.index, end, 'c-num');
+      else if (WORDS.has(m[4])) push(m.index, end, 'c-key');
+      else if (code[end] === '(') push(m.index, end, 'c-fn');
+    }
+    if (last < code.length) target.append(code.slice(last));
+  }
+
+  /** Wie weit ist der Text fertig? Länge bis zur letzten Leerzeile, nach der sicher ein neuer Block
+   *  beginnt (nicht in Codeblöcken, nicht vor Listenpunkten oder Einrückungen). */
+  function settled(src) {
+    let pos = 0;
+    let safe = 0;
+    let fence = '';
+    let gap = false;
+    for (const l of src.split('\n')) {
+      const f = RE.fence.exec(l);
+      if (!fence && gap && l.trim() && !/^\s/.test(l) && !RE.item.test(l)) safe = pos;
+      if (f && !fence) fence = f[1];
+      else if (fence && new RegExp(`^ {0,3}${fence[0]}{${fence.length},}\\s*$`).test(l)) fence = '';
+      gap = !l.trim();
+      pos += l.length + 1;
+    }
+    return Math.min(safe, src.length);
+  }
+
   function codeBlock(lang, code) {
     const box = el('div', 'md-code');
     const head = el('div', 'md-code-head');
@@ -96,7 +155,9 @@ const Markdown = (() => {
     });
     head.append(copy);
     const pre = el('pre');
-    pre.append(el('code', '', code));
+    const inner = el('code');
+    highlight(code, lang, inner);
+    pre.append(inner);
     box.append(head, pre);
     return box;
   }
@@ -261,5 +322,5 @@ const Markdown = (() => {
     target.replaceChildren(frag);
   }
 
-  return { render };
+  return { render, highlight, settled };
 })();
