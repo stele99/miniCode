@@ -4,7 +4,7 @@
 Tools: bash, memory, subagent, ask_user (genau eine Subagenten-Ebene; Subagenten haben nur
 bash + memory).
 Backends: azure (Azure OpenAI), foundry (Claude auf Azure Foundry), anthropic (Claude API),
-OpenAI-kompatible Anbieter (deepseek, zai, gemini, openrouter, openuncensored, eigene).
+OpenAI-kompatible Anbieter (deepseek, zai, gemini, openrouter, openuncensored, venice, eigene).
 """
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ def project_memory() -> Path:
             / str(Path.cwd().resolve()).replace(os.sep, "-") / "MEMORY.md")
 
 DEFAULTS = {
-    "provider": "azure",          # azure | foundry | anthropic | deepseek | zai | gemini | openrouter | openuncensored | eigener
+    "provider": "azure",          # azure | foundry | anthropic | deepseek | zai | gemini | openrouter | openuncensored | venice | eigener
     "model": "gpt-6.2-sol",       # bei azure: Deployment-Name
     "effort": "medium",           # low | medium | high | xhigh | max
     "subagent_model": None,       # None = gleiches Modell wie Hauptagent
@@ -141,6 +141,10 @@ COMPAT = {
     "openuncensored": {"base_url": "https://api.openuncensored.com/v1",
                        "model": "deepseek-v4.1-flash-1214-uncensored",
                        "env": "OPENUNCENSORED_API_KEY", "effort": True, "usage": True},
+    # Venice.ai: private und unzensierte Modelle, OpenAI-kompatibel (VeniceBackend: ohne Venice-
+    # Systemprompt, Denkstufen je Modell, Preise und Fenster aus /models, Kosten aus der Antwort)
+    "venice": {"base_url": "https://api.venice.ai/api/v1", "model": "z-ai-glm-5-4",
+               "env": "VENICE_API_KEY", "effort": True, "usage": True},
     # Google Gemini ueber die OpenAI-kompatible Schnittstelle (GeminiBackend: Thought Signatures,
     # Modellliste ohne "models/", Fenster aus der nativen API)
     "gemini": {"base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
@@ -1363,7 +1367,132 @@ def openuncensored_endpoint(cfg: dict) -> tuple[str, str]:
     return str(base).rstrip("/"), str(key or "")
 
 
+VENICE_PREFIX = "venice/"         # Bild- und Videomodelle von Venice heissen in miniCode venice/<id>
+
+
+def venice_endpoint(cfg: dict) -> tuple[str, str]:
+    """(Base-URL ohne Schraegstrich, API-Key oder '') fuer die Venice-API."""
+    creds = cfg.get("credentials", {}).get("venice", {})
+    base = creds.get("base_url") or COMPAT["venice"]["base_url"]
+    key = creds.get("api_key") or os.environ.get("VENICE_API_KEY", "")
+    return str(base).rstrip("/"), str(key or "")
+
+
+def media_providers(cfg: dict) -> list[str]:
+    """Anbieter fuer Bildbearbeitung und Video, deren Key gesetzt ist (ohne Key: OpenUncensored)."""
+    found = [name for name, endpoint in (("openuncensored", openuncensored_endpoint), ("venice", venice_endpoint))
+             if endpoint(cfg)[1]]
+    return found or ["openuncensored"]
+
+
+def media_ready(cfg: dict) -> bool:
+    """Ist fuer Bildbearbeitung oder Video ueberhaupt ein Key gesetzt?"""
+    return bool(openuncensored_endpoint(cfg)[1] or venice_endpoint(cfg)[1])
+
+
+def _load_media(cfg: dict, loaders: dict) -> list[dict]:
+    """Listen der Anbieter mit Key zusammenfuehren; ein Anbieter, der ausfaellt, fehlt nur."""
+    out, errors = [], []
+    for name in media_providers(cfg):
+        try:
+            out += loaders[name](cfg)
+        except Exception as e:
+            errors.append(e)
+    if not out and errors:
+        raise errors[0]
+    return out
+
+
+class VeniceError(HarnessError):
+    """Fehlerantwort der Venice-API; final = der Auftrag ist gescheitert (nichts abzuholen)."""
+
+    def __init__(self, msg: str, status: int = 0, final: bool = False):
+        super().__init__(msg)
+        self.status, self.final = status, final
+
+
+def _venice_call(cfg: dict, path: str, payload: dict, what: str, timeout: float | None = None,
+                 limit: int = 60_000_000) -> tuple[str, bytes, dict]:
+    """POST an die Venice-API. -> (Content-Type, Antwort, Header)."""
+    base, key = venice_endpoint(cfg)
+    if not key:
+        raise HarnessError("Venice-Key fehlt: /connect venice oder VENICE_API_KEY setzen.")
+    req = urllib.request.Request(base + path, data=json.dumps(payload).encode(), method="POST",
+                                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
+                                          "User-Agent": "miniCode/1"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout or cfg.get("api_timeout", 600)) as r:
+            raw = r.read(limit + 1)
+            if len(raw) > limit:
+                raise HarnessError(f"{what}: Antwort zu groß.")
+            return r.headers.get_content_type(), raw, {k.lower(): v for k, v in r.headers.items()}
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read() or b"{}")
+        except Exception:
+            body = {}
+        body = body if isinstance(body, dict) else {}
+        err = body.get("error")
+        if isinstance(err, dict):
+            err = err.get("message") or err.get("code")
+        msg = str(err or f"HTTP {e.code} {e.reason or ''}".strip())
+        final = e.code in (400, 404, 413, 422) or "credits_refunded" in body
+        if body.get("credits_refunded") is True:
+            msg += " (Guthaben erstattet)"
+        raise VeniceError(f"{what}: {msg}", e.code, final) from e
+    except (OSError, ValueError) as e:
+        raise HarnessError(f"{what}: {e}") from e
+
+
+def _venice_models(cfg: dict, kind: str) -> list[dict]:
+    """Modellliste von Venice (/models?type=...); oeffentlich, mit Key ebenso."""
+    base, key = venice_endpoint(cfg)
+    headers = {"Accept": "application/json", "User-Agent": "miniCode/1"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    req = urllib.request.Request(f"{base}/models?type={kind}", headers=headers)
+    with urllib.request.urlopen(req, timeout=10) as r:
+        data = json.load(r)
+    items = data.get("data") if isinstance(data, dict) else None
+    return [m for m in items or [] if isinstance(m, dict) and isinstance(m.get("id"), str)]
+
+
+def _usd(holder, key: str) -> float:
+    try:
+        return max(0.0, float(((holder or {}).get(key) or {}).get("usd") or 0))
+    except (TypeError, ValueError, AttributeError):
+        return 0.0
+
+
+def _load_venice_image_models(cfg: dict) -> list[dict]:
+    """Bearbeitungsmodelle von Venice (type inpaint): /image/edit, mehrere Bilder /image/multi-edit."""
+    out = []
+    for m in _venice_models(cfg, "inpaint"):
+        spec = m.get("model_spec") if isinstance(m.get("model_spec"), dict) else {}
+        if spec.get("offline"):
+            continue
+        c = spec.get("constraints") if isinstance(spec.get("constraints"), dict) else {}
+        try:
+            max_in = int(c.get("maxInputImages") or (3 if c.get("combineImages") else 1))
+            limit = int(c.get("promptCharacterLimit") or 0)
+        except (TypeError, ValueError):
+            max_in, limit = 1, 0
+        pricing = spec.get("pricing") if isinstance(spec.get("pricing"), dict) else {}
+        name = str(spec.get("name") or m["id"])
+        out.append({"id": VENICE_PREFIX + m["id"], "name": f"{name} (Venice)",
+                    "description": str(spec.get("description") or ""),
+                    "price": _usd(pricing, "inpaint"), "price_input": _usd(pricing, "inputImages"),
+                    "max_input": max(1, min(max_in, MAX_IMAGES)), "edit_mode": "", "provider": "venice",
+                    "prompt_limit": max(0, limit)})
+    out.sort(key=lambda m: (m["price"], m["name"].casefold()))
+    return out
+
+
 def _load_image_models(cfg: dict) -> list[dict]:
+    return _load_media(cfg, {"openuncensored": _load_ou_image_models, "venice": _load_venice_image_models})
+
+
+def _load_ou_image_models(cfg: dict) -> list[dict]:
     base, key = openuncensored_endpoint(cfg)
     headers = {"Accept": "application/json", "User-Agent": "miniCode/1"}
     if key:
@@ -1392,14 +1521,14 @@ def _load_image_models(cfg: dict) -> list[dict]:
         out.append({"id": m["id"], "name": str(m.get("name") or m["id"]),
                     "description": str(m.get("description") or ""),
                     "price": price, "price_input": price_in, "max_input": max(1, max_in),
-                    "edit_mode": str(m.get("edit_mode") or "")})
+                    "edit_mode": str(m.get("edit_mode") or ""), "provider": "openuncensored"})
     order = {mid: i for i, mid in enumerate(IMAGE_EDIT_PREFERRED)}
     out.sort(key=lambda m: (order.get(m["id"], len(order)), m["price"], m["id"]))
     return out
 
 
 def fetch_image_models(cfg: dict) -> list[dict]:
-    """Editierbare Bildmodelle von OpenUncensored (blockiert bis zu 10 s, 10 Minuten gemerkt)."""
+    """Bearbeitungsmodelle von OpenUncensored und Venice (blockiert bis zu 10 s, 10 Minuten gemerkt)."""
     global _IMAGE_MODELS_AT
     now = time.monotonic()
     if _IMAGE_MODELS and now - _IMAGE_MODELS_AT < 600:
@@ -1504,10 +1633,10 @@ def image_state(cfg: dict) -> dict:
     """Aktives Bildmodell und Auswahl fuer das Web-UI (Modellliste erst nach dem Laden)."""
     current = str(cfg.get("image_model") or "")
     # Ohne Zugang nichts anbieten: die Liste ist oeffentlich, das Bearbeiten scheiterte erst danach
-    models = cached_image_models(cfg) if openuncensored_endpoint(cfg)[1] else []
+    models = cached_image_models(cfg) if media_ready(cfg) else []
     out = [{"id": m["id"], "label": image_model_label(m), "name": m["name"], "max": m["max_input"],
             "price": m["price"], "price_input": m["price_input"]} for m in models]
-    if current and openuncensored_endpoint(cfg)[1] and not any(it["id"] == current for it in out):
+    if current and media_ready(cfg) and not any(it["id"] == current for it in out):
         out.append({"id": current, "label": current, "max": MAX_IMAGES})
     provider = str(cfg.get("provider") or "")
     chat = [{"id": mid, "label": model_label(mid, provider)}
@@ -1535,10 +1664,10 @@ def choose_image_model(cfg: dict, current: str = "") -> str | None:
     """Bildmodell fuer die Bearbeitung waehlen; '' = aus, None = unveraendert lassen."""
     models = fetch_image_models(cfg)
     if not models:
-        raise HarnessError("Keine Bildmodelle von OpenUncensored erhalten (nicht erreichbar?).")
+        raise HarnessError("Keine Bildmodelle erhalten (OpenUncensored bzw. Venice nicht erreichbar?).")
     labels = [image_model_label(m) for m in models] + ["aus (kein Bildmodell, Bild an Chat-Modell)"]
     title = "Bildmodell wählen" + (f" · aktuell: {current}" if current else "")
-    print(color("Bildmodelle (OpenUncensored, Bearbeiten):", "dim"))
+    print(color("Bildmodelle (Bearbeiten; venice/… = Venice, sonst OpenUncensored):", "dim"))
     for i, m in enumerate(models, 1):
         print(f"  {i}) {image_model_label(m)}")
     print(f"  {len(models) + 1}) aus (kein Bildmodell, Bild an Chat-Modell)")
@@ -1567,6 +1696,64 @@ def _error_text(e: BaseException) -> str:
             return str(err)
         return f"HTTP {e.code} {e.reason or ''}".strip()
     return str(e)
+
+
+def edit_image(cfg: dict, model: str, prompt: str, images: list[dict]) -> tuple[bytes, str, str]:
+    """Bilder bearbeiten, je nach Modell bei Venice (venice/<id>) oder OpenUncensored."""
+    if model.startswith(VENICE_PREFIX):
+        return edit_image_venice(cfg, model, prompt, images)
+    return edit_image_openuncensored(cfg, model, prompt, images)
+
+
+def edit_image_venice(cfg: dict, model: str, prompt: str, images: list[dict]) -> tuple[bytes, str, str]:
+    """Venice: ein Bild ueber /image/edit, mehrere ueber /image/multi-edit (ohne Weichzeichnen)."""
+    prompt = prompt.strip()
+    if not prompt:
+        raise HarnessError("Keine Anweisung für die Bildbearbeitung.")
+    info = next((m for m in cached_image_models(cfg) if m["id"] == model), None)
+    limit = (info or {}).get("prompt_limit") or 0
+    if limit and len(prompt) > limit:
+        raise HarnessError(f"Anweisung zu lang für {model} (höchstens {limit} Zeichen).")
+    mid = model.removeprefix(VENICE_PREFIX)
+    if len(images) == 1:
+        path, payload = "/image/edit", {"model": mid, "prompt": prompt, "image": images[0]["data"],
+                                        "safe_mode": False}
+    else:
+        path, payload = "/image/multi-edit", {
+            "modelId": mid, "prompt": prompt, "safe_mode": False,
+            "images": [f"data:{img['mime']};base64,{img['data']}" for img in images]}
+    ctype, raw, headers = _venice_call(cfg, path, payload, "Bildbearbeitung")
+    if ctype == "application/json":  # einige Modelle antworten mit JSON statt Bilddaten
+        try:
+            body = json.loads(raw)
+        except ValueError as e:
+            raise HarnessError("Bildbearbeitung: Antwort nicht lesbar.") from e
+        item = None
+        if isinstance(body, dict):
+            for key in ("images", "data"):
+                if isinstance(body.get(key), list) and body[key]:
+                    item = body[key][0]
+                    break
+        if isinstance(item, dict):
+            item = item.get("b64_json") or item.get("url")
+        if not isinstance(item, str) or not item:
+            raise HarnessError("Bildbearbeitung: Antwort enthält kein Bild.")
+        if item.startswith("https://"):
+            try:
+                with urllib.request.urlopen(item, timeout=120) as r:
+                    raw = r.read(60_000_000)
+            except OSError as e:
+                raise HarnessError(f"Bildbearbeitung: fertiges Bild nicht ladbar ({e})") from e
+        else:
+            try:
+                raw = base64.b64decode(item.split(",", 1)[1] if item.startswith("data:") else item)
+            except Exception as e:
+                raise HarnessError("Bildbearbeitung: Bilddaten nicht lesbar.") from e
+    mime = sniff_image(raw[:16])
+    if mime is None:
+        raise HarnessError("Bildbearbeitung: Antwort ist kein PNG-, JPEG-, WebP- oder GIF-Bild.")
+    blurred = str(headers.get("x-venice-is-blurred") or "").lower() == "true"
+    return raw, mime, "Venice" + (" (von Venice weichgezeichnet)" if blurred else "")
 
 
 def edit_image_openuncensored(cfg: dict, model: str, prompt: str, images: list[dict]) -> tuple[bytes, str, str]:
@@ -1650,7 +1837,7 @@ def run_image_edit(cfg: dict, prompt: str, images: list[dict], model: str) -> No
         show_call("main", "bild", step=step, text=f"{model} · {len(images)} Bild{'er' if len(images) != 1 else ''}: {cut(prompt, 80)}")
     t0 = time.monotonic()
     with STATUS.task(f"Bild {model}", Turn()):
-        raw, mime, how = edit_image_openuncensored(cfg, model, prompt, images)
+        raw, mime, how = edit_image(cfg, model, prompt, images)
     path = save_edited_image(raw, mime, images[0].get("name") or "bild")
     secs = time.monotonic() - t0
     remote = REMOTE
@@ -1688,11 +1875,57 @@ _VIDEO_MODELS_AT = 0.0
 _VIDEO_MODELS_LOADING = False
 _VIDEO_MODELS_RETRY = 0.0
 VIDEO_RETRIES = 8                 # Statusabfragen in Folge, die scheitern duerfen (Netz, Anbieter)
+VIDEO_MAX_SECONDS = 60            # laengster Clip, den miniCode bestellt
+VENICE_VIDEO_PROMPT = 2500        # Venice: Prompt-Laenge, wenn das Modell keine eigene nennt
+# Venice nennt das Endbild nur in der Beschreibung; Uebergangsmodelle brauchen es zwingend
+END_FRAME_HINT = re.compile(r"end.frame|last.frame|first-and-last|transition", re.I)
+END_FRAME_NEEDED = re.compile(r"transition|first-last-frame", re.I)
+_VENICE_JOBS: dict = {}           # Venice-Auftrag -> {"quote": USD oder None, "download": Adresse oder ""}
 PENDING_EDIT: str | None = None    # Bildmodell der naechsten Eingabe vom Handy: '' = Chat, None = /bildmodell gilt
 PENDING_VIDEO: dict | None = None  # Videoauftrag fuer die naechste Eingabe (Web-UI oder /video)
 
 
 def _load_video_models(cfg: dict) -> list[dict]:
+    return _load_media(cfg, {"openuncensored": _load_ou_video_models, "venice": _load_venice_video_models})
+
+
+def _load_venice_video_models(cfg: dict) -> list[dict]:
+    """Bild-zu-Video-Modelle von Venice (ohne Referenz- und Mehrwinkel-Modelle)."""
+    out = []
+    for m in _venice_models(cfg, "video"):
+        spec = m.get("model_spec") if isinstance(m.get("model_spec"), dict) else {}
+        c = spec.get("constraints") if isinstance(spec.get("constraints"), dict) else {}
+        if spec.get("offline") or c.get("model_type") != "image-to-video":
+            continue
+        if re.search(r"reference-to-video|multi-angle", m["id"]):
+            continue
+        seconds = sorted({int(d[:-1]) for d in c.get("durations") or []
+                          if isinstance(d, str) and re.fullmatch(r"\d{1,3}s", d)
+                          and 1 <= int(d[:-1]) <= VIDEO_MAX_SECONDS})
+        if not seconds:
+            continue
+        resolutions = [str(x) for x in c.get("resolutions") or [] if isinstance(x, str)]
+        default_resolution = next((x for x in resolutions if x.lower() in ("720p", "768p")),
+                                  resolutions[0] if resolutions else None)
+        desc = str(spec.get("description") or "")
+        end = ("required" if END_FRAME_NEEDED.search(m["id"])
+               else "optional" if END_FRAME_HINT.search(desc) else "")
+        try:
+            limit = int(c.get("prompt_character_limit") or 0)
+        except (TypeError, ValueError):
+            limit = 0
+        name = str(spec.get("name") or m["id"])
+        out.append({"id": VENICE_PREFIX + m["id"], "name": f"{name} (Venice)", "description": desc,
+                    "seconds": seconds, "default_seconds": 5 if 5 in seconds else seconds[0],
+                    "resolutions": resolutions, "default_resolution": default_resolution,
+                    "prices": [], "price": 0.0, "audio": bool(c.get("audio")), "wait": [],
+                    "provider": "venice", "end_frame": end, "prompt_limit": max(0, limit),
+                    "aspects": [str(a) for a in c.get("aspect_ratios") or [] if isinstance(a, str)]})
+    out.sort(key=lambda m: m["name"].casefold())
+    return out
+
+
+def _load_ou_video_models(cfg: dict) -> list[dict]:
     base, key = openuncensored_endpoint(cfg)
     headers = {"Accept": "application/json", "User-Agent": "miniCode/1"}
     if key:
@@ -1740,12 +1973,13 @@ def _load_video_models(cfg: dict) -> list[dict]:
                     "description": str(m.get("description") or ""),
                     "seconds": seconds, "default_seconds": default_seconds,
                     "resolutions": resolutions, "default_resolution": default_resolution,
-                    "prices": prices, "price": price, "audio": bool(m.get("audio")), "wait": wait})
+                    "prices": prices, "price": price, "audio": bool(m.get("audio")), "wait": wait,
+                    "provider": "openuncensored", "end_frame": ""})
     return out
 
 
 def fetch_video_models(cfg: dict) -> list[dict]:
-    """Bild-zu-Video-Modelle von OpenUncensored (blockiert bis zu 10 s, 10 Minuten gemerkt)."""
+    """Bild-zu-Video-Modelle von OpenUncensored und Venice (blockiert bis zu 10 s, 10 Minuten gemerkt)."""
     global _VIDEO_MODELS_AT
     now = time.monotonic()
     if _VIDEO_MODELS and now - _VIDEO_MODELS_AT < 600:
@@ -1789,9 +2023,11 @@ def video_model_label(m: dict) -> str:
     secs = m.get("seconds") or []
     lengths = (f"{secs[0]}–{secs[-1]} s" if len(secs) > 2
                else "/".join(str(s) for s in secs) + " s")
-    meta = [f"${m['price']:g}", lengths]
+    meta = ([f"${m['price']:g}"] if m.get("price") else []) + [lengths]
     if m.get("audio"):
         meta.append("Ton")
+    if m.get("end_frame"):
+        meta.append("Start- und Endbild" if m["end_frame"] == "required" else "Endbild möglich")
     if m.get("wait"):
         meta.append(f"{m['wait'][0]}–{m['wait'][1]} s")
     return f"{m['id']}  ({' · '.join(meta)})"
@@ -1800,13 +2036,13 @@ def video_model_label(m: dict) -> str:
 def video_state(cfg: dict) -> dict:
     """Aktives Videomodell und Auswahl fuer das Web-UI (Modellliste erst nach dem Laden)."""
     current = str(cfg.get("video_model") or "")
-    models = cached_video_models(cfg) if openuncensored_endpoint(cfg)[1] else []
+    models = cached_video_models(cfg) if media_ready(cfg) else []
     out = [{"id": m["id"], "label": video_model_label(m), "name": m["name"],
             "seconds": m["seconds"], "default_seconds": m["default_seconds"],
             "resolutions": m["resolutions"], "default_resolution": m["default_resolution"],
             "prices": m["prices"], "price": m["price"], "audio": m["audio"],
-            "wait": m["wait"]} for m in models]
-    if current and openuncensored_endpoint(cfg)[1] and not any(it["id"] == current for it in out):
+            "wait": m["wait"], "end_frame": m.get("end_frame") or ""} for m in models]
+    if current and media_ready(cfg) and not any(it["id"] == current for it in out):
         out.insert(0, {"id": current, "label": current, "name": current, "seconds": [5],
                        "default_seconds": 5, "resolutions": [], "default_resolution": None,
                        "prices": [], "price": 0, "audio": False, "wait": []})
@@ -1830,10 +2066,10 @@ def choose_video_model(cfg: dict, current: str = "") -> str | None:
     """Videomodell fuer die naechste Eingabe waehlen; '' = aus, None = unveraendert lassen."""
     models = fetch_video_models(cfg)
     if not models:
-        raise HarnessError("Keine Videomodelle von OpenUncensored erhalten (nicht erreichbar?).")
+        raise HarnessError("Keine Videomodelle erhalten (OpenUncensored bzw. Venice nicht erreichbar?).")
     labels = [video_model_label(m) for m in models] + ["aus (keine Videoerzeugung)"]
     title = "Videomodell wählen" + (f" · aktuell: {current}" if current else "")
-    print(color("Videomodelle (OpenUncensored, Bild zu Video):", "dim"))
+    print(color("Videomodelle (Bild zu Video; venice/… = Venice, sonst OpenUncensored):", "dim"))
     for i, m in enumerate(models, 1):
         print(f"  {i}) {video_model_label(m)}")
     print(f"  {len(models) + 1}) aus (keine Videoerzeugung)")
@@ -2041,8 +2277,112 @@ def save_video(raw: bytes, source: str) -> Path:
         return path
 
 
-def run_video_generation(cfg: dict, prompt: str, img: dict, req: dict) -> None:
-    """Bild zu Video mit einem OpenUncensored-Videomodell."""
+def _venice_video_start(cfg: dict, model: str, prompt: str, seconds: int, resolution: str | None,
+                        aspect: str, info: dict | None, img: dict, end_img: dict | None) -> str:
+    """Venice-Auftrag einreihen (/video/queue), vorher den Preis erfragen. -> Auftrags-id."""
+    mid = model.removeprefix(VENICE_PREFIX)
+    quote_req = {"model": mid, "duration": f"{seconds}s"}
+    if resolution:
+        quote_req["resolution"] = resolution
+    if aspect and aspect in ((info or {}).get("aspects") or []):  # die meisten nehmen das Bildformat
+        quote_req["aspect_ratio"] = aspect
+    quote = None
+    try:
+        _, raw, _ = _venice_call(cfg, "/video/quote", quote_req, "Video", timeout=30)
+        quote = float(json.loads(raw).get("quote"))
+    except (HarnessError, ValueError, TypeError, AttributeError):
+        pass  # ohne Preisangabe geht es trotzdem
+    payload = {**quote_req, "prompt": prompt, "image_url": f"data:{img['mime']};base64,{img['data']}"}
+    if end_img is not None:
+        payload["end_image_url"] = f"data:{end_img['mime']};base64,{end_img['data']}"
+    _, raw, _ = _venice_call(cfg, "/video/queue", payload, "Video")
+    try:
+        job = json.loads(raw)
+    except ValueError as e:
+        raise HarnessError("Video: Antwort nicht lesbar.") from e
+    qid = str((job or {}).get("queue_id") or "") if isinstance(job, dict) else ""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", qid):
+        raise HarnessError("Video: Antwort enthält keine gültige Auftrags-id.")
+    url = job.get("download_url")
+    _VENICE_JOBS[qid] = {"quote": quote, "download": url if _venice_url_ok(cfg, url) else ""}
+    return VENICE_PREFIX + qid
+
+
+def _venice_url_ok(cfg: dict, url) -> bool:
+    """Download-Adresse von Venice: https, oder http nur, wenn die Base-URL selbst http ist."""
+    if not isinstance(url, str):
+        return False
+    return url.startswith("https://") or (url.startswith("http://") and venice_endpoint(cfg)[0].startswith("http://"))
+
+
+def _venice_collect(cfg: dict, video_id: str) -> tuple[dict, bytes]:
+    """Venice: /video/retrieve abfragen, bis das MP4 kommt (oder die Download-Adresse gilt)."""
+    qid = video_id.removeprefix(VENICE_PREFIX)
+    job = _VENICE_JOBS.get(qid) or {}
+    deadline = time.monotonic() + VIDEO_WAIT_LIMIT
+    misses = 0
+    while True:
+        try:
+            ctype, raw, _ = _venice_call(cfg, "/video/retrieve", {"queue_id": qid}, "Video",
+                                         limit=VIDEO_MAX_BYTES)
+        except VeniceError as e:
+            if e.final:
+                raise VideoFailed(f"Video fehlgeschlagen: {str(e).removeprefix('Video: ')}") from e
+            if e.status in (401, 403):
+                raise
+            ctype, raw = "", b""
+        except HarnessError:
+            ctype, raw = "", b""
+        if not raw:  # der Clip ist bestellt und wird bezahlt: nicht beim ersten Aussetzer aufgeben
+            misses += 1
+            if misses > VIDEO_RETRIES:
+                raise HarnessError("Video: Venice antwortet nicht (der Auftrag läuft dort weiter).")
+            time.sleep(VIDEO_POLL_SECONDS)
+            continue
+        misses = 0
+        if raw[4:8] == b"ftyp":
+            break
+        try:
+            info = json.loads(raw)
+        except ValueError:
+            info = {}
+        status = str(info.get("status") or "").upper() if isinstance(info, dict) else ""
+        if status == "COMPLETED":
+            url = job.get("download") or info.get("download_url")
+            if not _venice_url_ok(cfg, url):
+                raise HarnessError("Video: fertig, aber Venice nennt keine Download-Adresse.")
+            try:
+                with urllib.request.urlopen(url, timeout=cfg.get("api_timeout", 600)) as r:
+                    raw = r.read(VIDEO_MAX_BYTES + 1)
+            except OSError as e:
+                raise HarnessError(f"Video: Download gescheitert ({e})") from e
+            break
+        if status not in ("PROCESSING", "QUEUED", "PENDING", ""):
+            raise VideoFailed(f"Video fehlgeschlagen: {status}")
+        if time.monotonic() >= deadline:
+            raise HarnessError("Video: Zeitlimit beim Warten überschritten (der Auftrag läuft beim Anbieter weiter).")
+        time.sleep(VIDEO_POLL_SECONDS)
+    if len(raw) > VIDEO_MAX_BYTES:
+        raise HarnessError("Video: Datei zu groß.")
+    if len(raw) < 12 or raw[4:8] != b"ftyp":
+        raise HarnessError("Video: Antwort ist kein MP4-Video.")
+    return {"price_usd": job.get("quote")}, raw
+
+
+def video_done(cfg: dict, video_id: str) -> None:
+    """Venice: den gespeicherten Clip beim Anbieter freigeben (/video/complete); Fehler egal."""
+    if not video_id.startswith(VENICE_PREFIX):
+        return
+    qid = video_id.removeprefix(VENICE_PREFIX)
+    try:
+        _venice_call(cfg, "/video/complete", {"queue_id": qid}, "Video", timeout=30)
+    except HarnessError:
+        pass
+    _VENICE_JOBS.pop(qid, None)
+
+
+def run_video_generation(cfg: dict, prompt: str, img: dict, req: dict, end_img: dict | None = None) -> None:
+    """Bild zu Video mit einem Videomodell von OpenUncensored oder Venice (venice/<id>)."""
     model = str(req.get("model") or "").strip() or str(cfg.get("video_model") or "")
     aspect = str(req.get("aspect") or "")
     try:
@@ -2059,33 +2399,45 @@ def run_video_generation(cfg: dict, prompt: str, img: dict, req: dict) -> None:
             raise HarnessError(f"{model} kann nur {', '.join(str(s) + ' s' for s in info['seconds'])}.")
         resolution = info.get("default_resolution")
     else:
-        if not 1 <= seconds <= 20:
-            raise HarnessError("Länge: 1 bis 20 Sekunden.")
+        if not 1 <= seconds <= VIDEO_MAX_SECONDS:
+            raise HarnessError(f"Länge: 1 bis {VIDEO_MAX_SECONDS} Sekunden.")
         resolution = None
+    venice = model.startswith(VENICE_PREFIX)
     prompt = prompt.strip()
     if not prompt:
         raise HarnessError("Keine Anweisung für das Video.")
-    if len(prompt) > VIDEO_MAX_PROMPT:
-        raise HarnessError(f"Video-Prompt zu lang (höchstens {VIDEO_MAX_PROMPT} Zeichen).")
+    most = ((info or {}).get("prompt_limit") or VENICE_VIDEO_PROMPT) if venice else VIDEO_MAX_PROMPT
+    if len(prompt) > most:
+        raise HarnessError(f"Video-Prompt zu lang (höchstens {most} Zeichen).")
     if aspect and aspect not in VIDEO_ASPECTS:
         raise HarnessError("Format: 1:1, 16:9 oder 9:16.")
+    end = (info or {}).get("end_frame") or ""
+    if end_img is not None and not (venice and end):
+        raise HarnessError(f"{model} nimmt kein Endbild, nur ein Startbild.")
+    if end_img is None and end == "required":
+        raise HarnessError(f"{model} braucht ein Start- und ein Endbild (zwei Bilder anhängen).")
     img = video_image_for_aspect(img, aspect)
+    if end_img is not None:
+        end_img = video_image_for_aspect(end_img, aspect)
     usual = (info or {}).get("wait") or []
     hint = f" (meist {usual[0]}–{usual[1]} s)" if len(usual) == 2 else ""
     with PRINT_LOCK:
         step = new_step()
         show_call("main", "video", step=step, text=f"{model} · {seconds}s" + (f" · {aspect}" if aspect else "")
-                  + f": {cut(prompt, 80)}")
+                  + (" · mit Endbild" if end_img is not None else "") + f": {cut(prompt, 80)}")
     t0 = time.monotonic()
     with STATUS.task(f"Video {model}{hint}", Turn()):
-        payload = {"model": model, "prompt": prompt, "seconds": seconds,
-                   "image": f"data:{img['mime']};base64,{img['data']}"}
-        if resolution:
-            payload["resolution"] = resolution
-        job = _ou_json(cfg, "/videos", payload)
-        video_id = str(job.get("id") or "")
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", video_id):
-            raise HarnessError("Video: Antwort enthält keine gültige Video-id.")
+        if venice:
+            video_id = _venice_video_start(cfg, model, prompt, seconds, resolution, aspect, info, img, end_img)
+        else:
+            payload = {"model": model, "prompt": prompt, "seconds": seconds,
+                       "image": f"data:{img['mime']};base64,{img['data']}"}
+            if resolution:
+                payload["resolution"] = resolution
+            job = _ou_json(cfg, "/videos", payload)
+            video_id = str(job.get("id") or "")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", video_id):
+                raise HarnessError("Video: Antwort enthält keine gültige Video-id.")
         try:
             done, raw = collect_video(cfg, video_id)
         except VideoFailed:
@@ -2093,9 +2445,10 @@ def run_video_generation(cfg: dict, prompt: str, img: dict, req: dict) -> None:
         except (KeyboardInterrupt, HarnessError):
             with PRINT_LOCK:
                 print(color(f"\n⚠ Der Videoauftrag läuft beim Anbieter weiter und kann abgerechnet werden. "
-                            f"Abholen (bis zu 7 Tage): /video holen {video_id}", "yellow"))
+                            f"Abholen{'' if venice else ' (bis zu 7 Tage)'}: /video holen {video_id}", "yellow"))
             raise
     end_step(step, deliver_video(raw, done, img.get("name") or "bild", model, seconds, aspect, time.monotonic() - t0))
+    video_done(cfg, video_id)
 
 
 class VideoFailed(HarnessError):
@@ -2104,6 +2457,8 @@ class VideoFailed(HarnessError):
 
 def collect_video(cfg: dict, video_id: str) -> tuple[dict, bytes]:
     """Auf den Clip warten und ihn laden, mit einem zweiten Versuch beim Laden."""
+    if video_id.startswith(VENICE_PREFIX):
+        return _venice_collect(cfg, video_id)
     done = _video_wait(cfg, video_id)
     try:
         return done, _video_download(cfg, video_id)
@@ -2114,14 +2469,15 @@ def collect_video(cfg: dict, video_id: str) -> tuple[dict, bytes]:
 
 def fetch_video(cfg: dict, video_id: str) -> None:
     """/video holen <id>: Clip eines Auftrags, dessen Zug abgebrochen wurde."""
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", video_id):
+    if not re.fullmatch(r"(venice/)?[A-Za-z0-9_-]{1,100}", video_id):
         raise HarnessError("/video holen <id>")
     t0 = time.monotonic()
     with STATUS.task(f"Video {video_id}", Turn()):
         done, raw = collect_video(cfg, video_id)
     seconds = done.get("seconds")
-    deliver_video(raw, done, video_id, str(done.get("model") or "Video"),
+    deliver_video(raw, done, video_id.removeprefix(VENICE_PREFIX), str(done.get("model") or "Video"),
                   int(seconds) if str(seconds or "").isdigit() else 0, "", time.monotonic() - t0)
+    video_done(cfg, video_id)
 
 
 def deliver_video(raw: bytes, done: dict, name: str, model: str, seconds: int, aspect: str, secs: float) -> str:
@@ -2134,7 +2490,8 @@ def deliver_video(raw: bytes, done: dict, name: str, model: str, seconds: int, a
         note.append(aspect)
     note.append(f"{len(raw) / 1_000_000:.1f} MB")
     try:
-        price = float(ou.get("price_usd")) if ou.get("price_usd") is not None else None
+        price = ou.get("price_usd", done.get("price_usd"))
+        price = float(price) if price is not None else None
     except (TypeError, ValueError):
         price = None
     if price is not None:
@@ -3063,9 +3420,11 @@ class AzureOpenAIBackend:
             **extra,
         )
         text, thought, calls, finish, usage, details = "", "", {}, None, None, []
+        billed = None  # Kosten, die der Anbieter am Stream-Teil statt in usage meldet
         with stream:
             for chunk in stream:
                 usage = getattr(chunk, "usage", None) or usage
+                billed = self.chunk_cost(chunk) if billed is None else billed
                 if not chunk.choices:
                     continue
                 ch = chunk.choices[0]
@@ -3095,7 +3454,9 @@ class AzureOpenAIBackend:
                 finish = ch.finish_reason or finish
         if finish == "content_filter":
             raise Refused(f"Der Content-Filter von {self.name} hat die Antwort blockiert.")
-        if usage:
+        if billed is not None:
+            self.cost += billed
+        elif usage:
             self.cost += usage_cost(usage)
         if usage and getattr(usage, "prompt_tokens", None):
             self.used, self.exact = usage.prompt_tokens + (usage.completion_tokens or 0), True
@@ -3126,6 +3487,10 @@ class AzureOpenAIBackend:
 
     def chat_messages(self) -> list:
         return items_to_chat(self.messages, self.keep_reasoning, self.keep_extra, self.keep_details)
+
+    def chunk_cost(self, chunk) -> float | None:
+        """Kosten am Stream-Teil selbst (nicht in usage); None = keine Angabe."""
+        return None
 
     @staticmethod
     def parse_args(raw: str, truncated: bool) -> dict:
@@ -3359,6 +3724,102 @@ class OpenUncensoredBackend(CompatBackend):
         return out
 
 
+class VeniceBackend(CompatBackend):
+    """Venice.ai (https://api.venice.ai/api/v1): private und unzensierte Modelle, OpenAI-kompatibel.
+
+    Venice stellt sonst einen eigenen Systemprompt voran; den schaltet venice_parameters ab. Die
+    Modellliste (/models, type text) nennt je Modell Preis je 1M Tokens, Fenster, Tool-Aufrufe,
+    Bildeingabe und die erlaubten Denkstufen; reasoning_effort geht nur mit, wo das Modell es kann,
+    auf die naechste erlaubte Stufe gebracht. Die Kosten stehen als cost.usd im letzten Stream-Teil.
+    """
+    STEPS = ["none", "low", "medium", "high", "xhigh", "max"]
+    _caps: dict = {}  # Modell -> capabilities aus /models (fuer alle Venice-Backends gemeinsam)
+
+    def _usable(self, m) -> dict | None:
+        """Daten, wenn das Modell online ist und Tools kann; merkt sich Preis und Faehigkeiten."""
+        data = m.model_dump()
+        spec = data.get("model_spec") if isinstance(data.get("model_spec"), dict) else {}
+        if spec.get("offline") or data.get("type") not in (None, "text"):
+            return None
+        caps = spec.get("capabilities") if isinstance(spec.get("capabilities"), dict) else {}
+        VeniceBackend._caps[m.id] = caps
+        pricing = spec.get("pricing") if isinstance(spec.get("pricing"), dict) else {}
+        prices = {}
+        for key, name in (("input", "prompt"), ("output", "completion"), ("cache_input", "input_cache_read")):
+            try:
+                usd = float((pricing.get(key) or {}).get("usd"))
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if usd >= 0:
+                prices[name] = usd / 1e6
+        if prices:
+            _PRICES[(self.name, m.id)] = prices
+        if caps.get("supportsFunctionCalling") is False:
+            return None
+        return data
+
+    def _models(self) -> list:
+        return list(self.client.with_options(timeout=10, max_retries=0).models.list())
+
+    def list_models(self) -> list[str]:
+        """Online-Textmodelle mit Tool-Aufrufen; jedes geht mit /model <id> auch so."""
+        return [m.id for m in self._models() if self._usable(m) is not None]
+
+    def list_image_models(self) -> list[str]:
+        """Online-Textmodelle mit Tools und Bildeingabe (supportsVision)."""
+        out = []
+        for m in self._models():
+            if self._usable(m) is not None and VeniceBackend._caps.get(m.id, {}).get("supportsVision"):
+                out.append(m.id)
+        return out
+
+    def query_window(self) -> int | None:
+        for m in self._models():
+            if m.id == self.model:
+                data = m.model_dump()
+                spec = data.get("model_spec") if isinstance(data.get("model_spec"), dict) else {}
+                for val in (spec.get("availableContextTokens"), data.get("context_length")):
+                    if isinstance(val, int) and val > 0:
+                        return val
+                return None
+        return None
+
+    def effort_for_model(self) -> str | None:
+        """Gewaehlte Denkstufe, passend zu den Stufen des Modells; None = nicht mitsenden."""
+        if self.model not in VeniceBackend._caps:
+            try:  # einmal nachladen (Liste noch nicht geholt, z.B. direkt nach dem Start)
+                for m in self._models():
+                    self._usable(m)
+            except Exception:
+                pass
+            VeniceBackend._caps.setdefault(self.model, {})
+        caps = VeniceBackend._caps.get(self.model) or {}
+        options = [o for o in (caps.get("reasoningEffortOptions") or []) if o in self.STEPS and o != "none"]
+        if not caps.get("supportsReasoningEffort") or not options:
+            return None
+        if self.effort in options:
+            return self.effort
+        want = self.STEPS.index(self.effort) if self.effort in self.STEPS else self.STEPS.index("medium")
+        lower = [o for o in options if self.STEPS.index(o) <= want]
+        return max(lower, key=self.STEPS.index) if lower else min(options, key=self.STEPS.index)
+
+    def chat_extra(self) -> dict:
+        extra = {"extra_body": {"venice_parameters": {"include_venice_system_prompt": False}}}
+        effort = self.effort_for_model() if self.send_effort else None
+        if effort:
+            extra["reasoning_effort"] = effort
+        return extra
+
+    def chunk_cost(self, chunk) -> float | None:
+        cost = (getattr(chunk, "model_extra", None) or {}).get("cost")
+        if isinstance(cost, dict):
+            try:
+                return float(cost.get("usd") or 0)
+            except (TypeError, ValueError):
+                return None
+        return None
+
+
 def estimate_tokens(system: str, messages: list) -> int:
     raw = json.dumps(messages, default=str)
     blobs = re.findall(r"[A-Za-z0-9+/]{4000,}={0,2}", raw) if count_images(messages) else []
@@ -3480,6 +3941,8 @@ def make_backend(cfg: dict, model: str, effort: str):
         return OpenRouterBackend(provider, model, effort, cfg)
     if provider == "openuncensored":
         return OpenUncensoredBackend(provider, model, effort, cfg)
+    if provider == "venice":
+        return VeniceBackend(provider, model, effort, cfg)
     if provider in COMPAT or cfg.get("credentials", {}).get(provider, {}).get("base_url"):
         return CompatBackend(provider, model, effort, cfg)
     if provider in ("anthropic", "foundry"):
@@ -5995,7 +6458,7 @@ COMMANDS = [
     ("/bild", "<pfad …|weg>", f"Bild an die nächste Eingabe hängen (bis zu {MAX_IMAGES}); weg: wieder entfernen"),
     ("/bildmodell", "[name|aus]", "Bildmodell (OpenUncensored) zum Bearbeiten angehängter Bilder wählen; aus: wieder Chat"),
     ("/videomodell", "[name|aus]", "Videomodell (OpenUncensored) für Bild zu Video wählen; aus: keine Videoerzeugung"),
-    ("/video", "<sek> [1:1|16:9|9:16]", "nächste Eingabe mit einem angehängten Bild als Video erzeugen; aus: entfernen; holen <id>: fertigen Clip laden"),
+    ("/video", "<sek> [1:1|16:9|9:16]", "nächste Eingabe mit angehängtem Startbild (Venice: zweites Bild = Endbild) als Video erzeugen; aus: entfernen; holen <id>: fertigen Clip laden"),
     ("/remote", "[an|aus|setup]", "Fernsteuerung übers Handy (Relay auf dem eigenen Server)"),
     ("/update", "[an|aus]", "nach neuer Version suchen und aktualisieren; an/aus: automatisch"),
     ("/browser", "[install]", "Headless-Browser zeigen; install: Chromium installieren/aktualisieren"),
@@ -6769,7 +7232,7 @@ def read_prompt_remote(session, toolbar: str) -> str:
 def main():
     ap = argparse.ArgumentParser(description="miniCode - minimales Coding-Harness")
     ap.add_argument("-p", "--provider",
-                    help="azure, foundry, anthropic, deepseek, zai, gemini, openrouter, openuncensored oder eigener")
+                    help="azure, foundry, anthropic, deepseek, zai, gemini, openrouter, openuncensored, venice oder eigener")
     ap.add_argument("-m", "--model")
     ap.add_argument("-e", "--effort", choices=EFFORTS)
     ap.add_argument("--yolo", action="store_true", help="bash ohne Rueckfrage ausfuehren")
@@ -7023,10 +7486,10 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                     try:
                         seconds = int(args[0])
                         aspect = args[1] if len(args) > 1 else "16:9"
-                        if not 1 <= seconds <= 20 or aspect not in VIDEO_ASPECTS:
+                        if not 1 <= seconds <= VIDEO_MAX_SECONDS or aspect not in VIDEO_ASPECTS:
                             raise ValueError
                     except ValueError:
-                        print(color("✗ /video <sekunden 1–20> [1:1|16:9|9:16]", "red"))
+                        print(color(f"✗ /video <sekunden 1–{VIDEO_MAX_SECONDS}> [1:1|16:9|9:16]", "red"))
                         continue
                     model = str(cfg.get("video_model") or "")
                     if not model:
@@ -7390,9 +7853,9 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
             if (edit or video) and len(images) < wanted:
                 raise HarnessError("Nicht alle Bilder ließen sich laden. Es wurde nichts bestellt.")
             if video:
-                if len(images) != 1:
-                    raise HarnessError("Bild zu Video braucht genau ein angehängtes Startbild (/bild <pfad>).")
-                run_video_generation(cfg, line, images[0], video)
+                if len(images) not in (1, 2):
+                    raise HarnessError("Bild zu Video braucht ein Startbild und höchstens ein Endbild (/bild <pfad>).")
+                run_video_generation(cfg, line, images[0], video, images[1] if len(images) == 2 else None)
             elif edit:
                 agent.turn_start = len(agent.backend.messages)
                 run_image_edit(cfg, line, images, edit_model)

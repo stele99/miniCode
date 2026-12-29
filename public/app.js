@@ -2496,8 +2496,10 @@ $('send').addEventListener('submit', async (ev) => {
       if (!m) throw new Error('Kein Videomodell');
       const secs = (Array.isArray(m.seconds) ? m.seconds : []).filter((s) => Number.isInteger(s));
       if (!secs.includes(state.videoSeconds)) throw new Error('Diese Länge kann das Modell nicht');
-      const att = readyImages()[0];
-      images = [await croppedImageId(att, state.videoAspect)];
+      // Startbild, bei Venice-Modellen mit Endbild auch das zweite Bild, beide im gleichen Format
+      const atts = readyImages().slice(0, m.end_frame ? 2 : 1);
+      images = [];
+      for (const att of atts) images.push(await croppedImageId(att, state.videoAspect));
       videoReq = { model: m.id, seconds: state.videoSeconds, aspect: state.videoAspect };
     }
     const line = (t) => api('POST', '/command', { agent, kind: 'prompt', text: t });
@@ -2558,7 +2560,7 @@ function imageChatModels() {
   return im && Array.isArray(im.chat) ? im.chat : [];
 }
 
-// ------------------------------------------------------------------ Video (Bild zu Video, OpenUncensored)
+// ------------------------------------------------------------------ Video (Bild zu Video, OpenUncensored und Venice)
 
 const ASPECT_SIZE = { '1:1': [720, 720], '16:9': [1280, 720], '9:16': [720, 1280] };
 
@@ -2612,7 +2614,12 @@ function mediaProblem() {
   const n = readyImages().length;
   if (!n) return '';
   const mode = mediaMode();
-  if (mode === 'video' && n !== 1) return 'Ein Video entsteht aus genau einem Bild. Bitte die anderen entfernen.';
+  if (mode === 'video') {
+    const end = (videoModelData() || {}).end_frame || '';
+    if (end === 'required' && n !== 2) return 'Dieses Modell braucht zwei Bilder: Startbild und Endbild.';
+    if (end && n > 2) return 'Höchstens zwei Bilder: Startbild und Endbild. Bitte die anderen entfernen.';
+    if (!end && n !== 1) return 'Ein Video entsteht aus genau einem Bild. Bitte die anderen entfernen.';
+  }
   if (mode === 'edit') {
     const m = editModelData();
     const max = Number.isInteger(m.max) && m.max > 0 ? m.max : MAX_IMAGES;
@@ -2707,7 +2714,9 @@ function renderVideoOptions(att) {
   slider.setAttribute('aria-valuetext', `${state.videoSeconds} Sekunden`);
   $('video-length').textContent = `${state.videoSeconds} s`;
   const price = videoUsd(m, state.videoSeconds) || Number(m.price) || 0;
-  return [price > 0 ? usdText(price) : 'kostenpflichtig', m.audio ? 'mit Ton' : 'ohne Ton', m.default_resolution,
+  const end = m.end_frame === 'required' ? 'Bild 1 = Start, Bild 2 = Ende'
+    : m.end_frame && readyImages().length === 2 ? 'Bild 2 = Endbild' : m.end_frame ? 'zweites Bild = Endbild (optional)' : '';
+  return [price > 0 ? usdText(price) : 'kostenpflichtig', m.audio ? 'mit Ton' : 'ohne Ton', m.default_resolution, end,
     Array.isArray(m.wait) && m.wait.length === 2 ? `dauert meist ${m.wait[0]}–${m.wait[1]} s` : ''].filter(Boolean);
 }
 

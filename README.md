@@ -116,7 +116,7 @@ Anbieter keinen Verbrauch meldet und geschätzt wird). Die Größe des Fensters 
 1. `context_windows` in `settings.json`, gesetzt mit `/context <tokens>` für das aktuelle Modell
    (`200000`, `200k`, `1m`; `/context 0` löscht den Eintrag)
 2. der API des Anbieters, wo sie das Fenster nennt: Anthropic (Models-API) und OpenAI-kompatible
-   Anbieter, deren `/models` ein Feld wie `context_length` liefert (z.B. OpenRouter, OpenUncensored).
+   Anbieter, deren `/models` ein Feld wie `context_length` liefert (z.B. OpenRouter, OpenUncensored, Venice).
    Azure-Deployments, Foundry, DeepSeek und Z.ai nennen es nicht.
 3. sonst `context_window` (Default 200 000)
 
@@ -295,12 +295,13 @@ im Klartext). Exports oder Dateipflege sind nicht nötig; Umgebungsvariablen gre
 | `gemini` (Google) | Base-URL (vorbelegt: `https://generativelanguage.googleapis.com/v1beta/openai/`), API-Key aus Google AI Studio | z.B. `gemini-3.1-pro-preview`, `gemini-3.8-flash` | `GEMINI_API_KEY` |
 | `openrouter` | Base-URL (vorbelegt: `https://openrouter.ai/api/v1`), API-Key | `anbieter/modell`, Auswahl: Top 20 nach Beliebtheit | `OPENROUTER_API_KEY` |
 | `openuncensored` | Base-URL (vorbelegt: `https://api.openuncensored.com/v1`), API-Key | z.B. `deepseek-v4.1-flash-1214-uncensored`, Auswahl: alle erreichbaren Textmodelle | `OPENUNCENSORED_API_KEY` |
+| `venice` (Venice.ai) | Base-URL (vorbelegt: `https://api.venice.ai/api/v1`), API-Key | z.B. `z-ai-glm-5-4`, `venice-uncensored-1-2`, Auswahl: alle Online-Textmodelle mit Tool-Aufrufen | `VENICE_API_KEY` |
 | eigener Name | Base-URL, API-Key | Modellname des Anbieters | `<NAME>_API_KEY` |
 
 ### Weitere Anbieter (OpenAI-kompatibel)
 
 Jeder Anbieter mit OpenAI-kompatibler Chat-Completions-Schnittstelle lässt sich per API-Key
-einbinden. `deepseek`, `zai`, `gemini` und `openuncensored` sind vorbelegt: `/connect deepseek` fragt nur noch den Key
+einbinden. `deepseek`, `zai`, `gemini`, `openuncensored` und `venice` sind vorbelegt: `/connect deepseek` fragt nur noch den Key
 (Base-URL und Modell mit Enter übernehmen). Für alle anderen legt `/connect <name>` einen neuen Provider an und
 fragt Base-URL (bis vor `/chat/completions`), API-Key und Modell, z.B. `/connect openrouter` mit
 `https://openrouter.ai/api/v1`. Danach wechselt man mit `/provider <name>` oder `-p <name>`.
@@ -324,10 +325,10 @@ fragt Base-URL (bis vor `/chat/completions`), API-Key und Modell, z.B. `/connect
   12/2026). Für `glm-5.4` ist das Kontextfenster laut Doku (1M) hinterlegt.
 - Das Reasoning dieser Modelle (`reasoning_content`) wird im Verlauf unverändert zurückgegeben,
   damit sie zwischen Tool-Aufrufen weiterdenken können.
-- `/effort` geht bei `deepseek`, `zai`, `gemini` und `openuncensored` als `reasoning_effort` mit. Bei
+- `/effort` geht bei `deepseek`, `zai`, `gemini`, `openuncensored` und `venice` als `reasoning_effort` mit. Bei
   eigenen Anbietern wird es nicht gesendet; `"effort": true` im Eintrag unter `credentials` in
   `settings.json` schaltet es ein.
-- Den Token-Verbrauch fragt miniCode bei `deepseek`, `gemini` und `openuncensored` ab
+- Den Token-Verbrauch fragt miniCode bei `deepseek`, `gemini`, `openuncensored` und `venice` ab
   (`stream_options.include_usage`), bei `zai` und eigenen Anbietern wird er geschätzt; `"usage": true`
   im `credentials`-Eintrag schaltet die Abfrage ein, wenn der Anbieter sie unterstützt.
 - Z.ai: Der GLM Coding Plan hat eine eigene Base-URL (`https://api.z.ai/api/coding/paas/v4`) und
@@ -422,6 +423,46 @@ Dutzende unzensierte Modelle hinter einem Schlüssel.
   lädt den Clip später), lädt das MP4 als `<name>-video-<zeit>.mp4` in den Session-Ordner und
   zeigt es im Web-UI als Player mit Download-Link (dort höchstens 64 MB). Abgerechnet wird erst
   bei Fertigstellung; Clips bleiben beim Anbieter 7 Tage.
+
+### Venice
+
+`/connect venice` fragt Base-URL und API-Key (von venice.ai); Base-URL und Modell mit Enter
+übernehmen. Alternativ `VENICE_API_KEY` setzen. Die API ist OpenAI-kompatibel (Chat Completions)
+und bietet viele unzensierte Modelle, dazu Bildbearbeitung und Bild zu Video.
+
+- **Modelle:** `/model` zeigt die Online-Textmodelle aus `GET /api/v1/models` mit Tool-Aufrufen
+  (`supportsFunctionCalling`), alphabetisch, deine Favoriten darüber, jeweils mit Preis je
+  1M Tokens. Vorgabe ist `z-ai-glm-5-4` (bei Venice als Code-Modell markiert); `venice-uncensored-1-2`
+  ist das am wenigsten eingeschränkte. Jedes andere Modell geht mit `/model <id>`.
+- **Venice-Systemprompt:** Venice stellt sonst jeder Anfrage einen eigenen Systemprompt voran;
+  miniCode schaltet ihn ab (`venice_parameters.include_venice_system_prompt: false`).
+- **Kontextfenster:** aus `availableContextTokens` bzw. `context_length` der Modellliste.
+- **Denkaufwand:** `/effort` geht als `reasoning_effort` mit, aber nur bei Modellen, die ihn
+  annehmen, und auf die nächste Stufe gebracht, die das Modell kennt (z.B. GLM 5.4: low, high, max).
+  Das Reasoning (`reasoning_content`) gibt miniCode im Verlauf zurück.
+- **Verbrauch:** Tokens und Kosten (`cost.usd` im letzten Stream-Teil) erscheinen im Status.
+- **Bildbearbeitung:** Mit Venice-Key stehen die Venice-Editmodelle (`GET /models?type=inpaint`,
+  z.B. FireRed, Qwen Edit Uncensored, Seedream, Nano Banana) in `/bildmodell` und im Web-UI unter
+  **Bearbeiten**, als `venice/<id>` und mit „(Venice)" im Namen, neben denen von OpenUncensored.
+  Ein Bild geht an `POST /image/edit`, mehrere an `POST /image/multi-edit` (bis zu 10, je nach
+  Modell weniger). miniCode schickt `safe_mode: false`, damit Venice nichts weichzeichnet; tut es
+  das doch, steht es in der Ergebniszeile. Preis je Bild steht in der Auswahl.
+- **Bild zu Video:** Die Venice-Videomodelle für Bild zu Video (`GET /models?type=video`, ohne
+  Referenz- und Mehrwinkel-Modelle, z.B. Wan, Kling, Seedance, MiniMax H3, Pixverse) stehen als
+  `venice/<id>` in `/videomodell` und im Web-UI unter **Video**. Längen und Auflösungen kommen aus
+  der Modellliste (Vorgabe 720p bzw. 768p, sonst die erste), Clips bis 60 s.
+  - **Endbild:** Modelle, deren Beschreibung ein Endbild nennt (z.B. MiniMax H3 Chili, Kling 4,
+    Seedance 2.6, Wan 2.7), nehmen ein zweites angehängtes Bild als letzten Frame
+    (`end_image_url`); Übergangsmodelle (`pixverse-…-transition`, `flux-3-first-last-frame-to-video`)
+    brauchen beide Bilder. Im Web-UI steht der Hinweis „zweites Bild = Endbild" unter dem Modell; im
+    Terminal hängt man zwei Bilder an (`/bild start.png ende.png`). Beide werden auf das gewählte
+    Format zugeschnitten.
+  - **Ablauf:** miniCode fragt zuerst den Preis ab (`POST /video/quote`, erscheint nach dem Clip in der
+    Ergebniszeile), reiht den Auftrag ein (`POST /video/queue`), fragt alle 5 s nach
+    (`POST /video/retrieve`), speichert das MP4 wie bei OpenUncensored und gibt den Clip danach bei
+    Venice frei (`POST /video/complete`). Nach einem Abbruch lädt `/video holen venice/<id>` den Clip
+    später. Das Format geht als `aspect_ratio` nur an Modelle, die es kennen; sonst bestimmt es das
+    zugeschnittene Startbild.
 
 ### Azure-Schnittstelle
 
@@ -544,7 +585,7 @@ Handy (Browser) ──HTTPS──> Relay (VPS, /data/database.sqlite) <──HTT
   (siehe unten). Ist ein Bild angehängt, wählt man darunter, was damit geschieht:
   - **Fragen** (Vorgabe): geht an das Chat-Modell. Die Liste zeigt die Bild-verstehenden Chatmodelle des
     Anbieters (bis zu 20); ein anderes gilt ab dann für die ganze Session.
-  - **Bearbeiten** und **Video** (nur mit OpenUncensored-Zugang): Modell, bei Video auch Länge, Format mit
+  - **Bearbeiten** und **Video** (nur mit OpenUncensored- oder Venice-Zugang): Modell, bei Video auch Länge, Format mit
     Vorschau des Ausschnitts, dazu der Preis. Vorgeschlagen wird das Format, das am wenigsten abschneidet.
 
   Die Wahl gilt für genau eine Anweisung, danach steht wieder **Fragen**: Ein Bild geht nie unbemerkt an
@@ -761,12 +802,12 @@ Befehle:
 - `/sessions [nr|name]`, `/neu [ordner] [name]`, `/name <text>`, `/schliessen <nr>`: mehrere
   Sessions (siehe „Mehrere Sessions")
 - `/bild <pfad …>`, `/bild weg`: Bilder an die nächste Eingabe hängen bzw. wieder entfernen
-- `/bildmodell [name|aus]`: OpenUncensored-Bildmodell wählen, mit dem angehängte Bilder bearbeitet
+- `/bildmodell [name|aus]`: Bildmodell (OpenUncensored oder Venice, `venice/<id>`) wählen, mit dem angehängte Bilder bearbeitet
   werden (`/bildmodell` ohne Name zeigt die Auswahl); `aus` schickt Bilder wieder ans Chat-Modell. Gilt fürs
   Terminal; am Handy wählt man je Anweisung
-- `/videomodell [name|aus]`: OpenUncensored-Videomodell für Bild zu Video wählen; `/video <sek>
-  [1:1|16:9|9:16]` macht die nächste Eingabe mit einem angehängten Bild zum Videoauftrag, `/video
-  aus` nimmt ihn zurück
+- `/videomodell [name|aus]`: Videomodell für Bild zu Video wählen (OpenUncensored oder Venice,
+  `venice/<id>`); `/video <sek> [1:1|16:9|9:16]` macht die nächste Eingabe mit einem angehängten Bild
+  (Venice: ein zweites als Endbild) zum Videoauftrag, `/video aus` nimmt ihn zurück
 - `/remote [an|aus|setup]`: Fernsteuerung übers Handy (siehe oben)
 - `/yolo [an|aus]` (an = ohne Rückfrage), `/memory`, `/save` (Einstellungen als Default), `/clear`, `/exit`
 

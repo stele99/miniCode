@@ -648,14 +648,15 @@ final class Agents
             }
             $video = $b['video'] ?? null;
             if ($video !== null) {
-                // Bild zu Video (OpenUncensored): genau ein Startbild, Modell, Länge und Format
+                // Bild zu Video (OpenUncensored, Venice): Startbild, bei Venice optional ein Endbild,
+                // Modell (Venice: venice/<id>), Länge und Format
                 $model = is_array($video) && is_string($video['model'] ?? null) ? trim($video['model']) : '';
                 $seconds = is_array($video) ? ($video['seconds'] ?? null) : null;
                 $aspect = is_array($video) ? ($video['aspect'] ?? null) : null;
-                if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/', $model)
-                    || !is_int($seconds) || $seconds < 1 || $seconds > 20
+                if (!preg_match('~^(venice/)?[A-Za-z0-9][A-Za-z0-9._-]{0,79}$~', $model)
+                    || !is_int($seconds) || $seconds < 1 || $seconds > 60
                     || !in_array($aspect, ['1:1', '16:9', '9:16'], true)
-                    || count($images) !== 1 || trim($data['text']) === '') {
+                    || count($images) < 1 || count($images) > 2 || trim($data['text']) === '') {
                     throw new HttpError('Ungültige Videoanfrage', 400);
                 }
                 $data['video'] = ['model' => $model, 'seconds' => $seconds, 'aspect' => $aspect];
