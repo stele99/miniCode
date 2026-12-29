@@ -1876,6 +1876,7 @@ _VIDEO_MODELS_LOADING = False
 _VIDEO_MODELS_RETRY = 0.0
 VIDEO_RETRIES = 8                 # Statusabfragen in Folge, die scheitern duerfen (Netz, Anbieter)
 VIDEO_MAX_SECONDS = 60            # laengster Clip, den miniCode bestellt
+VIDEO_MODEL_RE = r"(venice/)?[A-Za-z0-9][A-Za-z0-9._-]{0,79}"  # Videomodell im Auftrag vom Handy
 VENICE_VIDEO_PROMPT = 2500        # Venice: Prompt-Laenge, wenn das Modell keine eigene nennt
 # Venice nennt das Endbild nur in der Beschreibung; Uebergangsmodelle brauchen es zwingend
 END_FRAME_HINT = re.compile(r"end.frame|last.frame|first-and-last|transition", re.I)
@@ -5918,9 +5919,11 @@ class Remote:
                     seconds = int(video.get("seconds"))
                 except (TypeError, ValueError):
                     seconds = 0
-                if (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", model) and 1 <= seconds <= 20
+                if (re.fullmatch(VIDEO_MODEL_RE, model) and 1 <= seconds <= VIDEO_MAX_SECONDS
                         and aspect in VIDEO_ASPECTS):
                     item["video"] = {"model": model, "seconds": seconds, "aspect": aspect}
+                else:  # nie stillschweigend als Chat-Frage weitergeben: der Nutzer wollte ein Video
+                    item["video"] = {"invalid": True}
             with self.lock:
                 self.waiting.append(item)
             if self.busy:
@@ -7841,7 +7844,8 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
         if images and not (REMOTE is not None and REMOTE.from_phone):
             print(color("  📎 " + ", ".join(img["name"] for img in images), "dim"))
         if REMOTE is not None:
-            job = {"video": video} if video else {"edit": edit_model} if edit_model else {}
+            job = ({"video": video} if video and not video.get("invalid") else {} if video
+                   else {"edit": edit_model} if edit_model else {})
             if PENDING_FILES:
                 job["files"] = [{"name": str(f.get("name") or "Datei"), "size": f.get("size") or 0} for f in PENDING_FILES]
             REMOTE.prompt_event(line, **({"images": image_meta(images)} if images else {}), **job)
@@ -7853,6 +7857,9 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
             if (edit or video) and len(images) < wanted:
                 raise HarnessError("Nicht alle Bilder ließen sich laden. Es wurde nichts bestellt.")
             if video:
+                if video.get("invalid"):
+                    raise HarnessError("Ungültiger Videoauftrag vom Handy (Modell, Länge oder Format). "
+                                       "Es wurde nichts bestellt.")
                 if len(images) not in (1, 2):
                     raise HarnessError("Bild zu Video braucht ein Startbild und höchstens ein Endbild (/bild <pfad>).")
                 run_video_generation(cfg, line, images[0], video, images[1] if len(images) == 2 else None)
