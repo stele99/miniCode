@@ -105,7 +105,16 @@ async function api(method, path, body, signal) {
     throw new AuthError(data.error || 'Nicht angemeldet');
   }
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (data.evicted && data.evicted.files > 0) toast(evictedText(data.evicted), { ms: 10000 });
   return data;
+}
+
+/** Meldung, wenn das Relay für einen Upload alte Dateien gelöscht hat (Speicher voll). */
+function evictedText(ev) {
+  const mb = (n) => Math.max(1, Math.round((Number(n) || 0) / 1048576));
+  const n = Number(ev.files) || 0;
+  return `Upload-Speicher voll (${mb(ev.quota)} MB): ${n === 1 ? 'die älteste Datei' : `die ${n} ältesten Dateien`} `
+    + `(${mb(ev.bytes)} MB) ${n === 1 ? 'wurde' : 'wurden'} gelöscht.`;
 }
 
 function show(view) {

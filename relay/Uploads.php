@@ -19,8 +19,7 @@ final class Uploads
     private const MAX_UPLOAD_BYTES = 64 * 1024 * 1024; // je Datei aus dem Web-UI in den Dateibrowser
     private const MAX_VIDEO_BYTES = 64 * 1024 * 1024; // je Video von miniCode (Bild zu Video, OpenUncensored)
     private const MAX_PIXELS = 10000;               // je Seite
-    private const QUOTA_FILES = 600;                // je Nutzer innerhalb von KEEP_DAYS
-    private const QUOTA_BYTES = 1000 * 1024 * 1024;
+    private const QUOTA_MB = 1000;                  // Upload-Speicher je Nutzer (UPLOAD_QUOTA_MB in der .env)
     /** Erkennung am Dateianfang, nicht an der Angabe des Browsers */
     private const TYPES = ['image/png' => 'png', 'image/jpeg' => 'jpg', 'image/gif' => 'gif', 'image/webp' => 'webp'];
 
@@ -76,7 +75,6 @@ final class Uploads
     {
         $user = Auth::require(true);
         // Video: jedes Bild geht ein zweites Mal zugeschnitten hoch, Start- und Endbild also vier Uploads
-        Relay::limit('upload:' . $user['id'], 300, 3600, 'Zu viele Bilder hochgeladen (höchstens 300 pro Stunde).');
         $file = $_FILES['image'] ?? null;
         if (!is_array($file) || ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || !is_uploaded_file((string) $file['tmp_name'])) {
             $tooBig = is_array($file) && in_array($file['error'] ?? 0, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true);
@@ -91,7 +89,6 @@ final class Uploads
     public static function uploadFile(): void
     {
         $user = Auth::require(true);
-        Relay::limit('upload-file:' . $user['id'], 120, 3600, 'Zu viele Dateien, bitte später erneut.');
         $file = $_FILES['file'] ?? null;
         if (!is_array($file) || ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK
             || !is_uploaded_file((string) $file['tmp_name'])) {
@@ -116,7 +113,6 @@ final class Uploads
      */
     public static function fromAgent(array $device): void
     {
-        Relay::limit('agent-upload:' . $device['id'], 120, 3600, 'Zu viele Bilder, bitte später erneut.');
         $length = (int) ($_SERVER['CONTENT_LENGTH'] ?? 0);
         if ($length <= 0 || $length > self::MAX_BYTES) {
             throw new HttpError('Bild zu groß (höchstens 8 MB)', 400);
@@ -140,7 +136,6 @@ final class Uploads
      */
     public static function fromAgentFile(array $device): void
     {
-        Relay::limit('agent-file:' . $device['id'], 60, 3600, 'Zu viele Downloads, bitte später erneut.');
         $length = (int) ($_SERVER['CONTENT_LENGTH'] ?? 0);
         if ($length < 0 || $length > self::MAX_FILE_BYTES) {
             throw new HttpError('Datei zu groß (höchstens 20 MB)', 400);
@@ -169,7 +164,6 @@ final class Uploads
      */
     public static function fromAgentVideo(array $device): void
     {
-        Relay::limit('agent-video:' . $device['id'], 30, 3600, 'Zu viele Videos, bitte später erneut.');
         $length = (int) ($_SERVER['CONTENT_LENGTH'] ?? 0);
         if ($length <= 0 || $length > self::MAX_VIDEO_BYTES) {
             throw new HttpError('Video zu groß (höchstens 64 MB)', 400);
@@ -239,25 +233,39 @@ final class Uploads
         return self::place($userId, $tmp, $size, $original, 'image.' . self::TYPES[$mime], $mime, $w, $h, $uploaded);
     }
 
-    /** Platz im Kontingent schaffen: die ältesten Uploads des Nutzers löschen, bis die neue Datei passt. */
-    private static function makeRoom(int $userId, int $size, int &$files, int &$bytes): void
+    /** Upload-Speicher je Nutzer in Bytes (UPLOAD_QUOTA_MB, mindestens 50 MB). */
+    public static function quotaBytes(): int
     {
-        while (($files >= self::QUOTA_FILES || $bytes + $size > self::QUOTA_BYTES) && $files > 0) {
+        $mb = (int) Relay::env('UPLOAD_QUOTA_MB', (string) self::QUOTA_MB);
+        return max(50, $mb > 0 ? $mb : self::QUOTA_MB) * 1024 * 1024;
+    }
+
+    /**
+     * Platz schaffen: die ältesten Uploads des Nutzers löschen, bis die neue Datei passt.
+     * Liefert, wie viele Dateien und Bytes dafür gelöscht wurden (für die Meldung).
+     */
+    private static function makeRoom(int $userId, int $size, int &$bytes): array
+    {
+        $quota = self::quotaBytes();
+        $gone = ['files' => 0, 'bytes' => 0];
+        while ($bytes + $size > $quota) {
             $old = Relay::all('SELECT id, size FROM uploads WHERE user_id = ? ORDER BY created_at ASC, id ASC LIMIT 50',
                 [$userId]);
             if (!$old) {
-                return;
+                break;
             }
             foreach ($old as $row) {
-                if ($files < self::QUOTA_FILES && $bytes + $size <= self::QUOTA_BYTES) {
-                    return;
+                if ($bytes + $size <= $quota) {
+                    break 2;
                 }
                 self::removeFolder((string) $row['id']);
                 Relay::exec('DELETE FROM uploads WHERE id = ?', [$row['id']]);
-                $files--;
                 $bytes -= (int) $row['size'];
+                $gone['files']++;
+                $gone['bytes'] += (int) $row['size'];
             }
         }
+        return $gone;
     }
 
     /** Datei ablegen (eigener Ordner je Upload), Kontingent prüfen und in uploads eintragen. */
@@ -265,14 +273,16 @@ final class Uploads
                                   int $w, int $h, bool $uploaded): array
     {
         self::cleanup();
-        $used = Relay::one('SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM uploads WHERE user_id = ?', [$userId]);
-        $files = (int) ($used['n'] ?? 0);
-        $bytes = (int) ($used['bytes'] ?? 0);
-        if ($files >= self::QUOTA_FILES || $bytes + $size > self::QUOTA_BYTES) {
-            self::makeRoom($userId, $size, $files, $bytes);
+        $quota = self::quotaBytes();
+        if ($size > $quota) {
+            throw new HttpError('Datei größer als der Upload-Speicher (' . (int) ($quota / 1024 / 1024) . ' MB)', 400);
         }
-        if ($files >= self::QUOTA_FILES || $bytes + $size > self::QUOTA_BYTES) {
-            throw new HttpError('Zu viele Dateien gespeichert; sie werden nach ' . self::KEEP_DAYS . ' Tagen gelöscht.', 429);
+        $used = Relay::one('SELECT COALESCE(SUM(size), 0) AS bytes FROM uploads WHERE user_id = ?', [$userId]);
+        $bytes = (int) ($used['bytes'] ?? 0);
+        // Speicher voll: Älteste löschen statt ablehnen; das Ergebnis sagt, was dafür weg ist
+        $gone = $bytes + $size > $quota ? self::makeRoom($userId, $size, $bytes) : ['files' => 0, 'bytes' => 0];
+        if ($bytes + $size > $quota) {
+            throw new HttpError('Upload-Speicher voll', 507);
         }
         $id = bin2hex(random_bytes(16));
         $folder = self::dir() . '/' . $id;
@@ -297,7 +307,11 @@ final class Uploads
             self::removeFolder($id);
             throw $e;
         }
-        return ['id' => $id, 'name' => $name, 'mime' => $mime, 'size' => $size, 'width' => $w, 'height' => $h];
+        $row = ['id' => $id, 'name' => $name, 'mime' => $mime, 'size' => $size, 'width' => $w, 'height' => $h];
+        if ($gone['files'] > 0) {
+            $row['evicted'] = $gone + ['quota' => $quota];
+        }
+        return $row;
     }
 
     /**

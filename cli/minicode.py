@@ -5243,11 +5243,26 @@ class Remote:
         if self.proxied:
             req = urllib.request.Request(self.url + path, method="POST", data=data, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                return json.load(r)
-        status, reason, hdrs, raw = self._request("POST", path, data, headers, timeout)
-        if status >= 400:
-            raise urllib.error.HTTPError(self.url + path, status, reason, hdrs, io.BytesIO(raw))
-        return json.loads(raw or b"{}")
+                res = json.load(r)
+        else:
+            status, reason, hdrs, raw = self._request("POST", path, data, headers, timeout)
+            if status >= 400:
+                raise urllib.error.HTTPError(self.url + path, status, reason, hdrs, io.BytesIO(raw))
+            res = json.loads(raw or b"{}")
+        gone = res.get("evicted") if isinstance(res, dict) else None
+        if isinstance(gone, dict) and int(gone.get("files") or 0) > 0:
+            # Relay-Speicher voll: es hat die aeltesten Uploads geloescht; im Terminal und am Handy melden
+            n, mb = int(gone["files"]), max(1, round(int(gone.get("bytes") or 0) / 1048576))
+            quota = max(1, round(int(gone.get("quota") or 0) / 1048576))
+            text = (f"Upload-Speicher im Relay voll ({quota} MB): "
+                    + ("die älteste Datei" if n == 1 else f"die {n} ältesten Dateien") + f" ({mb} MB) gelöscht.")
+            with PRINT_LOCK:
+                print(color(f"⚠ {text}", "yellow"))
+            try:
+                self.emit("notice", text=text)
+            except Exception:
+                pass
+        return res
 
     def send_image(self, path: str, req: str) -> None:
         """Bild, das im Verlauf genannt wird, fuer die Anzeige am Handy hochladen (Klick im Web-UI)."""
