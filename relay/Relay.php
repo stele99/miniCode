@@ -699,9 +699,13 @@ final class Relay
     public static function limit(string $key, int $max, int $seconds, string $message, bool $count = true): void
     {
         $now = time();
-        $n = (int) (self::one('SELECT COUNT(*) AS n FROM hits WHERE key = ? AND created_at > ?', [$key, $now - $seconds])['n'] ?? 0);
-        if ($n >= $max) {
-            throw new HttpError($message, 429);
+        $row = self::one('SELECT COUNT(*) AS n, MIN(created_at) AS first FROM hits WHERE key = ? AND created_at > ?',
+            [$key, $now - $seconds]);
+        if ((int) ($row['n'] ?? 0) >= $max) {
+            // Wann der älteste Treffer aus dem Fenster fällt: dann geht es wieder
+            $wait = max(1, (int) ($row['first'] ?? $now) + $seconds - $now);
+            $hint = $wait < 90 ? 'in etwa einer Minute' : 'in etwa ' . (int) ceil($wait / 60) . ' Minuten';
+            throw new HttpError(rtrim($message) . ' Wieder möglich ' . $hint . '.', 429);
         }
         if ($count) {
             self::hit($key);

@@ -2753,6 +2753,9 @@ function useImages(list, mode, prompt) {
 
 /** Startbild mittig auf das Video-Format zuschneiden und hochladen; liefert die Upload-id. */
 async function croppedImageId(att, aspect) {
+  // je Bild und Format nur einmal hochladen: ein zweiter Versuch zählt nicht noch einmal gegen das Upload-Limit
+  att.cropped = att.cropped || {};
+  if (att.cropped[aspect]) return att.cropped[aspect];
   const [tw, th] = ASPECT_SIZE[aspect] || ASPECT_SIZE['16:9'];
   const file = att.file || await (await fetch(att.url)).blob();
   const bmp = await decodeImage(file);
@@ -2778,6 +2781,7 @@ async function croppedImageId(att, aspect) {
   const form = new FormData();
   form.append('image', blob, `${base}-${aspect.replace(':', 'x')}.jpg`);
   const res = await api('POST', '/upload', form);
+  att.cropped[aspect] = res.id;
   return res.id;
 }
 

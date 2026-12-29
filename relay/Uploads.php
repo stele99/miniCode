@@ -75,7 +75,8 @@ final class Uploads
     public static function upload(): void
     {
         $user = Auth::require(true);
-        Relay::limit('upload:' . $user['id'], 120, 3600, 'Zu viele Bilder, bitte später erneut.');
+        // Video: jedes Bild geht ein zweites Mal zugeschnitten hoch, Start- und Endbild also vier Uploads
+        Relay::limit('upload:' . $user['id'], 300, 3600, 'Zu viele Bilder hochgeladen (höchstens 300 pro Stunde).');
         $file = $_FILES['image'] ?? null;
         if (!is_array($file) || ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || !is_uploaded_file((string) $file['tmp_name'])) {
             $tooBig = is_array($file) && in_array($file['error'] ?? 0, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true);
