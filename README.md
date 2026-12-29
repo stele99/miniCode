@@ -454,9 +454,12 @@ und bietet viele unzensierte Modelle, dazu Bildbearbeitung und Bild zu Video.
   - **Endbild:** Modelle, deren Beschreibung ein Endbild nennt (z.B. MiniMax H3 Chili, Kling 4,
     Seedance 2.6, Wan 2.7), nehmen ein zweites angehängtes Bild als letzten Frame
     (`end_image_url`); Übergangsmodelle (`pixverse-…-transition`, `flux-3-first-last-frame-to-video`)
-    brauchen beide Bilder. Im Web-UI steht der Hinweis „zweites Bild = Endbild" unter dem Modell; im
-    Terminal hängt man zwei Bilder an (`/bild start.png ende.png`). Beide werden auf das gewählte
-    Format zugeschnitten.
+    brauchen beide Bilder. Im Web-UI hängt man zwei Bilder an (das erste ist der Start) und wählt
+    **Video**: die Liste zeigt dann nur Modelle mit Endbild (Zusatz „· Endbild“) und wählt eines
+    davon aus; mit einem Bild fehlen die Übergangsmodelle. Im Terminal hängt man zwei Bilder an
+    (`/bild start.png ende.png`). Beide werden auf das gewählte Format zugeschnitten. Welche Modelle
+    ein optionales Endbild nehmen, nennt Venice nur in der Modellbeschreibung (die Übergangsmodelle
+    führt der Modellkatalog der Doku als `endImage`); miniCode liest es dort heraus.
   - **Ablauf:** miniCode fragt zuerst den Preis ab (`POST /video/quote`, erscheint nach dem Clip in der
     Ergebniszeile), reiht den Auftrag ein (`POST /video/queue`), fragt alle 5 s nach
     (`POST /video/retrieve`), speichert das MP4 wie bei OpenUncensored und gibt den Clip danach bei

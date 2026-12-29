@@ -2574,8 +2574,15 @@ function videoModels() {
   return v && Array.isArray(v.models) ? v.models : [];
 }
 
-function videoModelData() {
+/** Videomodelle, die zu den angehängten Bildern passen: zwei Bilder = nur Modelle mit Endbild,
+ *  ein Bild = keine, die zwingend ein Endbild brauchen (Übergangsmodelle). */
+function videoChoices() {
   const models = videoModels();
+  return readyImages().length >= 2 ? models.filter((m) => m.end_frame) : models.filter((m) => m.end_frame !== 'required');
+}
+
+function videoModelData() {
+  const models = videoChoices();
   const id = localStorage.getItem('mc-video-model') || (videoInfo() || {}).model;
   return models.find((m) => m.id === id) || models[0] || null;
 }
@@ -2615,10 +2622,13 @@ function mediaProblem() {
   if (!n) return '';
   const mode = mediaMode();
   if (mode === 'video') {
-    const end = (videoModelData() || {}).end_frame || '';
-    if (end === 'required' && n !== 2) return 'Dieses Modell braucht zwei Bilder: Startbild und Endbild.';
-    if (end && n > 2) return 'Höchstens zwei Bilder: Startbild und Endbild. Bitte die anderen entfernen.';
-    if (!end && n !== 1) return 'Ein Video entsteht aus genau einem Bild. Bitte die anderen entfernen.';
+    if (n > 2) return 'Höchstens zwei Bilder: Startbild und Endbild. Bitte die anderen entfernen.';
+    if (!videoModelData()) {
+      return n === 2
+        ? 'Kein Videomodell hier nimmt ein Endbild. Das geht mit Venice-Modellen (z. B. MiniMax H3 Chili, Kling 4): '
+          + 'Venice-Key einrichten (/connect venice) und miniCode aktualisieren. Sonst ein Bild entfernen.'
+        : 'Kein Videomodell für ein einzelnes Bild verfügbar.';
+    }
   }
   if (mode === 'edit') {
     const m = editModelData();
@@ -2635,7 +2645,7 @@ function fillModels(mode) {
   const lists = {
     chat: [['', chat ? `${chat} (aktuell)` : 'Chat-Modell'], ...imageChatModels().filter((m) => m.id !== chat).map((m) => [m.id, m.label || m.id])],
     edit: imageModelList().map((m) => [m.id, m.name || m.id]),
-    video: videoModels().map((m) => [m.id, m.name || m.id]),
+    video: videoChoices().map((m) => [m.id, (m.name || m.id) + (m.end_frame ? ' · Endbild' : '')]),
   };
   const key = JSON.stringify([mode, lists[mode]]);
   if (sel.dataset.key !== key) {
@@ -2691,6 +2701,7 @@ function renderMedia() {
 /** Format, Länge und Ausschnitt; liefert Preis und Angaben für die Infozeile. */
 function renderVideoOptions(att) {
   const m = videoModelData();
+  if (!m) return [];
   if (att && state.aspectFor !== att) {   // Format vorschlagen, das am wenigsten abschneidet
     state.aspectFor = att;
     const ratio = Math.log((att.w || 16) / (att.h || 9));
@@ -2777,7 +2788,8 @@ $('media-mode').addEventListener('click', (ev) => {
   renderMedia();
 });
 $('video-seconds').addEventListener('input', (ev) => {
-  state.videoSeconds = videoModelData().seconds[Number(ev.target.value)];
+  const m = videoModelData();
+  if (m) state.videoSeconds = m.seconds[Number(ev.target.value)];
   renderMedia();
 });
 $('video-aspect').addEventListener('click', (ev) => {
