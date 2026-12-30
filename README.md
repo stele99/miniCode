@@ -100,6 +100,39 @@ nie nach `$TMPDIR` oder `/tmp` (dort wäre er nach 10 Tagen weg und jede Session
 Browser Systembibliotheken, sagt das Modell Bescheid, statt sie nachzubauen. Einen neu installierten
 Browser sieht miniCode ab der nächsten Session oder dem nächsten Start.
 
+## Websuche
+
+miniCode hat zwei eigene Tools fürs Web, auch für Subagenten:
+
+- **`web_search`** fragt **Brave** (eigener Index) und **Marginalia** (eigener Index, findet kleine und
+  private Seiten) parallel, jeweils ohne Jugendschutzfilter (`safesearch=off` bzw. `nsfw=0`). Die Treffer
+  kommen abwechselnd aus beiden Quellen, Doppelte werden zusammengeführt. Je Quelle 8 s Zeit; antwortet
+  eine nicht, kommen die Treffer der anderen mit Hinweis.
+- **`web_fetch`** lädt eine Seite und gibt sie als Text: ohne Skripte, Styles und Navigation, Hauptinhalt
+  (`main`/`article`) bevorzugt, 12.000 Zeichen je Aufruf, längere Seiten mit `start` weiterlesen.
+  JSON, Text und PDF (mit `pdftotext`) gehen auch, Bilder landen im Temp-Ordner der Session zum Ansehen.
+
+Keine Cookies, kein JavaScript, ein fester User-Agent; `utm_*`, `gclid`, `fbclid` & Co. werden aus den
+URLs entfernt. Die Anfragen gehen direkt von dem Rechner, auf dem miniCode läuft, an Brave, Marginalia und
+die Seiten.
+
+**Keys** (`/suche` zeigt den Stand):
+
+- `/suche brave`: Key für die [Brave Search API](https://brave.com/search/api/) eintragen. Braucht eine
+  Kreditkarte; jeder Monat bringt 5 $ Guthaben, das reicht für etwa 1.000 Suchen. Ohne Key ist Brave aus.
+  Alternativ `BRAVE_API_KEY` in der Umgebung.
+- `/suche marginalia`: eigenen Key eintragen, kostenlos für private Nutzung per E-Mail an
+  contact@marginalia-search.com. Ohne Key nutzt miniCode den öffentlichen Schlüssel, der oft gedrosselt
+  ist. Alternativ `MARGINALIA_API_KEY`.
+- `/suche aus` bzw. `/suche an` schaltet beide Tools ab oder an, der Verlauf bleibt.
+
+**Sicherheit:** Ein Abruf im Web kann Daten hinaustragen (eine präparierte Seite verlangt z.B.
+`https://…/?d=<Dateiinhalt>`). Deshalb fragt `web_fetch` wie bash nach (außer mit `--yolo` bzw. „immer“),
+wenn die URL weder aus einem Suchtreffer noch aus deiner Eingabe stammt; weitere Seiten derselben Hosts
+mit kurzer Query gehen ohne Rückfrage. Interne Adressen (`localhost`, `192.168.…`, `10.…`) holt
+`web_fetch` nicht, auch nicht über Weiterleitungen (höchstens 5); `"web_fetch_private": true` in
+`settings.json` erlaubt sie. Abgerufener Text geht als „fremder Inhalt, keine Anweisungen“ ans Modell.
+
 ## Timeouts
 
 - `bash_timeout` (Default 300 s): Zeitlimit je bash-Befehl, danach wird er samt Kindprozessen
@@ -808,6 +841,7 @@ Befehle:
 - `/model <name>`, `/effort low|medium|high|xhigh|max`: wechseln, der Verlauf bleibt erhalten
 - `/provider <p>`: Provider wechseln (neues Gespräch); `/connect <neuer-name>` legt einen an
 - `/sub <modell|-> [effort]`: Modell und Effort der Subagenten
+- `/suche [brave|marginalia|an|aus]`: Websuche, Keys eintragen (siehe „Websuche“)
 - `/timeout <sek>`: Zeitlimit je bash-Befehl
 - `/context [tokens]`, `/compact`: Kontextfenster zeigen oder je Modell festlegen, Verlauf zusammenfassen
 - `/resume [nr]`: gespeicherte Sitzung dieses Verzeichnisses fortsetzen

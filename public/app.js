@@ -694,7 +694,7 @@ const duration = (s) => (s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} m
 
 // ------------------------------------------------------------------ Arbeitsschritte (Tool-Aufrufe)
 
-const TOOLS = { bash: 'Befehl', view_image: 'Bild ansehen', bild: 'Bild bearbeiten', video: 'Video' };
+const TOOLS = { bash: 'Befehl', view_image: 'Bild ansehen', web_search: 'Websuche', web_fetch: 'Seite laden', bild: 'Bild bearbeiten', video: 'Video' };
 
 /** Ein Aufruf wird eine Zeile, die Befehl und Ausgabe aufklappt; aufeinanderfolgende bilden einen Block. */
 function startStep(d, at) {
