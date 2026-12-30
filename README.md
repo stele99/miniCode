@@ -173,6 +173,7 @@ Projekt eine Session in `~/projects/<projekt>`.
 - `/neu [ordner] [name]`: neue Session, Ordner relativ zum Startordner (`.` = der Startordner selbst,
   ohne Angabe ebenso); ohne Name heißt sie nach der ersten Anweisung
 - `/name <text>`: aktuelle Session benennen; der Name steht vorne in der Fußzeile
+- `/stopp <nr|name|alle>`: Hintergrund-Chat beenden, auch mitten im Zug (siehe „Parallele Chats“)
 - `/schliessen <nr|name>`: Session aus der Liste nehmen, das Gespräch bleibt im Projektordner liegen
 
 Gewechselt wird nur zwischen zwei Zügen (Befehle vom Handy warten, bis der laufende Zug fertig ist).
@@ -215,13 +216,18 @@ startet für jeden weiteren Chat einen eigenen miniCode-Prozess im Hintergrund:
 - Arbeiten zwei Chats im selben Ordner, weist die Oberfläche darauf hin: Sie können sich Dateien
   überschreiben.
 - Modell, Denkaufwand und „ohne Rückfrage“ gelten je Chat.
-- Endet die Haupt-Instanz, beenden sich die anderen nach ihrem laufenden Zug. Updates warten, bis kein Chat
-  arbeitet; `/update` geht aus jedem Chat.
+- Endet die Haupt-Instanz, beenden sich die anderen nach ihrem laufenden Zug. Hängt ein Zug (z.B. an einer
+  unbeantworteten Rückfrage), läuft der Chat weiter und steht als „arbeitet“ da: dann im Web-UI **Stopp**
+  drücken oder in miniCode `/stopp <nr|name>` bzw. `/stopp alle` eingeben (Terminal oder Handy). `/stopp`
+  bittet den Chat erst, sich zu beenden, schickt nach 3 s SIGTERM und nach weiteren 5 s SIGKILL; der
+  Verlauf bleibt bis zum letzten fertigen Zug. Updates warten, bis kein Chat arbeitet; `/update` geht
+  aus jedem Chat.
 - Im Terminal wechselt `/sessions` wie bisher die geladene Session. Einen ruhenden Hintergrund-Chat
   übernimmt es dabei, einen arbeitenden nicht.
 
 Technik: `~/.minicode/workers/<session>.json` nennt Prozess und Zustand, die Sperre unter
-`~/.minicode/locks/` sagt, ob er noch lebt. `SIGUSR1` beendet einen Hintergrund-Chat, sobald er ruht.
+`~/.minicode/locks/` sagt, ob er noch lebt. `SIGUSR1` beendet einen Hintergrund-Chat, sobald er ruht,
+`SIGTERM` sofort. Von Hand: `cat ~/.minicode/workers/*.json` zeigt die Prozess-IDs, `kill <pid>` beendet.
 
 ### Temporäre Chats
 

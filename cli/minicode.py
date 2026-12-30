@@ -4842,6 +4842,28 @@ def stop_worker(w: dict, wait: float = 8) -> bool:
     return True
 
 
+def kill_worker(w: dict) -> bool:
+    """Hintergrund-Chat beenden, auch mitten im Zug oder an einer Rueckfrage: erst bitten (SIGUSR1),
+    dann SIGTERM, zuletzt SIGKILL. True, sobald er seine Session freigegeben hat."""
+    if stop_worker(w, wait=3):
+        return True
+    pid = int(w.get("pid") or 0)
+    for sig, wait in ((signal.SIGTERM, 5), (signal.SIGKILL, 3)):
+        if is_minicode(pid):  # nie einen fremden Prozess treffen, dessen PID wiederverwendet wurde
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        end = time.monotonic() + wait
+        while open_elsewhere(w["id"]) and time.monotonic() < end:
+            time.sleep(0.05)
+        if not open_elsewhere(w["id"]):
+            for ext in ("json", "log"):  # nach SIGKILL raeumt der Worker nicht mehr selbst auf
+                (WORKER_DIR / f"{w['id']}.{ext}").unlink(missing_ok=True)
+            return True
+    return False
+
+
 def new_entry(folder: str = ".", name: str = "", temp: bool = False) -> dict:
     """Neue Session fuer einen Hintergrund-Chat anlegen und eintragen."""
     sid = uuid.uuid4().hex
@@ -6470,12 +6492,13 @@ COMMANDS = [
     ("/temp", "[name]", "temporärer Chat ohne Projektordner; beim Schließen oder nach 10 Tagen gelöscht"),
     ("/name", "<text>", "aktuelle Session benennen"),
     ("/schliessen", "<nr>", "Session aus der Liste nehmen (Gespräch bleibt gespeichert)"),
+    ("/stopp", "<nr|name|alle>", "Hintergrund-Chat beenden, auch mitten im Zug (Verlauf bis zum letzten fertigen Zug bleibt)"),
     ("/timeout", "<sek>", "Zeitlimit je bash-Befehl"),
     ("/yolo", "[an|aus]", "bash-Befehle ohne Rückfrage ausführen (an) oder vorher fragen (aus)"),
     ("/guard", "[an|aus|decision|anbieter] [modell]", "Sicherheitsprüfung: wer kritische Befehle erkennt"),
     ("/bild", "<pfad …|weg>", f"Bild an die nächste Eingabe hängen (bis zu {MAX_IMAGES}); weg: wieder entfernen"),
-    ("/bildmodell", "[name|aus]", "Bildmodell (OpenUncensored) zum Bearbeiten angehängter Bilder wählen; aus: wieder Chat"),
-    ("/videomodell", "[name|aus]", "Videomodell (OpenUncensored) für Bild zu Video wählen; aus: keine Videoerzeugung"),
+    ("/bildmodell", "[name|aus]", "Bildmodell (OpenUncensored, Venice) zum Bearbeiten angehängter Bilder wählen; aus: wieder Chat"),
+    ("/videomodell", "[name|aus]", "Videomodell (OpenUncensored, Venice) für Bild zu Video wählen; aus: keine Videoerzeugung"),
     ("/video", "<sek> [1:1|16:9|9:16]", "nächste Eingabe mit angehängtem Startbild (Venice: zweites Bild = Endbild) als Video erzeugen; aus: entfernen; holen <id>: fertigen Clip laden"),
     ("/remote", "[an|aus|setup]", "Fernsteuerung übers Handy (Relay auf dem eigenen Server)"),
     ("/update", "[an|aus]", "nach neuer Version suchen und aktualisieren; an/aus: automatisch"),
@@ -7839,6 +7862,37 @@ def loop(cfg: dict, agent: "Agent", session, resumed, saved, sessions) -> None:
                         continue
                     print(color(f"Session {session_title(entry)} aus der Liste genommen"
                                 f" (Gespräch bleibt unter {tilde(entry['cwd'])}/.minicode).", "dim"))
+                elif cmd == "/stopp":
+                    found = root_sessions(agent)
+                    running = {w["id"]: w for w in workers()}
+                    choice = line.split(None, 1)[1].strip() if arg else ""
+                    if choice in ("alle", "all"):
+                        targets = [e for e in found if e["id"] in running]
+                        if not targets:
+                            print(color("Kein Hintergrund-Chat läuft.", "dim"))
+                            continue
+                    else:
+                        entry = find_session(found, choice) if choice else None
+                        if entry is None:
+                            print_sessions(found, agent)
+                            print(color("/stopp <nr|name> beendet einen Hintergrund-Chat, /stopp alle alle.", "dim"))
+                            continue
+                        if entry["id"] == agent.remote_id:
+                            print(color("Das ist die aktive Session: laufenden Zug mit Esc bzw. Strg+C abbrechen, "
+                                        "miniCode mit /exit beenden.", "yellow"))
+                            continue
+                        if entry["id"] not in running:
+                            print(color(f"{session_title(entry)} ist in einer anderen Instanz (Terminal) offen; dort beenden."
+                                        if open_elsewhere(entry["id"]) else f"{session_title(entry)} läuft nicht.", "yellow"))
+                            continue
+                        targets = [entry]
+                    for entry in targets:
+                        ok = kill_worker(running[entry["id"]])
+                        print(color(f"■ {session_title(entry)} beendet." if ok
+                                    else f"✗ {session_title(entry)} ließ sich nicht beenden "
+                                         f"(Prozess {running[entry['id']].get('pid')}).", "dim" if ok else "red"))
+                    if REMOTE is not None:
+                        REMOTE.state(cfg, agent)
                 else:
                     print(HELP)
                     continue
